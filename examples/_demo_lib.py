@@ -30,6 +30,22 @@ from rgt_vault.vault import VaultManager
 
 NS = "prod"
 
+# Seconds an approval request stays alive in the demos. Operators (and CI
+# runners) poll until the pending request appears, so a slow machine only
+# needs a longer window, not a faster operator. Tests may raise it via
+# RGT_VAULT_DEMO_APPROVAL_TIMEOUT to keep them stable on loaded runners.
+DEFAULT_APPROVAL_TIMEOUT_S = 10
+APPROVAL_TIMEOUT_ENV = "RGT_VAULT_DEMO_APPROVAL_TIMEOUT"
+
+
+def _approval_timeout() -> float:
+    raw = os.environ.get(APPROVAL_TIMEOUT_ENV, "")
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_APPROVAL_TIMEOUT_S
+    return value if value > 0 else DEFAULT_APPROVAL_TIMEOUT_S
+
 
 class _InMemoryProvider(MasterSecretProvider):
     def get_secret(self) -> bytes:
@@ -79,7 +95,8 @@ def run(scn: Scenario) -> int:
     print(_rule())
 
     totp_secret = totp.generate_secret()
-    broker = ApprovalBroker(timeout=10, totp_verifier=totp.ReplayGuardedVerifier(totp_secret))
+    timeout_s = _approval_timeout()
+    broker = ApprovalBroker(timeout=timeout_s, totp_verifier=totp.ReplayGuardedVerifier(totp_secret))
 
     with tempfile.TemporaryDirectory() as tmp:
         vault = VaultManager(
@@ -106,7 +123,11 @@ def run(scn: Scenario) -> int:
         _print_card(scn)
 
         def operator():
-            for _ in range(300):
+            # Wait for the pending request to appear, up to the same window
+            # the broker gives the request, instead of a fixed sleep budget:
+            # a slow or loaded runner must not outlive the operator.
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
                 pending = broker.list_pending()
                 if pending:
                     broker.approve(pending[0].request_id, totp_code=totp.generate(totp_secret), operator="human")
