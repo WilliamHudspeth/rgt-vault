@@ -366,6 +366,58 @@ func (s *Store) IsHoneytoken(ctx context.Context, namespace, name string) (bool,
 	return true, nil
 }
 
+// Honeytoken is one registered decoy path.
+type Honeytoken struct {
+	Namespace string
+	Name      string
+}
+
+// ListHoneytokens returns every registered honeytoken, ordered by namespace
+// and then name. It reads the table only: unlike ListSecrets it writes no
+// audit row, because the CLI's `honeytoken list` is an offline operator
+// command.
+func (s *Store) ListHoneytokens(ctx context.Context) ([]Honeytoken, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT namespace, name FROM honeytokens ORDER BY namespace, name")
+	if err != nil {
+		return nil, fmt.Errorf("store: list honeytokens: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := []Honeytoken{}
+	for rows.Next() {
+		var h Honeytoken
+		if err := rows.Scan(&h.Namespace, &h.Name); err != nil {
+			return nil, fmt.Errorf("store: list honeytokens: %w", err)
+		}
+		out = append(out, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list honeytokens: %w", err)
+	}
+	return out, nil
+}
+
+// RemoveHoneytoken deletes (namespace, name) and reports whether a row was
+// removed. The caller writes the audit row (the vault layer does).
+func (s *Store) RemoveHoneytoken(ctx context.Context, namespace, name string) (bool, error) {
+	var removed bool
+	err := s.writeTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, "DELETE FROM honeytokens WHERE namespace = ? AND name = ?", namespace, name)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		removed = n > 0
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("store: remove honeytoken: %w", err)
+	}
+	return removed, nil
+}
+
 // SecretRecord is one row handed to the DEK-rotation rewrite.
 type SecretRecord struct {
 	ID         int64
