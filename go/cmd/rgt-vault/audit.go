@@ -1,0 +1,431 @@
+package main
+
+// `rgt-vault audit` (RGT-527): a readable table with filters. --json (and
+// any non-terminal stdout without --table) keeps the original output, the
+// server's JSON body, byte for byte.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/spf13/cobra"
+)
+
+// Test seams.
+var (
+	auditIsTerminal   = isTerminal
+	auditNow          = time.Now
+	auditFollowPoll   = 2 * time.Second
+	auditFollowFetch  = 1000 // rows fetched per poll (the server maximum)
+	auditDetailRunes  = 100  // table detail width without --wide
+	auditNoiseActions = []string{"HTTP_API", "HTTP_OPERATOR", "HOOK_*"}
+)
+
+// auditEntry is one row of GET /v1/audit. Raw keeps the exact bytes so a
+// filtered --json output does not rewrite the server's fields.
+type auditEntry struct {
+	ID        int64   `json:"id"`
+	Action    string  `json:"action"`
+	Secret    *string `json:"secret_name"`
+	Timestamp string  `json:"timestamp"`
+	Details   *string `json:"details"`
+	AgentID   *string `json:"agent_id"`
+	raw       json.RawMessage
+}
+
+// auditFilter holds the client-side filters. The zero value matches all.
+type auditFilter struct {
+	actions []string // upper-case globs, OR
+	agent   string
+	secret  string
+	since   time.Time
+	noNoise bool
+}
+
+func (f auditFilter) active() bool {
+	return len(f.actions) > 0 || f.agent != "" || f.secret != "" || !f.since.IsZero() || f.noNoise
+}
+
+func globMatch(pat, s string) bool {
+	ok, _ := path.Match(pat, strings.ToUpper(s))
+	return ok
+}
+
+// agentOf is the row's agent: the agent_id column, or, for the vault's own
+// lease rows (which leave agent_id empty), the "Agent: NAME" in the details.
+func agentOf(e auditEntry) string {
+	if e.AgentID != nil && *e.AgentID != "" {
+		return *e.AgentID
+	}
+	if e.Details == nil {
+		return ""
+	}
+	const marker = "Agent: "
+	i := strings.Index(*e.Details, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := (*e.Details)[i+len(marker):]
+	end := strings.IndexFunc(rest, func(r rune) bool {
+		return !(r == '_' || r == '-' || r == '.' || unicode.IsLetter(r) || unicode.IsDigit(r))
+	})
+	if end < 0 {
+		end = len(rest)
+	}
+	return rest[:end]
+}
+
+func (f auditFilter) match(e auditEntry) bool {
+	if f.noNoise {
+		for _, p := range auditNoiseActions {
+			if globMatch(p, e.Action) {
+				return false
+			}
+		}
+	}
+	if len(f.actions) > 0 {
+		ok := false
+		for _, p := range f.actions {
+			if globMatch(p, e.Action) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	if f.agent != "" && agentOf(e) != f.agent {
+		return false
+	}
+	if f.secret != "" && (e.Secret == nil || *e.Secret != f.secret) {
+		return false
+	}
+	if !f.since.IsZero() {
+		ts, err := time.Parse(time.RFC3339Nano, e.Timestamp)
+		if err != nil || ts.Before(f.since) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseSince accepts a duration back from now ("90m", "36h", "7d") or an
+// absolute RFC3339 time or date.
+func parseSince(s string, now time.Time) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if strings.HasSuffix(s, "d") {
+		if n, err := strconv.ParseFloat(strings.TrimSuffix(s, "d"), 64); err == nil && n >= 0 {
+			return now.Add(-time.Duration(n * float64(24*time.Hour))), nil
+		}
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d < 0 {
+			return time.Time{}, fmt.Errorf("--since %q: a duration must not be negative", s)
+		}
+		return now.Add(-d), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, nil
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("--since %q: use a duration (90m, 36h, 7d) or an RFC3339 time (2026-11-28T10:00:00Z)", s)
+}
+
+func parseEntries(body []byte) ([]auditEntry, error) {
+	var resp struct {
+		Entries []json.RawMessage `json:"entries"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parsing audit response: %w", err)
+	}
+	out := make([]auditEntry, 0, len(resp.Entries))
+	for _, raw := range resp.Entries {
+		var e auditEntry
+		if err := json.Unmarshal(raw, &e); err != nil {
+			return nil, fmt.Errorf("parsing audit entry: %w", err)
+		}
+		e.raw = raw
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+// auditFetch returns the newest limit entries, newest first, and the raw body.
+func (c *cli) auditFetch(limit int) ([]auditEntry, []byte, error) {
+	body, status, err := c.do(http.MethodGet, c.host+"/v1/audit?limit="+strconv.Itoa(limit), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if status != http.StatusOK {
+		return nil, nil, c.apiErr("audit", status, body)
+	}
+	es, err := parseEntries(body)
+	return es, body, err
+}
+
+// printable replaces control and format characters (an agent controls part
+// of the detail text; it must not move the cursor or recolour the terminal)
+// and shortens to max runes (0 = no limit).
+func printable(s string, max int) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if max > 0 && n >= max {
+			b.WriteString("…")
+			break
+		}
+		switch {
+		case r == utf8.RuneError, unicode.IsControl(r), unicode.Is(unicode.Cf, r), unicode.Is(unicode.Zl, r), unicode.Is(unicode.Zp, r):
+			r = '?'
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func shortTime(ts string) string {
+	if t, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+		return t.UTC().Format("2006-01-02T15:04:05Z")
+	}
+	return printable(ts, 25)
+}
+
+func tableRow(e auditEntry, detailRunes int) []string {
+	d := ""
+	if e.Details != nil {
+		d = *e.Details
+	}
+	sec := ""
+	if e.Secret != nil {
+		sec = *e.Secret
+	}
+	return []string{strconv.FormatInt(e.ID, 10), shortTime(e.Timestamp), printable(e.Action, 40),
+		dash(printable(agentOf(e), 40)), dash(printable(sec, 60)), dash(printable(d, detailRunes))}
+}
+
+// writeTable prints entries (given oldest first) as an aligned table.
+func writeTable(w io.Writer, es []auditEntry, header bool, detailRunes int) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if header {
+		fmt.Fprintln(tw, "ID\tTIME (UTC)\tACTION\tAGENT\tSECRET\tDETAIL")
+	}
+	for _, e := range es {
+		fmt.Fprintln(tw, strings.Join(tableRow(e, detailRunes), "\t"))
+	}
+	return tw.Flush()
+}
+
+// reversed returns es oldest first (the server answers newest first).
+func reversed(es []auditEntry) []auditEntry {
+	out := make([]auditEntry, len(es))
+	for i, e := range es {
+		out[len(es)-1-i] = e
+	}
+	return out
+}
+
+func filterEntries(es []auditEntry, f auditFilter) []auditEntry {
+	out := make([]auditEntry, 0, len(es))
+	for _, e := range es {
+		if f.match(e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// writeJSONEntries prints {"entries":[...]} with the entries' own bytes.
+func writeJSONEntries(w io.Writer, es []auditEntry) error {
+	raws := make([]json.RawMessage, 0, len(es))
+	for _, e := range es {
+		raws = append(raws, e.raw)
+	}
+	b, err := json.Marshal(struct {
+		Entries []json.RawMessage `json:"entries"`
+	}{raws})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(w, string(b))
+	return err
+}
+
+type auditOptions struct {
+	limit              int
+	json, table, wide  bool
+	follow, noNoise    bool
+	actions            []string
+	agent, secret, sin string
+	filter             auditFilter // built from the flags above
+}
+
+func (o *auditOptions) build() error {
+	if o.json && o.table {
+		return errors.New("--json and --table cannot be combined")
+	}
+	if strings.Contains(o.secret, "/") {
+		return errors.New("--secret takes the secret name only (audit rows do not store the namespace)")
+	}
+	f := auditFilter{agent: o.agent, secret: o.secret, noNoise: o.noNoise}
+	for _, a := range o.actions {
+		p := strings.ToUpper(strings.TrimSpace(a))
+		if p == "" {
+			return errors.New("--action must not be empty")
+		}
+		if _, err := path.Match(p, ""); err != nil {
+			return fmt.Errorf("--action %q: %w", a, err)
+		}
+		f.actions = append(f.actions, p)
+	}
+	since, err := parseSince(o.sin, auditNow())
+	if err != nil {
+		return err
+	}
+	f.since = since
+	o.filter = f
+	return nil
+}
+
+func (c *cli) runAuditCmd(ctx context.Context, o auditOptions) error {
+	if err := o.build(); err != nil {
+		return err
+	}
+	asTable := o.table || (!o.json && auditIsTerminal(c.stdout))
+	detail := auditDetailRunes
+	if o.wide {
+		detail = 0
+	}
+	es, body, err := c.auditFetch(o.limit)
+	if err != nil {
+		return err
+	}
+	if !o.follow {
+		switch {
+		case !asTable && !o.filter.active():
+			// The original output, byte for byte.
+			fmt.Fprintln(c.stdout, strings.TrimSpace(string(body)))
+			return nil
+		case !asTable:
+			return writeJSONEntries(c.stdout, filterEntries(es, o.filter))
+		}
+		return writeTable(c.stdout, reversed(filterEntries(es, o.filter)), true, detail)
+	}
+	return c.auditFollow(ctx, o, asTable, detail, es)
+}
+
+// auditFollow prints the current tail, then polls for rows with a higher id.
+// With --json each row is one compact JSON object per line.
+func (c *cli) auditFollow(ctx context.Context, o auditOptions, asTable bool, detail int, es []auditEntry) error {
+	var last int64
+	emit := func(batch []auditEntry, header bool) error { // batch is oldest first
+		for _, e := range batch {
+			if e.ID > last {
+				last = e.ID
+			}
+		}
+		batch = filterEntries(batch, o.filter)
+		if asTable {
+			if len(batch) == 0 && !header {
+				return nil
+			}
+			return writeTable(c.stdout, batch, header, detail)
+		}
+		for _, e := range batch {
+			if _, err := fmt.Fprintln(c.stdout, string(bytes.TrimSpace(e.raw))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := emit(reversed(es), true); err != nil {
+		return err
+	}
+	t := time.NewTicker(auditFollowPoll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+		}
+		more, _, err := c.auditFetch(auditFollowFetch)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		var fresh []auditEntry
+		for _, e := range reversed(more) {
+			if e.ID > last {
+				fresh = append(fresh, e)
+			}
+		}
+		if err := emit(fresh, false); err != nil {
+			return err
+		}
+	}
+}
+
+func newAuditCmd(newOperatorCLI func() *cli) *cobra.Command {
+	var o auditOptions
+	cmd := &cobra.Command{
+		Use:   "audit",
+		Short: "Print audit log entries (table on a terminal; --json for the raw output)",
+		Long: "Print the newest audit log entries.\n\n" +
+			"On a terminal the output is an aligned table, oldest first: id, time (UTC), action, agent,\n" +
+			"secret, detail. When stdout is not a terminal, or with --json, the output is the server's JSON\n" +
+			"unchanged ({\"entries\": [...]}, newest first); --table forces the table.\n\n" +
+			"Filters run in the client over the newest --limit rows (at most 1000), so a filter can only\n" +
+			"find rows inside that window: raise --limit to look further back. With a filter, --json prints\n" +
+			"{\"entries\": [...]} with only the matching entries.\n\n" +
+			"  --action GLOB    action name, e.g. ACTION_EXECUTED or 'LEASE_*' (repeatable, case-insensitive)\n" +
+			"  --agent NAME     rows of one agent (agent_id, or the \"Agent: NAME\" in lease rows)\n" +
+			"  --secret NAME    rows of one secret (name only; rows do not store the namespace)\n" +
+			"  --since WHEN     a duration (90m, 36h, 7d) or an RFC3339 time or date\n" +
+			"  --no-noise       hide HTTP_API, HTTP_OPERATOR and HOOK_* rows\n" +
+			"  --follow         keep printing new rows (poll); with --json one object per line",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return newOperatorCLI().runAuditCmd(cmd.Context(), o)
+		},
+	}
+	fl := cmd.Flags()
+	fl.IntVar(&o.limit, "limit", 100, "maximum entries to fetch (1-1000); filters apply within them")
+	fl.BoolVar(&o.json, "json", false, "print the server's JSON output (the default when stdout is not a terminal)")
+	fl.BoolVar(&o.table, "table", false, "print the table even when stdout is not a terminal")
+	fl.BoolVar(&o.wide, "wide", false, "do not shorten the detail column")
+	fl.StringArrayVar(&o.actions, "action", nil, "only this action name or glob (repeatable)")
+	fl.StringVar(&o.agent, "agent", "", "only rows of this agent")
+	fl.StringVar(&o.secret, "secret", "", "only rows of this secret name")
+	fl.StringVar(&o.sin, "since", "", "only rows newer than a duration (90m, 7d) or an RFC3339 time")
+	fl.BoolVar(&o.noNoise, "no-noise", false, "hide HTTP_API, HTTP_OPERATOR and HOOK_* rows")
+	fl.BoolVar(&o.follow, "follow", false, "keep printing new rows until interrupted")
+	return cmd
+}

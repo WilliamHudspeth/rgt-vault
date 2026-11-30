@@ -512,7 +512,7 @@ func (m Model) View() string {
 			}
 			for _, entry := range m.auditEntries[start:] {
 				// Trim long details
-				detail := safeText(entry.Detail, maxDetailRunes)
+				detail := safeText(auditDetailText(entry), maxDetailRunes)
 				// Format: HH:MM:SS | EVENT | PRINCIPAL | DETAIL
 				tStr := safeText(entry.Timestamp, 32)
 				if len(tStr) >= 19 {
@@ -623,4 +623,33 @@ func secretColumns(s SecretInfo) string {
 		line += "  " + note
 	}
 	return line
+}
+
+// auditDetailText is the detail column of the audit stream. An
+// ACTION_EXECUTED row (RGT-527) is shortened to "host:port status action" (the host first, so the column width cuts the action name, not the destination) so
+// the destination is not cut off by the column width; any other row, or one
+// that does not parse, shows its stored detail.
+func auditDetailText(e AuditEntry) string {
+	if e.Event != "ACTION_EXECUTED" {
+		return e.Detail
+	}
+	var action, dest, status string
+	for _, f := range strings.Fields(e.Detail) {
+		k, v, ok := strings.Cut(f, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "action":
+			action = v
+		case "destination":
+			dest = v
+		case "status":
+			status = v
+		}
+	}
+	if action == "" || dest == "" || status == "" {
+		return e.Detail
+	}
+	return dest + " " + status + " " + action
 }
