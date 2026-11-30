@@ -77,6 +77,24 @@ func (h *Handlers) FreezeGate(next http.Handler) http.Handler {
 	})
 }
 
+// Error precedence while frozen (documented, TestFreezeErrorPrecedence):
+//
+//  1. Middleware refusals before the gate keep their status: a bad method
+//     or path, 401 for a missing or wrong token, 429 for too many auth
+//     failures, and 403 when the token's scopes do not cover the route
+//     (the auth middleware's route-scope table). None of these reveals the
+//     freeze, and none reaches a vault operation.
+//  2. FreezeGate: every other request outside allowedWhileFrozen gets 503
+//     VaultFrozen, before the handler's own checks (body parsing,
+//     validation, field-level scope), so a frozen vault answers one thing
+//     to every agent call it would otherwise serve.
+//  3. The allowed routes (audit, approval list, deny) answer exactly as
+//     when not frozen, errors included: they use writeError, never fail.
+//  4. fail (below) only applies to operation handlers, and only matters for
+//     a request that passed the gate just before the freeze began: whatever
+//     it then fails with (a refusal by the frozen hook, a denied approval,
+//     or an ordinary client error) is reported as the freeze.
+//
 // fail writes err, as VaultFrozen when the vault is frozen by now: a
 // request that passed the gate just before the freeze and was then refused
 // by the vault (its hook, the approval queue being emptied) reports the

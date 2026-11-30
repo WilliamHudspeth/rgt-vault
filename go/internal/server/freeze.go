@@ -65,9 +65,12 @@ type FreezeController struct {
 
 	mu     sync.Mutex // serialises transitions (check)
 	last   bool
-	stop   chan struct{}
-	done   chan struct{}
-	closed sync.Once
+	stop chan struct{}
+	done chan struct{}
+
+	life    sync.Mutex // guards started / closed (Close before start must not hang)
+	started bool
+	closed  bool
 }
 
 func newFreezeController(h hooks.Hook, v *vault.Vault, b *approval.Broker, n approval.Notifier, interval time.Duration) *FreezeController {
@@ -117,6 +120,12 @@ func (c *FreezeController) start(ctx context.Context) {
 	if c.last {
 		c.transition(ctx, true, "frozen at start-up ("+c.sourceText()+")")
 	}
+	c.life.Lock()
+	defer c.life.Unlock()
+	if c.closed {
+		return
+	}
+	c.started = true
 	go c.run(context.WithoutCancel(ctx))
 }
 
@@ -134,15 +143,24 @@ func (c *FreezeController) run(ctx context.Context) {
 	}
 }
 
-// Close stops the poller and waits for it.
+// Close stops the poller and waits for it. It is safe to call more than
+// once, and before start (then there is nothing to wait for).
 func (c *FreezeController) Close() {
 	if c == nil {
 		return
 	}
-	c.closed.Do(func() {
-		close(c.stop)
+	c.life.Lock()
+	if c.closed {
+		c.life.Unlock()
+		return
+	}
+	c.closed = true
+	close(c.stop)
+	started := c.started
+	c.life.Unlock()
+	if started {
 		<-c.done
-	})
+	}
 }
 
 // sourceText names what currently asserts the freeze.

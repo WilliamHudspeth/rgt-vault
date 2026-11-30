@@ -490,7 +490,7 @@ func newHook(o StackOptions) (hooks.Hook, []string, error) {
 	switch o.HookMode {
 	case "", "off", "log":
 	default:
-		return nil, nil, fmt.Errorf("unknown hook mode %q: use 'off' or 'log'", o.HookMode)
+		return nil, nil, fmt.Errorf("unknown hook mode %q: use 'off' or 'log' (empty means 'off')", o.HookMode)
 	}
 	freezeFile := ""
 	var warnings []string

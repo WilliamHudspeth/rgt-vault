@@ -6,6 +6,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -420,6 +421,85 @@ func TestFreezeReasonBranches(t *testing.T) {
 		}
 		if got := last(s.action); !strings.Contains(got, s.want) {
 			t.Fatalf("step %d: %s reason %q, want %q", i, s.action, got, s.want)
+		}
+	}
+}
+
+// Kilo (1): Close before start returns instead of waiting for a poller
+// that never ran; Close twice is fine.
+func TestFreezeControllerCloseBeforeStart(t *testing.T) {
+	f := newFreezeEnv(t, false, nil, nil)
+	fc := newFreezeController(hooks.NewOffHook(), f.stack.Vault, nil, nil, 0)
+	done := make(chan struct{})
+	go func() {
+		fc.Close()
+		fc.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close before start hung")
+	}
+	fc.start(context.Background()) // after Close: starts no poller
+	fc.Close()
+	f.stack.Freeze.Close() // the stack's own controller: started, then closed twice
+	f.stack.Freeze.Close()
+}
+
+// Kilo (3): error precedence while frozen (see handlers/freeze.go).
+func TestFreezeErrorPrecedence(t *testing.T) {
+	f := newFreezeEnv(t, true, nil, nil)
+	bad := "not json"
+	// Not frozen: a malformed body is a client error.
+	if c, _, _ := f.do("POST", "/v1/secrets", f.alice, bad); c == 503 || c < 400 || c >= 500 {
+		t.Fatalf("malformed body, not frozen: %d", c)
+	}
+	f.freeze()
+	// 1. Authentication first: the freeze is not revealed.
+	if c, _, _ := f.do("POST", "/v1/secrets", "wrong-token", bad); c != http.StatusUnauthorized {
+		t.Fatalf("bad token while frozen: %d", c)
+	}
+	// 1b. The route-scope check is in the auth middleware too: a token
+	// without the route's scope gets 403, frozen or not.
+	if c, _, _ := f.do("POST", "/v1/rotate", f.alice, map[string]any{"target": "dek"}); c != http.StatusForbidden {
+		t.Fatalf("agent token on an operator route while frozen: %d", c)
+	}
+	// 2. The gate comes before the handler's own checks: a malformed body
+	// gets the freeze, not a 4xx.
+	c, m, _ := f.do("POST", "/v1/secrets", f.alice, bad)
+	wantFrozen(t, "malformed body", c, m)
+	// 3. Allowed routes keep their own errors.
+	if c, m, _ := f.do("POST", "/v1/requests/no-such-id/deny", f.opA, map[string]any{}); c == 503 || c == 200 {
+		t.Fatalf("deny of an unknown request while frozen: %d %v", c, m)
+	}
+	if c, _, _ := f.do("GET", "/v1/audit?limit=0", f.opA, nil); c != http.StatusBadRequest {
+		t.Fatalf("bad audit limit while frozen: %d", c)
+	}
+	if c, _, _ := f.do("GET", "/v1/audit", f.alice, nil); c != http.StatusForbidden {
+		t.Fatalf("audit with an agent token while frozen: %d", c)
+	}
+}
+
+// Kilo (4): the operations --require-approval-for gates (set, rotate,
+// revoke) are also refused by the vault's own hook while frozen, so an
+// approval that lands as the freeze begins cannot run them even past the
+// handler's post-approval check. The fingerprint is not hooked: it is
+// refused by the gate only (it reveals no value).
+func TestFreezeVaultHookRefusesGatedOperations(t *testing.T) {
+	f := newFreezeEnv(t, false, []approval.GatedOp{approval.OpSet, approval.OpRotate, approval.OpRevoke}, nil)
+	f.seed("prod", "api", "v", false)
+	f.freeze()
+	ctx := context.Background()
+	for name, err := range map[string]error{
+		"set": f.stack.Vault.SetSecret(ctx, vault.SetSecretRequest{Name: "n", Namespace: "prod", Agent: "alice",
+			Purpose: "p", Value: []byte("v")}),
+		"revoke":        f.stack.Vault.RevokeSecret(ctx, "prod", "api", "alice"),
+		"rotate dek":    f.stack.Vault.RotateDEK(ctx),
+		"rotate master": f.stack.Vault.RotateMaster(ctx),
+	} {
+		if !errors.Is(err, vault.ErrPolicyDenied) {
+			t.Errorf("%s while frozen: %v", name, err)
 		}
 	}
 }

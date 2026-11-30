@@ -34,7 +34,7 @@ type attachReq struct {
 // done (it is safe to call more than once).
 func NotifyFreezeSignals() *FreezeSignals {
 	s := &FreezeSignals{
-		ch:       make(chan os.Signal, 16),
+		ch:       make(chan os.Signal, maxPendingFreezeSignals), // as large as the pending buffer
 		attach:   make(chan attachReq),
 		done:     make(chan struct{}),
 		finished: make(chan struct{}),
