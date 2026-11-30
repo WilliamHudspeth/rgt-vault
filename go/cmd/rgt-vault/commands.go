@@ -101,7 +101,7 @@ func (c *cli) do(method, reqURL string, body any) ([]byte, int, error) {
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, c.timeoutHint(err)
 	}
 	defer resp.Body.Close()
 
