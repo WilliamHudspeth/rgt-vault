@@ -10,7 +10,11 @@ REPO_DIR=$(cd "$DEMO_KIT_DIR/../.." && pwd)
 if [ -t 1 ]; then _B=$'\033[1m'; _G=$'\033[32m'; _R=$'\033[31m'; _Y=$'\033[33m'; _0=$'\033[0m'; else _B=; _G=; _R=; _Y=; _0=; fi
 
 say()  { printf '%s\n' "$*"; }
-step() { printf '\n%s== %s%s\n' "$_B" "$*" "$_0"; }
+step() {
+  local t=""
+  [ -z "${RGT_DEMO_T0:-}" ] || t="  [+$(( $(date +%s) - RGT_DEMO_T0 )) s]"
+  printf '\n%s== %s%s%s\n' "$_B" "$*" "$_0" "$t"
+}
 note() { printf '%s   %s%s\n' "$_Y" "$*" "$_0"; }
 ok()   { printf '%s   ok%s  %s\n' "$_G" "$_0" "$*"; }
 die()  { printf '%s   FAIL%s %s\n' "$_R" "$_0" "$*" >&2; exit 1; }
@@ -123,8 +127,11 @@ pending_id() {
   as_operator requests list 2>/dev/null | awk -F'\t' -v a="$1" -v s="$2" '$2 == a && $3 == s { print $1; exit }'
 }
 
-# totp_code: the current 6-digit code for the enrolled secret (a person uses an authenticator app).
-totp_code() { "$DEMO/bin/demotool" totp --secret-file "$DEMO/totp.secret"; }
+# totp_code [SECONDS_AHEAD]: the 6-digit code for the enrolled secret (a person uses an
+# authenticator app). A code is single use, and a story that needs a second code inside
+# the same 30-second step asks for the next step's code (SECONDS_AHEAD=30): the server
+# accepts one step either side of the clock.
+totp_code() { "$DEMO/bin/demotool" totp --secret-file "$DEMO/totp.secret" --at "$(( $(date +%s) + ${1:-0} ))"; }
 
 # use_approved AGENT SECRET PURPOSE URL [2fa]
 # The agent asks the vault to call URL with SECRET; the operator approves (with a
@@ -148,7 +155,7 @@ use_approved() {
     note "the request waits for the human: $agent / github/$secret / $purpose$([ "$tfa" = 2fa ] && echo ' / needs a TOTP code')"
     if [ "$tfa" = 2fa ]; then
       printf '%s[operator] $ rgt-vault requests approve %s --totp-code <code from the authenticator>%s\n' "$_B" "$id" "$_0"
-      as_operator requests approve "$id" --totp-code "$(totp_code)" | sed 's/^/   /'
+      as_operator requests approve "$id" --totp-code "$(totp_code 0)" | sed 's/^/   /'
     else
       printf '%s[operator] $ rgt-vault requests approve %s%s\n' "$_B" "$id" "$_0"
       as_operator requests approve "$id" | sed 's/^/   /'

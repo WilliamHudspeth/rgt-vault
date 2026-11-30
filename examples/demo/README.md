@@ -9,7 +9,7 @@ Everything is a plain `rgt-vault` command (no `curl`, no hand-edited JSON). Two 
 
 | | Command | Takes |
 |---|---|---|
-| **Check it works** (no person, CI runs this) | `./run-all.sh` (5-minute story) or `./run-all.sh --full` (adds the 15-minute extras) | about 5 s / 10 s |
+| **Check it works** (no person, CI runs this) | `./run-all.sh` (5-minute story) or `./run-all.sh --full` (adds the 15-minute extras) | about 5 s / 11 s |
 | **Present it** (a person, two or three terminal panes) | `./stage.sh`, then follow the scripts below | 5 or 15 minutes |
 
 Every step of the non-interactive run is an assertion. If a command, a message or a behaviour shown here
@@ -131,9 +131,9 @@ From a real run (`./run-all.sh`); ids shortened, times and ports differ.
 ```text
 [operator] $ rgt-vault token list
    ID                    AGENT       SCOPES                CREATED               EXPIRES
-   tok_2cd0426fdc1c7f1b  coder       agent                 2026-11-30T11:42:54Z  never
-   tok_3fdbad86ce132b7c  operator    agent,operator,audit  2026-11-30T11:42:54Z  never
-   tok_93c19255dd0371b5  intern-bot  agent                 2026-11-30T11:42:54Z  never
+   tok_…  coder       agent                 2026-11-30T11:42:54Z  never
+   tok_…  operator    agent,operator,audit  2026-11-30T11:42:54Z  never
+   tok_…  intern-bot  agent                 2026-11-30T11:42:54Z  never
 
 [coder] $ rgt-vault use GITHUB_TOKEN --namespace github --action http_get_with_auth --purpose ci-check --param url=https://127.0.0.1:44303/user
 [operator] $ rgt-vault requests approve 9cfa043e-…
@@ -159,15 +159,15 @@ serve.log: WARNING: security event HONEY_CAPABILITY_TRIGGERED request="" agent="
    Error: use failed: invalid credentials (HTTP 401 ServerAuthError, incident d51db340…)
 
 [operator] $ rgt-vault audit --table --no-noise
-   15  …  APPROVAL_APPROVED           operator    -                    request=9cfa043e-… token=tok_3fdbad86… ip=127.0.0.1
+   15  …  APPROVAL_APPROVED           operator    -                    request=9cfa043e-… token=tok_… ip=127.0.0.1
    18  …  ACTION_EXECUTED             coder       GITHUB_TOKEN         namespace=github agent=coder action=http_get_with_auth destination=127.0.0.1:44303 status=2xx
    23  …  POLICY_DENIED               coder       GITHUB_TOKEN         Action: read, Agent: coder, Namespace: github, Reason: No matching allow rule (default deny)
    30  …  APPROVAL_BAD_CODE           operator    -                    request=665f4b31-… attempt=1/5
    45  …  DESTINATION_REFUSED         coder       GITHUB_TOKEN         namespace=github action=http_get_with_auth destination=localhost:34317 reason=HOST_NOT_LISTED mode=enforce …
    49  …  HONEYTOKEN_TRIGGERED        -           AWS_ROOT_PRODUCTION  {"severity": "critical", "agent": "intern-bot", "namespace": "aws", …}
    51  …  HONEY_CAPABILITY_TRIGGERED  -           -                    {"agent": "intern-bot", "capability": "aws.admin.full", …, "severity": "critical" …}
-   53  …  TOKEN_REVOKED               intern-bot  -                    token=tok_93c19255… agent=intern-bot scopes=agent expires=never by=…
-   54  …  AUTH_FAILED                 -           -                    ip=127.0.0.1 POST /v1/secrets/aws/AWS_ROOT_PRODUCTION/use reason=invalid token=a76680c1
+   53  …  TOKEN_REVOKED               intern-bot  -                    token=tok_… agent=intern-bot scopes=agent expires=never by=…
+   54  …  AUTH_FAILED                 -           -                    ip=127.0.0.1 POST /v1/secrets/aws/AWS_ROOT_PRODUCTION/use reason=invalid token=…
 
 [operator] $ rgt-vault verify-audit
    OK

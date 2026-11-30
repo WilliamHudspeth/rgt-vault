@@ -53,7 +53,7 @@ cmd operator ok "requests list" requests list
 assert_has "the list marks the 2FA request" "2fa" "$OUT"
 cmd operator fail "wrong code" requests approve "$ID" --totp-code 000000
 assert_has "bad code refused" "invalid or missing 2FA code" "$OUT"
-CODE=$(totp_code)
+CODE=$(totp_code 0)
 cmd operator ok "good code" requests approve "$ID" --totp-code "$CODE"
 wait "$ADMIN_PID" || true
 [ "$(cat "$DEMO/.admin.rc")" -eq 0 ] || die "the admin call failed after approval"

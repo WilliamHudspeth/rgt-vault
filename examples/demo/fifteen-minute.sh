@@ -80,7 +80,8 @@ for _ in $(seq 100); do N=$(as operator requests list | grep -c 'GITHUB_ADMIN_TO
 [ "$N" -ge 2 ] || die "expected two pending admin requests"
 IDS=$(as operator requests list | awk -F'\t' '$3 == "github/GITHUB_ADMIN_TOKEN" { print $1 }')
 ID1=$(printf '%s\n' "$IDS" | sed -n 1p); ID2=$(printf '%s\n' "$IDS" | sed -n 2p)
-CODE=$(totp_code)
+# five-minute.sh already spent the code of the current 30-second step: take the next step's.
+CODE=$(totp_code 30)
 cmd operator ok "first use of the code" requests approve "$ID1" --totp-code "$CODE"
 cmd operator fail "second use of the same code" requests approve "$ID2" --totp-code "$CODE"
 assert_has "replay refused" "already used" "$OUT"

@@ -32,6 +32,7 @@ fi
 export DEMO
 mkdir -p "$DEMO"; chmod 700 "$DEMO"
 START=$(date +%s)
+export RGT_DEMO_T0=$START   # step headers show the seconds since the start
 
 # The real state must come out of this run exactly as it went in.
 WATCHED=("$REAL_HOME/.secure-vault" "$REAL_HOME/.config/rgt-vault")
