@@ -99,10 +99,24 @@ func (e *endpoint) send(ctx context.Context, cfg *Config, log *slog.Logger, r *o
 
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return nil, e.mapErr(r, err)
+		mapped := e.mapErr(r, err)
+		switch {
+		case resp != nil:
+			// A redirect the backstop refused: the request to this (allowed)
+			// host was sent and answered, so the credential did reach it.
+			// The refusal itself has its DESTINATION_REFUSED row.
+			markSent(ctx, u, statusClass(resp.StatusCode))
+			_ = resp.Body.Close() // net/http closes it already; closing twice is safe
+		case !errors.Is(mapped, ErrDestinationRefused):
+			// A transport failure after dispatch (a dial refused by the
+			// backstop sent nothing and is not an executed action).
+			markSent(ctx, u, "error")
+		}
+		return nil, mapped
 	}
 	defer func() { _ = resp.Body.Close() }()
 	host := u.Hostname()
+	markSent(ctx, u, statusClass(resp.StatusCode))
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, cfg.MaxResponseBytes+1))
 	if err != nil {

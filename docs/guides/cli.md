@@ -135,6 +135,80 @@ rgt-vault --db ~/.secure-vault/vault.db --policy policy.yaml \
     get OPENAI_API_KEY --namespace openai --purpose inference --offline
 ```
 
+## Audit
+
+```bash
+rgt-vault audit                                   # table on a terminal, JSON when piped
+rgt-vault audit --no-noise --since 1h             # last hour without request rows and allowed HOOK_* rows
+rgt-vault audit --action ACTION_EXECUTED --agent coder
+rgt-vault audit --action 'LEASE_*' --action DESTINATION_REFUSED --secret GITHUB_TOKEN
+rgt-vault audit --follow --no-noise               # keep printing new rows (Ctrl-C to stop)
+rgt-vault audit --json | jq .                     # the server's JSON, unchanged
+```
+
+On a terminal `audit` prints an aligned table, oldest row first and the newest last:
+`ID  TIME (UTC)  ACTION  AGENT  SECRET  DETAIL`. The detail is shortened to 100 characters
+(`--wide` shows all of it), and control characters in it are shown as `?`. When stdout is not a
+terminal, or with `--json`, the output is exactly what it was before: the server's
+`{"entries": [...]}`, newest first, byte for byte. `--table` forces the table when piped.
+
+| Flag | Meaning |
+|---|---|
+| `--limit N` | Rows to fetch, newest first (default 100, server maximum 1000). |
+| `--action GLOB` | Action name or glob, case-insensitive; repeat for several (`'LEASE_*'`). |
+| `--agent NAME` | One agent: the row's `agent_id`, or the `Agent: NAME` in the vault's lease rows (they leave `agent_id` empty). |
+| `--secret NAME` | One secret, by name (rows do not store the namespace). |
+| `--since WHEN` | A duration back from now (`90m`, `36h`, `7d`) or an RFC3339 time or date. |
+| `--no-noise` | Hide `HTTP_API` and `HTTP_OPERATOR` rows, and `HOOK_*` rows whose hook decision is `allow`. A hook `deny` or `freeze` is recorded only as a `HOOK_<OP>` row, so it stays visible. |
+| `--follow` | Poll every 2 seconds and print rows with a higher id; with `--json` one object per line. |
+
+The filters run in the client over the newest `--limit` rows, so a filter finds rows only inside
+that window; raise `--limit` to look further back. When the window was full (the server returned
+`--limit` rows) a filtered read prints `note: searched only the newest N rows; …` on stderr (at the
+1000-row maximum the note says older rows cannot be reached: the server has no paging), and
+`--json` adds `"truncated": true, "scanned": N` (the shape the server uses for its own filtered
+reads), so an empty answer is never mistaken for "no such event". With a filter, `--json` prints
+`{"entries": [...]}` holding only the matching entries. `--since` leaves out a row whose timestamp
+cannot be read and says so on stderr.
+
+### What a `use` writes
+
+One `use` of `http_get_with_auth` produces these rows, oldest first:
+
+| Action | Agent column | Details |
+|---|---|---|
+| `LEASE_GRANTED` | empty (`Agent: coder` in the details) | the vault's own lease row |
+| `ACTION_EXECUTED` | `coder` | `namespace=github agent=coder action=http_get_with_auth destination=api.github.com:443 status=2xx` |
+| `LEASE_RETURNED` | empty | |
+
+`ACTION_EXECUTED` (RGT-527) is written once for every HTTP action (`http_get_with_auth`,
+`http_post_with_auth`, `openai_chat`) that was **sent**, on both `POST /v1/secrets/{ns}/{name}/use`
+and the `secrets.use` capability. `secret_name` is the secret; `destination` is `host:port`
+(443 when the URL has none, IPv6 literals in brackets); `status` is the response class
+(`2xx`, `3xx`, `4xx`, `5xx`) or `error` when the request was attempted but no response was read
+(a refused connection also writes `error`). The agent is in the `agent_id` column and, because that
+column is not part of the audit hash, also as `agent=` in the hashed details; `audit` shows the
+hashed value, so a forged `agent_id` is visible and a forged `agent=` breaks `verify-audit`. The row
+never holds the URL path, the query, a header, a body or the secret. It is written after the
+response status is known, so a `4xx`/`5xx` answer that makes the action fail has its row too.
+
+Not written: a request refused before it was sent (a destination that is not on the secret's list
+writes `DESTINATION_REFUSED` instead, see below; a bad URL or parameter, a blocked address, an
+unusable secret), and `echo`, which sends nothing. A dial that the destination backstop refuses
+writes `DESTINATION_REFUSED` only, because nothing was sent. `serve` follows no redirects, so there a 302 produces only an `ACTION_EXECUTED` row with `status=3xx`.
+Where redirects are enabled (embedders of the library), a redirect the backstop refuses writes
+`DESTINATION_REFUSED` and also an `ACTION_EXECUTED` row (class `3xx`) for the first request, which
+did reach the allowed host with the credential. If the row cannot be written the action's result
+is withheld and the caller gets HTTP 500 with the class `AuditFailureAfterSendError` and a text that
+says the request **was** sent and must **not** be retried (a retry would send it again). The audit
+record is the point of the row. The chain stays compatible with the Python line: the new action is
+an ordinary additive row and no existing row or hash input changes.
+
+The TUI audit stream (`a`) shows `ACTION_EXECUTED` as `host:port status action`. The TUI and the raw
+`--json` output show the `agent_id` column as stored; only the table (and `--agent`) use the hashed
+`agent=`. A forgery of the `agent_id` column alone still passes `verify-audit`, by design: that column
+is outside the hash input, which cannot change while the Python line reads the same chain.
+
 ## Offline commands
 
 ```bash
