@@ -266,6 +266,13 @@ func (v *Vault) load(ctx context.Context) error {
 		return fmt.Errorf("vault: stat keychain: %w", statErr)
 	}
 
+	if b, ok := v.provider.(VaultPathBinder); ok {
+		abs, err := filepath.Abs(v.keychainPath)
+		if err != nil {
+			return err
+		}
+		b.BindVaultPath(abs)
+	}
 	if b, ok := v.provider.(VaultBinder); ok {
 		if err := b.BindVault(v.vaultID); err != nil {
 			return err
