@@ -137,14 +137,20 @@ func mcpAgentLabel(flagVal string) string {
 }
 
 func main() {
-	if servecmd.ArgsRunServe(os.Args[1:]) {
-		// RGT-540: keep a SIGUSR1/SIGUSR2 sent while serve starts up.
+	os.Exit(mainArgs(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+// mainArgs is main without the exit: it starts the freeze-signal capture
+// when the command is serve (RGT-540), then runs the CLI until SIGINT or
+// SIGTERM.
+func mainArgs(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if servecmd.ArgsRunServe(args) {
+		// Keep a SIGUSR1/SIGUSR2 sent while serve starts up.
 		servecmd.CaptureFreezeSignalsEarly()
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := runContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
-	stop()
-	os.Exit(code)
+	defer stop()
+	return runContext(ctx, args, stdin, stdout, stderr)
 }
 
 // run executes the CLI with the given arguments and streams and returns the

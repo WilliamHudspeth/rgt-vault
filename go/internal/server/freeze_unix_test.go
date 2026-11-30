@@ -106,6 +106,33 @@ func TestFreezeDirSymlinks(t *testing.T) {
 		t.Fatalf("symlink in a world-writable directory: %v", err)
 	}
 
+	// 1b. Two hops: a link in a private directory that points at a link in
+	// the world-writable one (round-3 MED-1). Refused too.
+	if err := os.Symlink(filepath.Join(gw, "link"), filepath.Join(root, "plink")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openFreezeStack(t, filepath.Join(root, "plink", "freeze"), false); err == nil ||
+		!strings.Contains(err.Error(), filepath.Join(gw, "link")) {
+		t.Fatalf("two-hop symlink through a world-writable directory: %v", err)
+	}
+	// A relative two-hop chain too.
+	if err := os.Symlink(filepath.Join("gw", "link"), filepath.Join(root, "rlink")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openFreezeStack(t, filepath.Join(root, "rlink", "freeze"), false); err == nil {
+		t.Fatal("relative two-hop symlink through a world-writable directory accepted")
+	}
+	// A symlink loop is an error, not a hang.
+	if err := os.Symlink(filepath.Join(root, "loopb"), filepath.Join(root, "loopa")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "loopa"), filepath.Join(root, "loopb")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openFreezeStack(t, filepath.Join(root, "loopa", "freeze"), true); err == nil {
+		t.Fatal("a symlink loop was accepted")
+	}
+
 	// 2. A link in a private directory is accepted and resolved once.
 	link := filepath.Join(root, "link")
 	if err := os.Symlink(target, link); err != nil {

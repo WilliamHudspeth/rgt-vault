@@ -25,6 +25,25 @@ func CaptureFreezeSignalsEarly() {
 	}
 }
 
+// EarlyCaptureActive reports whether an early capture is waiting for Run
+// (tests of the mains).
+func EarlyCaptureActive() bool {
+	early.mu.Lock()
+	defer early.mu.Unlock()
+	return early.s != nil
+}
+
+// StopEarlyCapture stops and drops an early capture no Run took (tests).
+func StopEarlyCapture() {
+	early.mu.Lock()
+	s := early.s
+	early.s = nil
+	early.mu.Unlock()
+	if s != nil {
+		s.Stop()
+	}
+}
+
 // takeFreezeSignals hands the early capture to Run, or starts one now.
 func takeFreezeSignals() *hooks.FreezeSignals {
 	early.mu.Lock()

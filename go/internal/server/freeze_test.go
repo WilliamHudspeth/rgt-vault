@@ -424,7 +424,7 @@ func TestFreezeControllerNilSafe(t *testing.T) {
 	_ = fmt.Sprint(fc)
 }
 
-// privateDir returns a fresh 0700 directory: the freeze file's directory
+// privateDir returns a fresh 0700 directory, resolved: the freeze file's directory
 // must not be writable by others (the test umask may be 002).
 func privateDir(t *testing.T) string {
 	t.Helper()
@@ -432,5 +432,12 @@ func privateDir(t *testing.T) string {
 	if err := os.Chmod(d, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return d
+	// The server watches and reports the RESOLVED path (macOS /var ->
+	// /private/var, Windows short names, a symlinked TMPDIR): compare with
+	// that.
+	r, err := filepath.EvalSymlinks(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }

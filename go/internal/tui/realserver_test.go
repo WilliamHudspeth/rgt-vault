@@ -49,6 +49,9 @@ func startReal(t *testing.T) *realEnv {
 	t.Helper()
 	dir := t.TempDir()
 	_ = os.Chmod(dir, 0o700) // the freeze file directory must be private
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = r // the server reports the resolved freeze file path
+	}
 	secret, err := totp.GenerateSecret(20)
 	if err != nil {
 		t.Fatal(err)

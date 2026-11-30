@@ -26,6 +26,9 @@ func TestServeFreezeFileAndSignals(t *testing.T) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = r // serve logs the resolved freeze file path
+	}
 	store := filepath.Join(dir, "tokens.json")
 	freeze := filepath.Join(dir, "freeze")
 	policy := filepath.Join(dir, "policy.yaml")
@@ -203,4 +206,60 @@ func signalSelf(t *testing.T, s syscall.Signal) {
 	if err := syscall.Kill(os.Getpid(), s); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Round-3 LOW-2: Run takes over the capture main started, so a SIGUSR1
+// that arrived before Run (here: before execute is even called) freezes
+// the vault once it is open.
+func TestServeTakesOverTheEarlyCapture(t *testing.T) {
+	CaptureFreezeSignalsEarly()
+	t.Cleanup(StopEarlyCapture)
+	signalSelf(t, syscall.SIGUSR1)
+	time.Sleep(50 * time.Millisecond) // buffered by the early capture
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(dir, "tokens.json")
+	op, _, err := auth.OpenStore(store).Mint(auth.MintOptions{Agent: "ops", Scopes: []auth.Scope{auth.ScopeOperator}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := map[string]string{"RGT_VAULT_DB": filepath.Join(dir, "vault", "vault.db"), "RGT_VAULT_TOKEN_STORE": store}
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan string, 1)
+	done := make(chan error, 1)
+	logs := &syncBuf{}
+	go func() {
+		done <- execute(ctx, []string{"--port", "0"}, Env{Getenv: env(e), Logger: log.New(logs, "", 0),
+			Ready: func(a string) { ready <- a }})
+	}()
+	var addr string
+	select {
+	case addr = <-ready:
+	case err := <-done:
+		t.Fatalf("serve exited early: %v\n%s", err, logs)
+	case <-time.After(15 * time.Second):
+		t.Fatal("server did not start")
+	}
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	if EarlyCaptureActive() {
+		t.Fatal("Run did not take over the early capture")
+	}
+	req, _ := http.NewRequest("GET", "http://"+addr+"/healthz", nil)
+	req.Header.Set("Authorization", "Bearer "+op)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var m map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&m)
+	if m["frozen"] != true {
+		t.Fatalf("the SIGUSR1 caught by main's capture was lost: %v\n%s", m, logs)
+	}
+	signalSelf(t, syscall.SIGUSR2)
 }

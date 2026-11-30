@@ -11,20 +11,24 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
+// maxFreezeSymlinkHops bounds the symlinks followed while resolving the
+// freeze file's directory (a loop is an error).
+const maxFreezeSymlinkHops = 40
+
 // resolveFreezeFile turns --freeze-file into the path the server watches,
-// and lists what makes it unsafe (RGT-540 review L-2, MED-2).
+// and lists what makes it unsafe (RGT-540 review L-2, MED-2, round-3 MED-1).
 //
 //   - The directory must exist (else an error): a typo would leave the
 //     operator unable to freeze.
-//   - The server watches the RESOLVED path (symlinks in the directory part
-//     evaluated once, at start-up). A symlink retargeted later cannot make
-//     the server look elsewhere while the operator's file still exists.
+//   - The directory part is resolved ONE SYMLINK AT A TIME, at start-up,
+//     and the server watches the result. Every symlink met on the way
+//     (including a symlink reached through another symlink) must sit in a
+//     directory that passes secfile.CheckDir: whoever could replace any of
+//     them could send the operator's "touch PATH" to a directory the server
+//     does not watch.
 //   - The resolved directory and its ancestors must pass secfile.CheckDir
 //     (Unix: owned by the euid or root, not group/other-writable, a
 //     root-owned sticky ancestor accepted; Windows: no reparse points).
-//   - Every symlink in the path as given must sit in a directory that
-//     passes the same check: whoever could replace that link could send the
-//     operator's "touch PATH" to a directory the server does not watch.
 //
 // The final component is not resolved: any directory entry there, even a
 // symlink (dangling or not), asserts the freeze.
@@ -38,7 +42,12 @@ func resolveFreezeFile(raw string) (resolved string, problems []string, err erro
 		return "", nil, fmt.Errorf("freeze file: %w", err)
 	}
 	dir := filepath.Dir(abs)
-	rdir, err := filepath.EvalSymlinks(dir)
+	rdir, problems, err := resolveDirHops(dir)
+	if err == nil {
+		// Canonical spelling (Windows: long names, case), the same that
+		// filepath.EvalSymlinks gives anyone comparing paths.
+		rdir, err = filepath.EvalSymlinks(rdir)
+	}
 	if err == nil {
 		var fi os.FileInfo
 		if fi, err = os.Stat(rdir); err == nil && !fi.IsDir() {
@@ -46,25 +55,67 @@ func resolveFreezeFile(raw string) (resolved string, problems []string, err erro
 		}
 	}
 	if err != nil {
-		return "", nil, fmt.Errorf("freeze file %s: its directory %s does not exist or is not a directory: create it "+
-			"(owned by you or root, not writable by group or others)", abs, dir)
+		return "", nil, fmt.Errorf("freeze file %s: its directory %s does not exist or is not a directory (%v): create it "+
+			"(owned by you or root, not writable by group or others)", abs, dir, err)
 	}
-	resolved = filepath.Join(rdir, filepath.Base(abs))
 	if err := secfile.CheckDir(rdir); err != nil {
 		problems = append(problems, freezeDirText(err))
 	}
-	for cur := dir; ; cur = filepath.Dir(cur) {
-		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
-			if cerr := secfile.CheckDir(filepath.Dir(cur)); cerr != nil {
-				problems = append(problems, fmt.Sprintf("the path goes through the symlink %s, which sits in an unprotected "+
-					"directory (%s)", cur, freezeDirText(cerr)))
-			}
+	return filepath.Join(rdir, filepath.Base(abs)), problems, nil
+}
+
+// resolveDirHops resolves dir component by component, following each
+// symlink by one Readlink, and checks the (already resolved) directory that
+// holds every symlink it meets.
+func resolveDirHops(dir string) (string, []string, error) {
+	var problems []string
+	vol := filepath.VolumeName(dir)
+	cur := vol + string(filepath.Separator)
+	rest := splitPath(dir[len(vol):])
+	hops := 0
+	for len(rest) > 0 {
+		c := rest[0]
+		rest = rest[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur) // cur is fully resolved, so ".." is exact
+			continue
 		}
-		if filepath.Dir(cur) == cur {
-			break
+		next := filepath.Join(cur, c)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			return "", nil, err
+		}
+		if fi.Mode()&fs.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if hops++; hops > maxFreezeSymlinkHops {
+			return "", nil, fmt.Errorf("too many symlinks")
+		}
+		if cerr := secfile.CheckDir(cur); cerr != nil {
+			problems = append(problems, fmt.Sprintf("the path goes through the symlink %s, which sits in an unprotected "+
+				"directory (%s)", next, freezeDirText(cerr)))
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", nil, err
+		}
+		if filepath.IsAbs(target) {
+			tv := filepath.VolumeName(target)
+			cur = tv + string(filepath.Separator)
+			rest = append(splitPath(target[len(tv):]), rest...)
+		} else {
+			rest = append(splitPath(target), rest...)
 		}
 	}
-	return resolved, problems, nil
+	return cur, problems, nil
+}
+
+func splitPath(p string) []string {
+	return strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == filepath.Separator })
 }
 
 // freezeDirText rewords a secfile directory refusal (written for key files)

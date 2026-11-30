@@ -132,17 +132,25 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 		return
 	}
 	ns, name := parts[0], parts[1]
-	// Bound a decoy flood the way the unfrozen path does: the agent's lease
-	// rate limit runs before the honeytoken check there, so a flood yields
-	// RATE_LIMITED instead of one row per hit. Here the row is skipped.
+	ctx := context.WithoutCancel(r.Context())
+	// Read-only lookup first (round-3 LOW-3): an ordinary request while
+	// frozen is never charged to any limiter, so a freeze cannot use up an
+	// agent's lease budget or hide a later decoy hit.
+	if isHoney, err := h.Vault.IsHoneytoken(ctx, ns, name); err != nil || !isHoney {
+		if err != nil {
+			log.Printf("WARNING: honeytoken lookup while frozen failed: %s", LogSafe(err.Error()))
+		}
+		return
+	}
+	// Bound a decoy flood: at most frozenHoneyLimit rows per agent per
+	// window, from a limiter of its own (the lease limiter is untouched).
 	limitKey := p.Agent
 	if limitKey == "" {
 		limitKey = agent
 	}
-	if rl := h.Vault.RateLimiter(); rl != nil && !rl.Allow(limitKey) {
+	if !h.frozenHoneyLimiter().Allow(limitKey) {
 		return
 	}
-	ctx := context.WithoutCancel(r.Context())
 	hit, err := h.Vault.RecordHoneytokenAccess(ctx, ns, name, agent, purpose)
 	if err != nil {
 		log.Printf("WARNING: honeytoken check while frozen failed: %s", LogSafe(err.Error()))
@@ -162,4 +170,21 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 	}
 	h.notify(ctx, approval.Event{Kind: approval.EventKind("HONEYTOKEN_TRIGGERED"), Agent: agent,
 		Detail: detail + suppressedSuffix(suppressed), Time: time.Now()})
+}
+
+// frozenHoneyLimit bounds the HONEYTOKEN_TRIGGERED rows one agent can cause
+// while the vault is frozen (per frozenHoneyWindow), like the lease limit
+// bounds them when it is not.
+const (
+	frozenHoneyLimit  = vault.DefaultRateLimit
+	frozenHoneyWindow = vault.DefaultRateWindow
+)
+
+func (h *Handlers) frozenHoneyLimiter() *vault.RateLimiter {
+	h.frozenHoneyOnce.Do(func() {
+		if h.frozenHoney == nil {
+			h.frozenHoney = vault.NewRateLimiter(frozenHoneyLimit, frozenHoneyWindow)
+		}
+	})
+	return h.frozenHoney
 }

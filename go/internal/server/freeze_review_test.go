@@ -342,24 +342,49 @@ func TestFreezeHoneytokenStillTrips(t *testing.T) {
 	}
 }
 
-// LOW-5: a decoy flood while frozen is bounded like the unfrozen path: rows
-// stop at the agent's rate limit, and one security event per token per
+// LOW-5: a decoy flood while frozen is bounded: at most 100 rows per agent
+// per window (a limiter of its own), and one security event per token per
 // window carries the suppressed count.
 func TestFreezeHoneytokenFloodIsBounded(t *testing.T) {
-	f := newFreezeEnv(t, false, nil, func(o *StackOptions) { o.RateLimit, o.RateWindow = 10, time.Minute })
+	f := newFreezeEnv(t, false, nil, nil)
 	if err := f.stack.Vault.AddHoneytoken(context.Background(), "prod", "decoy"); err != nil {
 		t.Fatal(err)
 	}
 	f.freeze()
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 130; i++ {
 		c, m, _ := f.do("GET", "/v1/secrets/prod/decoy", f.alice, nil)
 		wantFrozen(t, "decoy flood", c, m)
 	}
-	if n := len(f.rows("HONEYTOKEN_TRIGGERED")); n == 0 || n > 10 {
-		t.Fatalf("HONEYTOKEN_TRIGGERED rows for 50 hits with a limit of 10: %d", n)
+	if n := len(f.rows("HONEYTOKEN_TRIGGERED")); n != vault.DefaultRateLimit {
+		t.Fatalf("HONEYTOKEN_TRIGGERED rows for 130 hits: %d, want %d", n, vault.DefaultRateLimit)
 	}
 	if n := f.h2Env.notes.count("HONEYTOKEN_TRIGGERED"); n != 1 {
 		t.Fatalf("security events for a flood: %d", n)
+	}
+}
+
+// Round-3 LOW-3: ordinary requests while frozen are charged to no limiter:
+// they cannot hide a later decoy hit, and the agent is not rate limited
+// once the freeze ends.
+func TestFreezeOrdinaryRequestsDoNotUseTheLeaseBudget(t *testing.T) {
+	f := newFreezeEnv(t, false, nil, func(o *StackOptions) { o.RateLimit, o.RateWindow = 5, time.Hour })
+	f.seed("prod", "real", "v", false)
+	if err := f.stack.Vault.AddHoneytoken(context.Background(), "prod", "decoy"); err != nil {
+		t.Fatal(err)
+	}
+	f.freeze()
+	for i := 0; i < 20; i++ {
+		c, m, _ := f.do("POST", "/v1/secrets/prod/real/use", f.alice, map[string]any{"action": "echo", "purpose": "p"})
+		wantFrozen(t, "ordinary use", c, m)
+	}
+	c, m, _ := f.do("GET", "/v1/secrets/prod/decoy", f.alice, nil)
+	wantFrozen(t, "decoy after many frozen requests", c, m)
+	if n := len(f.rows("HONEYTOKEN_TRIGGERED")); n != 1 {
+		t.Fatalf("the decoy hit after 20 frozen requests left %d rows", n)
+	}
+	f.thaw()
+	if c, m, _ := f.do("POST", "/v1/secrets/prod/real/use", f.alice, map[string]any{"action": "echo", "purpose": "p"}); c != 200 {
+		t.Fatalf("use right after the freeze: %d %v (the freeze used up the lease budget?)", c, m)
 	}
 }
 

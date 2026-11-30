@@ -82,3 +82,18 @@ func (v *Vault) RecordHoneytokenAccess(ctx context.Context, namespace, name, age
 	})
 	return hit, err
 }
+
+// IsHoneytoken reports, read-only, whether (namespace, name) is a
+// registered honeytoken. It writes nothing; invalid parameters are not one.
+func (v *Vault) IsHoneytoken(ctx context.Context, namespace, name string) (bool, error) {
+	if validateParams(pNamespace(namespace), pName(name)) != nil {
+		return false, nil
+	}
+	var hit bool
+	err := v.withR(func() error {
+		var err error
+		hit, err = v.store.IsHoneytoken(ctx, namespace, name)
+		return err
+	})
+	return hit, err
+}

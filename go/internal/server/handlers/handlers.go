@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
@@ -71,6 +72,10 @@ type Handlers struct {
 	gated gatedOps
 	// events coalesces repeated security events (approvalflow.go).
 	events eventLimiter
+	// frozenHoney bounds honeytoken rows while frozen (freeze.go); set it
+	// before use to change the limit (tests).
+	frozenHoney     *vault.RateLimiter
+	frozenHoneyOnce sync.Once
 }
 
 func (h *Handlers) capabilityList() []*capabilities.Spec {

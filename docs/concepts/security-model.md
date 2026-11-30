@@ -23,9 +23,10 @@ The system fails closed under all error conditions:
   so does any error other than "does not exist" (a permission error freezes: fail closed).
 * **The in-memory freeze** is set: `SIGUSR1` sets it, `SIGUSR2` clears it (Unix only; on Windows use the file).
   `rgt-vault serve` starts capturing these signals in `main`, before it parses its flags or opens the vault, so a
-  `SIGUSR1` sent while the vault is still opening is applied as soon as it is open. (A signal that arrives in the
-  first moments of process start-up, before the Go runtime runs `main`, takes the default action and ends the
-  process.) The signal freeze lives in memory only: **any restart lifts it** (including a systemd `Restart=`). Use
+  `SIGUSR1` sent while the vault is still opening is applied as soon as it is open. There is a short window at
+  process start (measured at 2-5 ms) where a signal is not kept: before the Go runtime has started it takes the
+  kernel's default action (the process ends), and after that but before `main` runs Go ignores it (the signal is
+  **silently dropped**). Check `rgt-vault status` after a signal sent right after a start, or use the file. The signal freeze lives in memory only: **any restart lifts it** (including a systemd `Restart=`). Use
   the file for a durable freeze; a freeze file present at start-up makes `serve` start frozen (audited as
   `VAULT_FROZEN`, "frozen at start-up").
 * Under a storm of `SIGUSR1`/`SIGUSR2`, POSIX may coalesce signals, so the end state is not defined; a single
@@ -70,7 +71,8 @@ While frozen:
   `--require-approval-for`) are denied when the freeze starts, nothing new is parked, and an approval that races
   the freeze is overridden; a secret leased just before the freeze is not handed out or sent to an action;
 * a honeytoken still trips: a lease, use or fingerprint of a decoy while frozen writes the same
-  `HONEYTOKEN_TRIGGERED` row as when not frozen (bounded by the agent's lease rate limit, as when not frozen) and
+  `HONEYTOKEN_TRIGGERED` row as when not frozen (at most 100 per agent per hour; ordinary requests while frozen are
+  charged to no rate limit) and
   sends a security event (at most one per token every 10 seconds, with the number suppressed); the caller gets the
   same 503 as for any other name;
 * the operator can still read and verify the audit log, list the (empty) approval queue and deny requests;
@@ -80,8 +82,9 @@ While frozen:
 
 Every transition writes an audit row (`VAULT_FROZEN` with the reason and the number of pending approvals denied,
 `VAULT_UNFROZEN`) and sends a security event to the log and the security webhook. The freeze file is polled
-every second for these transitions; enforcement does not wait for the poll, so a file freeze shorter than the poll
-interval is enforced but may leave no audit row. In the TUI, `P` (after `y`) creates
+every second for these transitions; enforcement does not wait for the poll, so a file freeze that lasts less than
+the poll interval (1 s) is enforced for its duration but is **not audited**: no `VAULT_FROZEN`/`VAULT_UNFROZEN` row
+and no security event (the requests it refused are still in the audit log as 503s). In the TUI, `P` (after `y`) creates
 the freeze file the server reports, when the TUI runs on the server's host.
 
 ## Blast Radius Reduction

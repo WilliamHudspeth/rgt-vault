@@ -77,5 +77,9 @@ func privateDir(t *testing.T) string {
 	if err := os.Chmod(d, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return d
+	r, err := filepath.EvalSymlinks(d) // the server watches the resolved path
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
