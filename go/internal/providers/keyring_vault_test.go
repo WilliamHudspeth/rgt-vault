@@ -581,3 +581,107 @@ func TestKeyringCrashSafety(t *testing.T) {
 		})
 	}
 }
+
+// TestLiveKeyringTwoVaults is acceptance 1 and the shared-entry path against
+// the REAL OS keyring (Credential Manager / Secret Service / Keychain), under
+// a throw-away service name. Opt-in: RGT_TEST_REAL_KEYRING=1.
+func TestLiveKeyringTwoVaults(t *testing.T) {
+	if os.Getenv("RGT_TEST_REAL_KEYRING") != "1" {
+		t.Skip("set RGT_TEST_REAL_KEYRING=1 to test against the real OS keyring")
+	}
+	service := fmt.Sprintf("rgt_vault_live535_%d", os.Getpid())
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reg := filepath.Join(root, "cfg", providers.KeyringRegistryFile)
+	var ids []string
+	t.Cleanup(func() {
+		providers.DeleteRealEntryForTest(service, "master_key", true)
+		for _, id := range ids {
+			providers.DeleteRealEntryForTest(service, providers.OwnAccount("master_key", id), false)
+			providers.DeleteRealEntryForTest(service, providers.PrevAccount("master_key", id), false)
+		}
+	})
+	mk := func() *providers.KeyringProvider {
+		p := providers.NewKeyringProvider(service, "master_key")
+		p.RegistryPath = reg
+		p.Warn = func(s string) { t.Log(s) }
+		return p
+	}
+	newV := func(name string, prov vault.MasterProvider) string {
+		d := filepath.Join(root, name)
+		_ = os.MkdirAll(d, 0o700)
+		v, err := openWith(d, prov)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setS(t, v, "s", name)
+		ids = append(ids, v.VaultID())
+		_ = v.Close()
+		return d
+	}
+	rotate := func(d string) error {
+		v, err := openWith(d, mk())
+		if err != nil {
+			return err
+		}
+		defer v.Close()
+		return v.RotateMaster(context.Background())
+	}
+	check := func(d, want string) {
+		t.Helper()
+		v, err := openWith(d, mk())
+		if err != nil {
+			t.Fatalf("open %s: %v", want, err)
+		}
+		mustGet(t, v, "s", want)
+		_ = v.Close()
+	}
+	// 1. Two new vaults: own entries; rotating A leaves B readable.
+	a, b := newV("a", mk()), newV("b", mk())
+	if err := rotate(a); err != nil {
+		t.Fatal(err)
+	}
+	check(a, "a")
+	check(b, "b")
+	t.Logf("two new vaults, own entries %q and %q: rotate A ok, B still opens",
+		providers.OwnAccount("master_key", ids[0]), providers.OwnAccount("master_key", ids[1]))
+
+	// 2. Two legacy (shared-entry) vaults: rotation refused, migrate, rotate.
+	c := newV("c", legacy{providers.NewKeyringProvider(service, "master_key")})
+	d := newV("d", legacy{providers.NewKeyringProvider(service, "master_key")})
+	check(c, "c")
+	check(d, "d")
+	if err := rotate(c); err == nil || !strings.Contains(err.Error(), "shared with 1 other vault") {
+		t.Fatalf("shared rotation: %v", err)
+	}
+	t.Log("shared-entry rotation refused while another known vault uses the entry")
+	p := mk()
+	v, err := openWith(c, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = v.Close()
+	if err := p.MigrateToOwnEntry(func() error {
+		v, err := openWith(c, mk())
+		if err != nil {
+			return err
+		}
+		return v.Close()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rotate(c); err != nil {
+		t.Fatalf("rotate after migrate: %v", err)
+	}
+	check(c, "c")
+	check(d, "d")
+	// Python's view of D: the shared entry, unchanged.
+	pv, err := openWith(d, legacy{providers.NewKeyringProvider(service, "master_key")})
+	if err != nil {
+		t.Fatalf("shared-entry view of D: %v", err)
+	}
+	_ = pv.Close()
+	t.Log("migrated C rotated its own entry; D (shared entry) still opens, also without per-vault support")
+}

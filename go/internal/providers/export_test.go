@@ -100,3 +100,14 @@ func SetConfirmKeyringHook(t testing.TB, h func()) {
 	confirmKeyringHook = h
 	t.Cleanup(func() { confirmKeyringHook = old })
 }
+
+// DeleteRealEntryForTest removes a per-vault (or :prev) entry from the REAL
+// OS keyring, and the shared entry of service when shared is true (live
+// tests clean up after themselves).
+func DeleteRealEntryForTest(service, account string, shared bool) {
+	if shared {
+		cleanupLiveKeyring(service, account)
+		return
+	}
+	_ = platformOwnDelete(service, account)
+}
