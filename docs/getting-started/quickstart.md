@@ -112,6 +112,7 @@ rgt-vault status
 
 ```text expect
 Server OK: http://127.0.0.1:8765
+Frozen: false
 ```
 
 ## 4. Give an agent its own token

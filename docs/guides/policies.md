@@ -26,6 +26,11 @@ rules:
     action: "*"
 ```
 
+Rule keys are `effect`, `agent`, `namespace`, `purpose` and `action` (plus the top-level `destinations:` and
+`honey_capabilities:` sections below). The Python line also read a per-rule `ttl` (a lease lifetime). The Go server
+has no time-bound leases, so it **ignores `ttl`**: the key still parses, and `rgt-vault serve` logs a warning
+("ttl is ignored by the Go server") when a rule sets it.
+
 
 ## Destinations: where a secret may be sent (Go server, v0.4.0)
 

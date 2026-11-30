@@ -59,6 +59,9 @@ type Config struct {
 	AllowedOrigins []string
 	// MaxBodyBytes caps request bodies (<= 0 = DefaultMaxBodyBytes).
 	MaxBodyBytes int64
+	// Freeze is the operator's kill switch (Stack.Freeze, RGT-540). Nil
+	// means none: the server never reports itself frozen.
+	Freeze *FreezeController
 }
 
 // New returns the HTTP handler of the rgt-vault server over cfg.Vault, with
@@ -90,6 +93,10 @@ func New(cfg Config) (http.Handler, error) {
 		Capabilities: cfg.Capabilities,
 		Broker:       cfg.Broker,
 		Notifier:     cfg.Notifier,
+	}
+	if cfg.Freeze != nil {
+		h.Frozen = cfg.Freeze.Frozen
+		h.FreezeFile = cfg.Freeze.FreezeFile()
 	}
 	h.SetGatedOps(cfg.GatedOps)
 	var mw *Middleware

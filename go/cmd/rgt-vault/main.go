@@ -137,10 +137,20 @@ func mcpAgentLabel(flagVal string) string {
 }
 
 func main() {
+	os.Exit(mainArgs(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+// mainArgs is main without the exit: it starts the freeze-signal capture
+// when the command is serve (RGT-540), then runs the CLI until SIGINT or
+// SIGTERM.
+func mainArgs(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if servecmd.ArgsRunServe(args) {
+		// Keep a SIGUSR1/SIGUSR2 sent while serve starts up.
+		servecmd.CaptureFreezeSignalsEarly()
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := runContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
-	stop()
-	os.Exit(code)
+	defer stop()
+	return runContext(ctx, args, stdin, stdout, stderr)
 }
 
 // run executes the CLI with the given arguments and streams and returns the
@@ -373,7 +383,8 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runStatus(base, tr, stdout)
+			// The operator token (if any) also shows the kill switch state.
+			return runStatusToken(base, tr, stdout, resolveToken(token, operatorCmd))
 		},
 	}
 	statusCmd.Flags().BoolVar(&statusOffline, "offline", false, "summarise the database file directly (read-only)")

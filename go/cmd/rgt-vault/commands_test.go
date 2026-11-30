@@ -148,9 +148,15 @@ func TestSubcommands(t *testing.T) {
 			wantMethod: "POST", wantPath: "/v1/audit/verify", wantBody: map[string]any{}, wantCode: 1, wantErr: "server response has no verdict"},
 		{name: "audit", args: []string{"audit", "--limit", "5"}, status: 200, resp: `{"entries":[]}`,
 			wantMethod: "GET", wantPath: "/v1/audit", wantQuery: "limit=5", wantStdout: `{"entries":[]}` + "\n"},
-		{name: "status ok", args: []string{"status"}, status: 200, resp: `{"status":"ok"}`, noAuth: true,
-			wantMethod: "GET", wantPath: "/healthz", wantStdout: "Server OK: {URL}\n"},
-		{name: "status unhealthy", args: []string{"status"}, status: 503, resp: `{}`, noAuth: true,
+		// RGT-540: status sends the (operator) token so the authenticated
+		// /healthz detail can show the kill switch state.
+		{name: "status ok", args: []string{"status"}, status: 200, resp: `{"status":"ok"}`,
+			wantMethod: "GET", wantPath: "/healthz", wantStdout: "Server OK: {URL}\nFrozen: unknown (needs an audit or operator token)\n"},
+		{name: "status not frozen", args: []string{"status"}, status: 200, resp: `{"status":"ok","frozen":false}`,
+			wantMethod: "GET", wantPath: "/healthz", wantStdout: "Server OK: {URL}\nFrozen: false\n"},
+		{name: "status frozen", args: []string{"status"}, status: 200, resp: `{"status":"ok","frozen":true,"freeze_file":"/run/rgt/freeze"}`,
+			wantMethod: "GET", wantPath: "/healthz", wantStdout: "Server OK: {URL}\nFrozen: true (every vault operation is refused)\nFreeze file: \"/run/rgt/freeze\"\n"},
+		{name: "status unhealthy", args: []string{"status"}, status: 503, resp: `{}`,
 			wantMethod: "GET", wantPath: "/healthz", wantCode: 1, wantStdout: "Server unreachable: {URL} (HTTP 503)\n", wantErr: "unexpected status: 503"},
 	}
 

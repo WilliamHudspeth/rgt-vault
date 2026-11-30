@@ -42,3 +42,39 @@ func TestFreezeSignals(t *testing.T) {
 	stop()
 	stop() // idempotent
 }
+
+// A signal sent before Attach (while serve is still opening the vault) is
+// buffered and replayed, in order (review M-2 of RGT-540).
+func TestFreezeSignalsBufferedUntilAttach(t *testing.T) {
+	s := NotifyFreezeSignals()
+	defer s.Stop()
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGUSR1); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond) // delivered to the buffer, nobody attached
+	h := NewOffHook()
+	if h.Frozen() {
+		t.Fatal("frozen before attach")
+	}
+	s.Attach(h)
+	if !h.Frozen() {
+		t.Fatal("the SIGUSR1 sent before Attach was lost")
+	}
+	// USR1 then USR2 before attach: replayed in order, net unfrozen.
+	s2 := NotifyFreezeSignals()
+	defer s2.Stop()
+	s.Stop()
+	_ = syscall.Kill(syscall.Getpid(), syscall.SIGUSR1)
+	time.Sleep(20 * time.Millisecond)
+	_ = syscall.Kill(syscall.Getpid(), syscall.SIGUSR2)
+	time.Sleep(50 * time.Millisecond)
+	h2 := NewOffHook()
+	var reasons []string
+	h2.OnFreezeChange(func(_ bool, r string) { reasons = append(reasons, r) })
+	s2.Attach(h2)
+	if h2.Frozen() || len(reasons) != 2 || reasons[0] != "USR1 signal" || reasons[1] != "USR2 signal" {
+		t.Fatalf("replay: frozen=%v reasons=%v", h2.Frozen(), reasons)
+	}
+	s2.Stop()
+	s2.Attach(h2) // after Stop: no-op, no hang
+}

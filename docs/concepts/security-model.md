@@ -13,7 +13,86 @@ The system fails closed under all error conditions:
 * If no token verifier is configured.
 * If a token is expired or invalid.
 * If a webhook times out or denies the request.
-* If the system is placed into a "freeze" state by an operator.
+* If the system is placed into a "freeze" state by an operator (see the kill switch below).
+
+## Kill switch (freeze)
+`rgt-vault serve` has an operator kill switch (RGT-540). The vault is **frozen while either source asserts it**:
+
+* **The freeze file** (`serve --freeze-file PATH`, env `RGT_VAULT_FREEZE_FILE`) exists. Every request checks it
+  with `lstat`, so creating the file takes effect on the next request. A dangling symlink counts as present, and
+  so does any error other than "does not exist" (a permission error freezes: fail closed).
+* **The in-memory freeze** is set: `SIGUSR1` sets it, `SIGUSR2` clears it (Unix only; on Windows use the file).
+  `rgt-vault serve` starts capturing these signals in `main`, before it parses its flags or opens the vault, so a
+  `SIGUSR1` sent while the vault is still opening is applied as soon as it is open. There is a short window at
+  process start (measured at 2-5 ms) where a signal is not kept: before the Go runtime has started it takes the
+  kernel's default action (the process ends), and after that but before `main` runs Go ignores it (the signal is
+  **silently dropped**). Check `rgt-vault status` after a signal sent right after a start, or use the file. The signal freeze lives in memory only: **any restart lifts it** (including a systemd `Restart=`). Use
+  the file for a durable freeze; a freeze file present at start-up makes `serve` start frozen (audited as
+  `VAULT_FROZEN`, "frozen at start-up").
+* Under a storm of `SIGUSR1`/`SIGUSR2`, POSIX may coalesce signals, so the end state is not defined; a single
+  `SIGUSR1` sent afterwards always freezes.
+
+Precedence: `SIGUSR2` clears only the in-memory freeze. It never lifts a freeze that the file still asserts; the
+refused unfreeze is logged, audited as `VAULT_UNFREEZE_REFUSED` and sent as a security event. Removing the file
+ends only the file's freeze: a freeze set by `SIGUSR1` stays until `SIGUSR2`. There is no HTTP or MCP endpoint
+that unfreezes, so an agent cannot lift a freeze through the vault.
+
+**Where to put the freeze file.** A freeze file is durable only if its directory is. Do **not** use a systemd
+`RuntimeDirectory=` (such as `/run/rgt-vault`): systemd removes it on every stop or restart, and `/run` is a tmpfs
+that a reboot empties, so the freeze would silently end. Use a persistent, root-owned directory the operator
+controls, for example `/etc/rgt-vault/freeze/` (`sudo install -d -o root -g root -m 0755 /etc/rgt-vault/freeze`,
+then `--freeze-file /etc/rgt-vault/freeze/frozen`; freeze with `sudo touch /etc/rgt-vault/freeze/frozen`). The
+server only needs to look the file up, so a read-only `/etc` (`ProtectSystem=strict`) is fine.
+
+Checks at start-up:
+
+* The directory must exist, or `serve` refuses to start (a typo would leave you unable to freeze).
+* Symlinks in the directory part are resolved **once**, at start-up, and the server watches the resolved path; it
+  logs that path. A link retargeted later cannot make the server look elsewhere. The last component is not
+  resolved: any directory entry there, even a symlink, asserts the freeze.
+* **Unix:** the resolved directory and its ancestors, and the directory holding any symlink on the way, must be
+  owned by the server's user or root and not writable by group or others (a root-owned sticky ancestor such as
+  `/tmp` is accepted). Otherwise `serve` refuses to start, because whoever can write there can delete or redirect
+  the file and lift the freeze. `--allow-writable-freeze-dir` accepts it with a warning.
+* **Windows:** only the existence check and a refusal of reparse points (symlinks, junctions) apply; the directory's
+  ACL is **not** checked. Restrict it yourself so that only you, SYSTEM and Administrators can write to it.
+
+An agent running as the same Unix user as `serve` can still send `SIGUSR2` (which never lifts the file's freeze) or
+delete the file: run agents as a different user.
+
+While frozen:
+
+* every vault operation and every agent call (REST, and MCP, which goes through REST: `use`, `lease`, set, list,
+  fingerprint, revoke, policy simulate, capability execute and the capability/action listings, rotate, approve)
+  is refused **after** authentication with `503 {"error":"VaultFrozen","detail":"the vault is frozen by the
+  operator"}`; unauthenticated callers still get `401`, and the public `/healthz` does not reveal the state;
+* the vault itself refuses every hooked operation (its hook reports frozen), as a second layer;
+* requests waiting for operator approval (reads under `--require-approval`, operations under
+  `--require-approval-for`) are denied when the freeze starts, nothing new is parked, and an approval that races
+  the freeze is overridden; a secret leased just before the freeze is not handed out or sent to an action;
+* a honeytoken still trips: a lease, use or fingerprint of a decoy while frozen writes the same
+  `HONEYTOKEN_TRIGGERED` row as when not frozen (at most 100 per agent per hour; ordinary requests while frozen are
+  charged to no rate limit) and
+  sends a security event (at most one per token every 10 seconds, with the number suppressed); the caller gets the
+  same 503 as for any other name;
+* the operator can still read and verify the audit log, list the (empty) approval queue and deny requests;
+* `GET /healthz` with an audit or operator token shows `"frozen": true` and `"freeze_file"` (so the freeze file's
+  path is visible to every audit-scope token); `rgt-vault status`
+  prints `Frozen: true`; the TUI header shows `[FROZEN]`.
+
+Every transition writes an audit row (`VAULT_FROZEN` with the reason and the number of pending approvals denied,
+`VAULT_UNFROZEN`) and sends a security event to the log and the security webhook. The freeze file is polled
+every second for these transitions; enforcement does not wait for the poll, so a file freeze that lasts less than
+the poll interval (1 s) is enforced for its duration but is **not audited**: no `VAULT_FROZEN`/`VAULT_UNFROZEN` row
+and no security event (the requests it refused are still in the audit log as 503s). In the TUI, `P` (after `y`) creates
+the freeze file the server reports, when the TUI runs on the server's host.
 
 ## Blast Radius Reduction
 A stolen capability token only authorizes one specific action, bound to specific parameters, for a limited time. A stolen token cannot be used to extract the underlying secret, and an agent with arbitrary code execution cannot dump the secret because it never crosses the vault boundary.
+
+What the freeze does **not** cover:
+
+* the offline commands (`get --offline`, `export`, `import`, `honeytoken`, `status --offline`): they open the
+  database directly with the master secret, need no server and are operator-only;
+* in a gateway cutover (`cmd/gateway`), the Python backend: only the Go server is frozen;
+* an action or capability that was already running when the freeze began: it runs to completion.

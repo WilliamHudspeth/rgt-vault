@@ -442,3 +442,34 @@ curl -s -H "Authorization: Bearer $BOT_TOKEN" -H 'Content-Type: application/json
   `"v"` field: 2 to HMAC, 3 to Ed25519, anything else is refused. A v3 token is never checked with the HMAC key
   and the reverse. Details: [Capability tokens](capabilities.md).
 - Several `--harness-pubkey-file` flags trust several issuers, or the old and the new key during a rotation.
+
+## Kill switch: freeze the vault (RGT-540)
+
+```bash
+sudo install -d -o root -g root -m 0755 /etc/rgt-vault/freeze   # once: a persistent, root-owned directory
+rgt-vault serve --freeze-file /etc/rgt-vault/freeze/frozen      # env RGT_VAULT_FREEZE_FILE
+sudo touch /etc/rgt-vault/freeze/frozen                # freeze: every vault operation and agent call -> 503 VaultFrozen
+sudo rm /etc/rgt-vault/freeze/frozen                   # unfreeze
+kill -USR1 "$(pidof rgt-vault)"                        # freeze by signal (Unix)
+kill -USR2 "$(pidof rgt-vault)"                        # lift the signal freeze; never lifts the file's freeze
+rgt-vault status                                       # with an operator token: "Frozen: true|false"
+```
+
+- The freeze applies on the next request. Requests waiting for approval are denied when it starts. Each
+  transition is audited (`VAULT_FROZEN`, `VAULT_UNFROZEN`, `VAULT_UNFREEZE_REFUSED`) and sent as a security event.
+- While frozen the operator can still read and verify the audit log and deny requests.
+- The signal freeze is in memory: a restart lifts it. The file is the durable freeze (`serve` starts frozen when
+  it exists), but only if its directory is: never use a systemd `RuntimeDirectory=` such as `/run/rgt-vault`, which
+  systemd deletes on every restart (and `/run` empties on reboot).
+- The directory must exist. Symlinks in it are resolved once at start-up and the resolved path is watched (and
+  logged). On Unix the directory (and any symlink's directory) must not be writable by other users, or `serve`
+  refuses to start (`--allow-writable-freeze-dir` overrides with a warning). On Windows only reparse points are
+  refused: restrict the directory's ACL yourself.
+- The offline commands (`get --offline`, `export`, `import`, `honeytoken`) ignore the freeze: they need the master
+  secret and no server. In a gateway cutover the Python backend is not frozen.
+- `GET /healthz` shows the freeze file's path to every audit-scope token.
+- In `rgt-vault tui`, `P` then `y` creates the server's freeze file (the TUI must run on the server's host);
+  "clear screen & quit" moved to `X`.
+- `--hook off|log` (env `RGT_VAULT_HOOK`, default `off`) picks the vault hook: `log` allows everything and keeps an
+  in-memory record of each consultation; the `HOOK_*` audit rows then name `log`.
+- Details and precedence: [Security model](../concepts/security-model.md#kill-switch-freeze).

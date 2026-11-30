@@ -42,11 +42,16 @@ type realEnv struct {
 	agentTok   string
 	opTok      string
 	totpSecret string
+	freezeFile string // RGT-540: the server's --freeze-file
 }
 
 func startReal(t *testing.T) *realEnv {
 	t.Helper()
 	dir := t.TempDir()
+	_ = os.Chmod(dir, 0o700) // the freeze file directory must be private
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = r // the server reports the resolved freeze file path
+	}
 	secret, err := totp.GenerateSecret(20)
 	if err != nil {
 		t.Fatal(err)
@@ -69,6 +74,7 @@ func startReal(t *testing.T) *realEnv {
 		TOTPSecretFile:  totpFile,
 		ApprovalTimeout: 60 * time.Second,
 		KDFParams:       kdf.Params{MemoryCost: 1024, TimeCost: 1, Parallelism: 1},
+		FreezeFile:      filepath.Join(dir, "freeze"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -88,14 +94,14 @@ func startReal(t *testing.T) *realEnv {
 	opTok := mk("operator", auth.ScopeOperator)
 	h, err := server.New(server.Config{
 		Vault: stack.Vault, Tokens: store, Broker: stack.Broker,
-		Actions: stack.Actions, Capabilities: stack.Capabilities,
+		Actions: stack.Actions, Capabilities: stack.Capabilities, Freeze: stack.Freeze,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	return &realEnv{url: srv.URL, agentTok: agentTok, opTok: opTok, totpSecret: secret}
+	return &realEnv{url: srv.URL, agentTok: agentTok, opTok: opTok, totpSecret: secret, freezeFile: filepath.Join(dir, "freeze")}
 }
 
 func (e *realEnv) raw(t *testing.T, method, path, token string, body any) (int, []byte) {

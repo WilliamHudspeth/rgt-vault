@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
@@ -59,10 +60,22 @@ type Handlers struct {
 	// codes, lockouts, separation-of-duties refusals). Nil logs a warning.
 	Notifier approval.Notifier
 
+	// Frozen reports the operator's kill switch (RGT-540). While it returns
+	// true FreezeGate refuses every vault operation and agent call with 503
+	// VaultFrozen. Nil means no kill switch.
+	Frozen func() bool
+	// FreezeFile is the kill switch file, shown to audit/operator tokens on
+	// /healthz so the TUI can create it ("" = none configured).
+	FreezeFile string
+
 	// gated is the set of operations that wait for approval (SetGatedOps).
 	gated gatedOps
 	// events coalesces repeated security events (approvalflow.go).
 	events eventLimiter
+	// frozenHoney bounds honeytoken rows while frozen (freeze.go); set it
+	// before use to change the limit (tests).
+	frozenHoney     *vault.RateLimiter
+	frozenHoneyOnce sync.Once
 }
 
 func (h *Handlers) capabilityList() []*capabilities.Spec {
@@ -362,13 +375,18 @@ func (h *Handlers) HealthCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	detail := map[string]any{
 		"status":    "ok",
 		"vault_id":  h.Vault.VaultID(),
 		"key_epoch": h.Vault.KeyEpoch(),
 		"actions":   h.actionNames(),
 		"version":   buildinfo.Version(),
-	})
+		"frozen":    h.frozen(),
+	}
+	if h.FreezeFile != "" {
+		detail["freeze_file"] = h.FreezeFile
+	}
+	writeJSON(w, http.StatusOK, detail)
 }
 
 func (h *Handlers) actionNames() []string {
@@ -436,7 +454,7 @@ func (h *Handlers) SetSecret(w http.ResponseWriter, r *http.Request) {
 		// requires 2FA or this version asks for it.
 		need2FA := deref(req.Require2FA, false)
 		if cur, err := h.Vault.Requires2FA(r.Context(), ns, *req.Name); err != nil {
-			writeError(w, r, err)
+			h.fail(w, r, err)
 			return
 		} else if cur {
 			need2FA = true
@@ -463,7 +481,7 @@ func (h *Handlers) SetSecret(w http.ResponseWriter, r *http.Request) {
 		value[i] = 0
 	}
 	if err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "namespace": ns, "name": *req.Name})
@@ -507,7 +525,7 @@ func (h *Handlers) ListSecrets(w http.ResponseWriter, r *http.Request) {
 		Limit: limit, Offset: offset,
 	})
 	if err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return
 	}
 	if items == nil {
@@ -562,6 +580,9 @@ func (h *Handlers) LeaseSecret(w http.ResponseWriter, r *http.Request) {
 	err := h.Vault.Lease(r.Context(), vault.LeaseRequest{
 		Name: name, Namespace: namespace, Agent: agent, Purpose: purpose,
 	}, func(secret []byte) error {
+		if h.frozen() { // the freeze began during the lease: the value stays here
+			return ErrVaultFrozen
+		}
 		if !utf8.Valid(secret) {
 			notUTF8 = true
 			return nil
@@ -570,7 +591,7 @@ func (h *Handlers) LeaseSecret(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return
 	}
 	if notUTF8 {
@@ -581,7 +602,7 @@ func (h *Handlers) LeaseSecret(w http.ResponseWriter, r *http.Request) {
 	details := "Agent: " + agent + ", Namespace: " + namespace + ", Purpose: " + purpose +
 		", Route: POST /v1/secrets/{ns}/{name}/lease, token=" + p.TokenID
 	if err := h.Vault.Audit(r.Context(), "SECRET_READ", store.Name(name), details, sql.NullString{String: agent, Valid: true}); err != nil {
-		writeError(w, r, err) // fail closed: no audit row, no value
+		h.fail(w, r, err) // fail closed: no audit row, no value
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -622,11 +643,11 @@ func (h *Handlers) GetSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := validation.ValidateNamespace(namespace); err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return
 	}
 	if _, err := validation.ValidateName(name); err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return
 	}
 	p, ok := PrincipalFromContext(r.Context())
@@ -657,7 +678,7 @@ func (h *Handlers) GetSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"namespace": namespace, "name": name, "fingerprint": fp})
@@ -707,7 +728,7 @@ func (h *Handlers) UseSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	spec, err := h.Actions.Get(*req.Action)
 	if err != nil {
-		writeError(w, r, err) // 404
+		h.fail(w, r, err) // 404
 		return
 	}
 	if req.Params == nil {
@@ -728,11 +749,14 @@ func (h *Handlers) UseSecret(w http.ResponseWriter, r *http.Request) {
 		ctx := actions.WithSecretUse(r.Context(), actions.SecretUse{
 			Agent: agent, Namespace: namespace, Name: name, Purpose: deref(req.Purpose, ""),
 		})
+		if h.frozen() { // the freeze began during the lease: send nothing out
+			return ErrVaultFrozen
+		}
 		result, aerr = h.Actions.Execute(ctx, *req.Action, secret, req.Params)
 		return aerr
 	})
 	if err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": *req.Action, "result": result})
@@ -756,7 +780,7 @@ func (h *Handlers) RevokeSecret(w http.ResponseWriter, r *http.Request) {
 	if h.gated[approval.OpRevoke] {
 		cur, err := h.Vault.Requires2FA(r.Context(), namespace, name)
 		if err != nil {
-			writeError(w, r, err)
+			h.fail(w, r, err)
 			return
 		}
 		if !h.gate(w, r, approval.OpRevoke, agent, namespace, name, "", cur, "*", "revoke") {
@@ -764,7 +788,7 @@ func (h *Handlers) RevokeSecret(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := h.Vault.RevokeSecret(r.Context(), namespace, name, agent); err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "namespace": namespace, "name": name})
@@ -815,7 +839,7 @@ func (h *Handlers) Rotate(w http.ResponseWriter, r *http.Request) {
 		err = badRequest("target must be 'master' or 'dek'")
 	}
 	if err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "target": *req.Target, "key_epoch": h.Vault.KeyEpoch()})
@@ -988,7 +1012,7 @@ func (h *Handlers) PolicySimulate(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := h.Vault.Simulate(r.Context(), agent, *req.Namespace, deref(req.Purpose, ""), deref(req.Action, "read"))
 	if err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, d)
@@ -1195,7 +1219,7 @@ func (h *Handlers) ExecuteCapability(w http.ResponseWriter, r *http.Request) {
 		Payload:    req.Payload,
 	})
 	if err != nil {
-		writeError(w, r, executeError(*req.Capability, err))
+		h.fail(w, r, executeError(*req.Capability, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "capability": *req.Capability, "result": result})
@@ -1295,7 +1319,7 @@ func (h *Handlers) ListAuthorizedCapabilities(w http.ResponseWriter, r *http.Req
 	// is validated like the same field of a secret request.
 	if namespace != "*" {
 		if _, err := validation.ValidateNamespace(namespace); err != nil {
-			writeError(w, r, err)
+			h.fail(w, r, err)
 			return
 		}
 	}

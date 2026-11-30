@@ -158,13 +158,13 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 	// Validate before anything reaches the operator's queue: the request
 	// fields are shown on the operator's screen.
 	if err := vault.ValidateRequestFields(namespace, name, agent, purpose); err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return false
 	}
 	// Rate limit BEFORE parking, like the read path does: one agent token
 	// must not be able to bury the operator's queue.
 	if err := h.Vault.AllowGated(r.Context(), name, agent); err != nil {
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return false
 	}
 	if abacAction != "" && !h.Vault.PolicyAllows(agent, namespace, abacPurpose, abacAction) {
@@ -174,6 +174,10 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 		approval.WithAction(string(op)), approval.With2FA(require2FA))
 	if id, ok := approval.RequesterFrom(r.Context()); ok {
 		req.Requester = id
+	}
+	if h.frozen() { // never park a request while frozen (RGT-540)
+		h.fail(w, r, ErrVaultFrozen)
+		return false
 	}
 	ticket, err := h.Broker.Submit(req)
 	if err != nil {
@@ -187,16 +191,19 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 				h.notify(context.WithoutCancel(r.Context()), ev)
 			}
 		}
-		writeError(w, r, err)
+		h.fail(w, r, err)
 		return false
 	}
 	d := ticket.Wait(r.Context())
-	if d.Allowed {
+	if d.Allowed && !h.frozen() {
 		return true
+	}
+	if d.Allowed { // approved, but the vault froze meanwhile
+		d.Allowed, d.Reason = false, ErrVaultFrozen.Error()
 	}
 	h.auditEvent(r, EventApprovalDenied, store.Name(name),
 		fmt.Sprintf("Agent: %s, Namespace: %s, Action: %s, Reason: %s", agent, namespace, op, d.Reason), sql.NullString{String: agent, Valid: agent != ""})
-	writeError(w, r, newAppError(http.StatusForbidden, "PolicyDeniedError",
+	h.fail(w, r, newAppError(http.StatusForbidden, "PolicyDeniedError",
 		fmt.Sprintf("approval denied for %s of '%s' (%s): %s", op, name, namespace, d.Reason)))
 	return false
 }
