@@ -2,12 +2,14 @@ package hooks
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -285,5 +287,36 @@ func TestTwoFactorConcurrentReplay(t *testing.T) {
 	wg.Wait()
 	if allowed != 1 {
 		t.Fatalf("token accepted %d times, want exactly once", allowed)
+	}
+}
+
+// RGT-519: a v3 (Ed25519) token is refused explicitly, on the capability
+// path and on the namespace path, and is not remembered in the replay cache.
+func TestTwoFactorRefusesV3(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	h, _ := NewTwoFactorHook(testKey, WithClock(func() time.Time { return now }))
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	s, err := captoken.NewEd25519Signer(ed25519.NewKeyFromSeed(seed), "", captoken.WithEd25519Clock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := s.Sign("a", "cap.x", 1, nil, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range []vault.HookRequest{
+		{Operation: vault.OpCapability, Agent: "a", Capability: "cap.x", CapabilityVersion: 1, CapabilityToken: tok},
+		{Operation: "read", Agent: "a", Namespace: "ns", CapabilityToken: tok},
+	} {
+		resp, _ := h.Consult(context.Background(), req)
+		if resp.Decision != vault.HookDeny || !strings.Contains(resp.Reason, "v3 (Ed25519) capability tokens are not supported") {
+			t.Fatalf("%s: %+v", req.Operation, resp)
+		}
+	}
+	if len(h.seen) != 0 {
+		t.Errorf("a refused v3 token was cached: %d", len(h.seen))
 	}
 }

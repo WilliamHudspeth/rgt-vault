@@ -46,6 +46,13 @@
 //	--harness-key-file / RGT_VAULT_HARNESS_KEY_FILE   HMAC key for v2 capability
 //	                                      tokens; unset = capability execution
 //	                                      fails closed
+//	--harness-pubkey-file / RGT_VAULT_HARNESS_PUBKEY_FILE   Ed25519 public key
+//	                                      (PEM) for v3 capability tokens; repeat
+//	                                      the flag (or separate env paths with the
+//	                                      OS path-list separator) to trust several
+//	                                      issuers or rotate. With the HMAC key too,
+//	                                      each token goes to one verifier by its
+//	                                      version (2 = HMAC, 3 = Ed25519)
 //	--allow-private-network               built-in HTTP actions may reach private
 //	                                      addresses (SSRF risk)
 //	CORS_ALLOWED_ORIGINS                  comma-separated exact origins; unset = no CORS
@@ -79,6 +86,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
@@ -260,7 +268,11 @@ type Flags struct {
 	TOTPSecretFile      string
 	ApprovalTimeout     time.Duration
 	HarnessKeyFile      string
+	HarnessPubKeyFiles  []string // Ed25519 public keys for v3 tokens (RGT-519)
 	AllowPrivateNetwork bool
+	// Destinations is the destination allow-list mode (RGT-523): enforce
+	// (default) or warn (temporary migration switch).
+	Destinations string
 
 	// RequireApprovalFor lists mutating operations (set, rotate, revoke,
 	// all) that also wait for operator approval (batch H2; default none).
@@ -296,7 +308,9 @@ type config struct {
 	totpSecretFile      string
 	approvalTimeout     time.Duration
 	harnessKeyFile      string
+	harnessPubKeyFiles  []string
 	allowPrivateNetwork bool
+	destinations        actions.DestinationMode
 
 	gatedOps           []approval.GatedOp
 	securityWebhook    string
@@ -306,6 +320,23 @@ type config struct {
 // approvalActive reports whether an approval broker will run: reads
 // (--require-approval) or any gated mutating operation.
 func (c config) approvalActive() bool { return c.requireApproval || len(c.gatedOps) > 0 }
+
+// pubKeyFiles resolves --harness-pubkey-file: the flag values if any were
+// given, else the environment variable split on the OS path-list separator
+// (":" on Unix, ";" on Windows). Empty entries are dropped.
+func pubKeyFiles(flagVals []string, env string) []string {
+	src := flagVals
+	if len(src) == 0 && env != "" {
+		src = filepath.SplitList(env)
+	}
+	var out []string
+	for _, p := range src {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
@@ -346,6 +377,7 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 		totpSecretFile:      firstNonEmpty(f.TOTPSecretFile, getenv("RGT_VAULT_TOTP_SECRET_FILE")),
 		approvalTimeout:     f.ApprovalTimeout,
 		harnessKeyFile:      firstNonEmpty(f.HarnessKeyFile, getenv("RGT_VAULT_HARNESS_KEY_FILE")),
+		harnessPubKeyFiles:  pubKeyFiles(f.HarnessPubKeyFiles, getenv("RGT_VAULT_HARNESS_PUBKEY_FILE")),
 		allowPrivateNetwork: f.AllowPrivateNetwork,
 	}
 	gated, err := approval.ParseGatedOps(firstNonEmpty(f.RequireApprovalFor, getenv("RGT_VAULT_REQUIRE_APPROVAL_FOR")))
@@ -353,6 +385,9 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 		return config{}, err
 	}
 	cfg.gatedOps = gated
+	if cfg.destinations, err = actions.ParseDestinationMode(firstNonEmpty(f.Destinations, getenv("RGT_VAULT_DESTINATIONS"))); err != nil {
+		return config{}, err
+	}
 	cfg.securityWebhook = firstNonEmpty(f.SecurityWebhookURL, getenv("RGT_VAULT_SECURITY_WEBHOOK_URL"))
 	cfg.securityWebhookRem = f.SecurityWebhookAllowRemote
 	if cfg.securityWebhookRem && cfg.securityWebhook == "" {
@@ -448,7 +483,8 @@ func NewCommand(env Env, vf *VaultFlags) *cobra.Command {
 		Long: "Open the vault at --db (creating it on first use), serve the HTTP API on --host:--port and\n" +
 			"keep every secret on disk, so data persists across restarts.\n\n" +
 			"Without --policy every request is denied (default deny). Without --harness-key-file\n" +
-			"/v1/capabilities/execute fails closed.\n\n" +
+			"(v2 HMAC tokens) or --harness-pubkey-file (v3 Ed25519 tokens) /v1/capabilities/execute\n" +
+			"fails closed.\n\n" +
 			"Without --tls-cert/--tls-key the server speaks plain HTTP and only a loopback --host is\n" +
 			"accepted. With them it serves TLS 1.2+ (AEAD suites only); --tls-client-ca adds mutual TLS.",
 		Args: cobra.NoArgs,
@@ -490,7 +526,9 @@ func NewCommand(env Env, vf *VaultFlags) *cobra.Command {
 	// `ps`: the environment variable is the supported way.
 	_ = fs.MarkDeprecated("security-webhook-url", "put the URL in the environment variable RGT_VAULT_SECURITY_WEBHOOK_URL: a command line is visible to other users in `ps`")
 	fs.StringVar(&f.HarnessKeyFile, "harness-key-file", "", "HMAC key for v2 capability tokens (env RGT_VAULT_HARNESS_KEY_FILE)")
+	fs.StringArrayVar(&f.HarnessPubKeyFiles, "harness-pubkey-file", nil, "Ed25519 public key (PEM PUBLIC KEY) trusted for v3 capability tokens; repeat for several issuers or a rotation (env RGT_VAULT_HARNESS_PUBKEY_FILE, paths separated by the OS path-list separator). The server never holds the private key")
 	fs.BoolVar(&f.AllowPrivateNetwork, "allow-private-network", false, "let built-in HTTP actions reach loopback/private addresses (SSRF risk)")
+	fs.StringVar(&f.Destinations, "destinations", "enforce", "destination allow-list mode: enforce, or warn (TEMPORARY, removed in the next release: secrets with no destinations: entry are sent to any host, logged and audited; secrets with an entry stay enforced) (env RGT_VAULT_DESTINATIONS)")
 	return cmd
 }
 
@@ -737,7 +775,9 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		TOTPSecretFile:      cfg.totpSecretFile,
 		ApprovalTimeout:     cfg.approvalTimeout,
 		HarnessKeyFile:      cfg.harnessKeyFile,
+		HarnessPubKeyFiles:  cfg.harnessPubKeyFiles,
 		AllowPrivateNetwork: cfg.allowPrivateNetwork,
+		Destinations:        cfg.destinations,
 		KDFParams:           env.KDFParams,
 	})
 	if err != nil {
@@ -758,8 +798,14 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	if cfg.vault.Policy == "" {
 		logger.Printf("WARNING: no --policy given: every secret request is denied (default deny)")
 	}
-	if cfg.harnessKeyFile == "" {
-		logger.Printf("No --harness-key-file: /v1/capabilities/execute fails closed")
+	logger.Printf("Destinations: mode=%s (HTTP actions may send a secret only to the hosts under \"destinations:\" in the policy file)", stack.DestinationMode)
+	for _, w := range stack.DestinationWarnings {
+		logger.Printf("WARNING: %s", handlers.LogSafe(w))
+	}
+	if stack.TokenFormats == "" {
+		logger.Printf("No --harness-key-file or --harness-pubkey-file: /v1/capabilities/execute fails closed")
+	} else {
+		logger.Printf("Capability tokens: %s", handlers.LogSafe(stack.TokenFormats))
 	}
 
 	router, err := server.New(server.Config{
