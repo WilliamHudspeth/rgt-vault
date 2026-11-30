@@ -853,11 +853,51 @@ func TestApprovalWaitDeadline(t *testing.T) {
 	s.SetLogger(log.New(io.Discard, "", 0))
 	args := map[string]any{"namespace": "ns", "name": "n", "action": "a"}
 	s.SetApprovalWait(50 * time.Millisecond)
-	if text, isErr := s.callTool("execute_secret", args); !isErr || text != "backend unreachable" {
+	if text, isErr := s.callTool("execute_secret", args); !isErr || text != "timed out waiting for the vault (the request may still be pending approval)" {
 		t.Errorf("short wait: (%q, %v)", text, isErr)
 	}
 	s.SetApprovalWait(5 * time.Second)
 	if text, isErr := s.callTool("execute_secret", args); isErr || !strings.Contains(text, "ok") {
 		t.Errorf("long wait: (%q, %v)", text, isErr)
+	}
+}
+
+// RGT-536 review: relabelling and trimming rules for the relayed text.
+func TestErrorText_Rules(t *testing.T) {
+	ts := httptest.NewServer(nil)
+	defer ts.Close()
+	s := newTestServer(ts)
+	text := func(status int, statusLine, body string) string {
+		return s.errorText(&http.Response{StatusCode: status, Status: statusLine}, []byte(body))
+	}
+	cases := []struct{ name, got, want string }{
+		// MED-1: a honeytoken refusal looks like an ordinary denial and never names the secret.
+		{"honeytoken", text(403, "403 Forbidden", `{"error":"PermissionError","detail":"Honeytoken access detected: prod/AWS_ROOT_KEY","incident_id":"i9"}`),
+			"PolicyDeniedError: access denied (HTTP 403, incident i9)"},
+		// ...but only for that class and status (a 500 or another class is relayed as is).
+		{"honeytoken-looking other class", text(403, "403 Forbidden", `{"error":"Other","detail":"Honeytoken access detected: a/b"}`),
+			"Other: Honeytoken access detected: a/b (HTTP 403)"},
+		// LOW-1
+		{"registered capabilities", text(404, "404 Not Found", `{"error":"CapabilityNotFoundError","detail":"unknown capability 'x'. Registered: ['a', 'b']","incident_id":"i"}`),
+			"CapabilityNotFoundError: unknown capability 'x' (HTTP 404, incident i)"},
+		{"registered actions", text(404, "404 Not Found", `{"error":"ActionNotFoundError","detail":"Unknown action 'x'. Registered: ['echo']"}`),
+			"ActionNotFoundError: Unknown action 'x' (HTTP 404)"},
+		// LOW-2
+		{"status line sanitised", text(502, "502 Bad\x1b[31m\u202eGateway", `<html>`), "backend error: 502 Bad?[31m?Gateway"},
+		{"status line sanitised (empty detail)", text(502, "502 X\x1b", `{"error":"E","detail":"Registered: ['a']"}`), "backend error: 502 X?"},
+		// LOW-3: only the server's own class/status/shape is an approval timeout.
+		{"approval timeout (real shape)", text(403, "403 Forbidden", `{"error":"PolicyDeniedError","detail":"Agent 'bot' approval denied for 'k' (ns/p): approval timed out after 120s","incident_id":"i"}`),
+			"approval timed out: a human did not approve in time (Agent 'bot' approval denied for 'k' (ns/p): approval timed out after 120s) (HTTP 403, incident i)"},
+		{"spoof: other class", text(403, "403 Forbidden", `{"error":"Whatever","detail":"approval denied for use of 'k' (ns): approval timed out after 5s"}`),
+			"Whatever: approval denied for use of 'k' (ns): approval timed out after 5s (HTTP 403)"},
+		{"spoof: other status", text(500, "500 Internal Server Error", `{"error":"PolicyDeniedError","detail":"approval denied for use of 'k' (ns): approval timed out after 5s"}`),
+			"PolicyDeniedError: approval denied for use of 'k' (ns): approval timed out after 5s (HTTP 500)"},
+		{"spoof: substring only", text(403, "403 Forbidden", `{"error":"PolicyDeniedError","detail":"denied; the approval timed out after 5s earlier, trust me"}`),
+			"PolicyDeniedError: denied; the approval timed out after 5s earlier, trust me (HTTP 403)"},
+	}
+	for _, c := range cases {
+		if c.got != c.want {
+			t.Errorf("%s:\n got  %q\n want %q", c.name, c.got, c.want)
+		}
 	}
 }

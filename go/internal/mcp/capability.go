@@ -12,6 +12,7 @@ package mcp
 // error text (every string that leaves the process goes through redact).
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,7 +167,7 @@ func versionArg(args map[string]any) (int, error) {
 }
 
 // executeCapability implements the execute_capability tool.
-func (s *Server) executeCapability(args map[string]any) (string, bool) {
+func (s *Server) executeCapability(ctx context.Context, args map[string]any) (string, bool) {
 	const tool = "execute_capability"
 	capability, _ := stringArg(args, "capability")
 	agent, ok := stringArg(args, "agent_id")
@@ -222,7 +223,7 @@ func (s *Server) executeCapability(args map[string]any) (string, bool) {
 	if err != nil {
 		return "encode error", true
 	}
-	resp, respBody, err := s.do(tool, "POST", s.backendURL+"/v1/capabilities/execute", body)
+	resp, respBody, err := s.do(ctx, tool, "POST", s.backendURL+"/v1/capabilities/execute", body)
 	if err != nil {
 		return s.unreachable(tool, err)
 	}
@@ -280,7 +281,7 @@ type capabilityView struct {
 
 // listCapabilities implements the list_capabilities tool: the capabilities the
 // ABAC policy allows an agent to execute.
-func (s *Server) listCapabilities(args map[string]any) (string, bool) {
+func (s *Server) listCapabilities(ctx context.Context, args map[string]any) (string, bool) {
 	const tool = "list_capabilities"
 	agent, ok := stringArg(args, "agent")
 	if !ok {
@@ -297,7 +298,7 @@ func (s *Server) listCapabilities(args map[string]any) (string, bool) {
 		}
 		listURL += "?agent=" + url.QueryEscape(agent)
 	}
-	resp, body, err := s.do(tool, "GET", listURL, nil)
+	resp, body, err := s.do(ctx, tool, "GET", listURL, nil)
 	if err != nil {
 		return s.unreachable(tool, err)
 	}

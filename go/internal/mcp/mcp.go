@@ -16,12 +16,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/apierr"
@@ -131,12 +135,121 @@ func (s *Server) writeResponse(out io.Writer, resp *rpcResponse) error {
 	return nil
 }
 
-// Serve handles incoming JSON-RPC messages from the in reader and writes responses to the out writer.
+// Limits of the concurrent tools/call handling in Serve.
+const (
+	// maxInFlightCalls bounds the tools/call requests running at once; one
+	// more is refused at once with a tool error, so a flood cannot spawn an
+	// unbounded number of goroutines (or backend requests).
+	maxInFlightCalls = 8
+	// shutdownGrace is how long Serve, after the client closed its end,
+	// lets in-flight calls finish (a scripted client may pipe its requests
+	// and close stdin straight away) before it cancels what is left (a call
+	// parked on an approval).
+	shutdownGrace = 1500 * time.Millisecond
+)
+
+// session is the state of one Serve: the serialised writer and the in-flight
+// tools/call requests (cancellable by id).
+type session struct {
+	s   *Server
+	out io.Writer
+	ctx context.Context
+	wg  sync.WaitGroup
+
+	wmu  sync.Mutex // serialises writes to out
+	werr error      // first write error
+
+	mu       sync.Mutex
+	inflight map[string]*inflightCall
+}
+
+type inflightCall struct {
+	cancel    context.CancelFunc
+	cancelled bool // cancelled by notifications/cancelled: no response is sent
+}
+
+func (ss *session) write(resp *rpcResponse) {
+	ss.wmu.Lock()
+	defer ss.wmu.Unlock()
+	if ss.werr != nil {
+		return
+	}
+	ss.werr = ss.s.writeResponse(ss.out, resp)
+}
+
+func (ss *session) writeErr() error {
+	ss.wmu.Lock()
+	defer ss.wmu.Unlock()
+	return ss.werr
+}
+
+// cancel handles notifications/cancelled: the matching in-flight call (if
+// any) has its backend request cancelled and gets no response.
+func (ss *session) cancel(params json.RawMessage) {
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if json.Unmarshal(params, &p) != nil || len(p.RequestID) == 0 {
+		return
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if c, ok := ss.inflight[strings.TrimSpace(string(p.RequestID))]; ok {
+		c.cancelled = true
+		c.cancel()
+	}
+}
+
+// startCall runs a tools/call request in its own goroutine so that a call
+// parked on a human approval does not block ping, tools/list or other calls.
+func (ss *session) startCall(req rpcRequest) {
+	key := strings.TrimSpace(string(req.ID))
+	ss.mu.Lock()
+	if _, dup := ss.inflight[key]; dup {
+		ss.mu.Unlock()
+		ss.write(&rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32600, Message: "request id already in flight"}})
+		return
+	}
+	if len(ss.inflight) >= maxInFlightCalls {
+		ss.mu.Unlock()
+		ss.write(callResult(req.ID, "too many tool calls in flight; wait for one to finish", true))
+		return
+	}
+	ctx, cancel := context.WithCancel(ss.ctx)
+	c := &inflightCall{cancel: cancel}
+	ss.inflight[key] = c
+	ss.mu.Unlock()
+
+	ss.wg.Add(1)
+	go func() {
+		defer ss.wg.Done()
+		defer cancel()
+		resp := ss.s.handleCtx(ctx, req)
+		ss.mu.Lock()
+		delete(ss.inflight, key)
+		skip := c.cancelled || ss.ctx.Err() != nil && ctx.Err() != nil
+		ss.mu.Unlock()
+		if resp != nil && !skip {
+			ss.write(resp)
+		}
+	}()
+}
+
+// Serve handles incoming JSON-RPC messages from the in reader and writes
+// responses to the out writer. Requests other than tools/call are answered in
+// order as they arrive; each tools/call runs concurrently (at most
+// maxInFlightCalls), so a call waiting for an approval never blocks the rest
+// of the session. When in ends, in-flight calls get shutdownGrace to finish
+// and are then cancelled; Serve returns once they are done.
 func (s *Server) Serve(in io.Reader, out io.Writer) error {
+	ctx, cancelAll := context.WithCancel(context.Background())
+	defer cancelAll()
+	ss := &session{s: s, out: out, ctx: ctx, inflight: map[string]*inflightCall{}}
+
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
-	for scanner.Scan() {
+	for scanner.Scan() && ss.writeErr() == nil {
 		line := scanner.Text()
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -144,32 +257,42 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 
 		var req rpcRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			resp := &rpcResponse{
+			ss.write(&rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
-				Error: &rpcError{
-					Code:    -32700,
-					Message: err.Error(),
-				},
-			}
-			if err := s.writeResponse(out, resp); err != nil {
-				return err
+				Error:   &rpcError{Code: -32700, Message: err.Error()},
+			})
+			continue
+		}
+		if isNotification(req) {
+			if req.Method == "notifications/cancelled" {
+				ss.cancel(req.Params)
 			}
 			continue
 		}
-
-		resp := s.handle(req)
-		if resp != nil {
-			if err := s.writeResponse(out, resp); err != nil {
-				return err
-			}
+		if req.Method == "tools/call" && req.JSONRPC == "2.0" && strings.TrimSpace(string(req.ID)) != "null" {
+			ss.startCall(req)
+			continue
+		}
+		if resp := s.handle(req); resp != nil {
+			ss.write(resp)
 		}
 	}
+	scanErr := scanner.Err()
 
-	if err := scanner.Err(); err != nil {
+	// The client is gone (or the pipe broke): finish what is quick, cancel the rest.
+	done := make(chan struct{})
+	go func() { ss.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(shutdownGrace):
+		cancelAll()
+		<-done
+	}
+	if err := ss.writeErr(); err != nil {
 		return err
 	}
-	return nil
+	return scanErr
 }
 
 // toolSpec is the single source of truth for a tool: tools/list publishes it
@@ -327,6 +450,20 @@ func isNotification(req rpcRequest) bool {
 }
 
 func (s *Server) handle(req rpcRequest) *rpcResponse {
+	return s.handleCtx(context.Background(), req)
+}
+
+// callResult is a tools/call result carrying one text item.
+func callResult(id json.RawMessage, text string, isError bool) *rpcResponse {
+	return &rpcResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{
+		"content": []any{map[string]any{"type": "text", "text": text}},
+		"isError": isError,
+	}}
+}
+
+// handleCtx is handle with a context that cancels the backend request of a
+// tools/call.
+func (s *Server) handleCtx(ctx context.Context, req rpcRequest) *rpcResponse {
 	if isNotification(req) {
 		return nil
 	}
@@ -383,7 +520,7 @@ func (s *Server) handle(req rpcRequest) *rpcResponse {
 			}
 		}
 
-		text, isError := s.callTool(params.Name, params.Arguments)
+		text, isError := s.callToolCtx(ctx, params.Name, params.Arguments)
 		result := map[string]any{
 			"content": []any{
 				map[string]any{
@@ -412,6 +549,10 @@ func (s *Server) handle(req rpcRequest) *rpcResponse {
 }
 
 func (s *Server) callTool(name string, args map[string]any) (string, bool) {
+	return s.callToolCtx(context.Background(), name, args)
+}
+
+func (s *Server) callToolCtx(ctx context.Context, name string, args map[string]any) (string, bool) {
 	getStr := func(key string) string {
 		val, ok := args[key]
 		if !ok {
@@ -439,7 +580,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 	case "list_secrets":
 		ns := getStr("namespace")
 		reqURL := s.backendURL + "/v1/secrets?namespace=" + url.QueryEscape(ns)
-		resp, body, err := s.do(name, "GET", reqURL, nil)
+		resp, body, err := s.do(ctx, name, "GET", reqURL, nil)
 		if err != nil {
 			return s.unreachable(name, err)
 		}
@@ -481,7 +622,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 		if err != nil {
 			return "encode error", true
 		}
-		resp, body, err := s.do(name, "POST", reqURL, lb)
+		resp, body, err := s.do(ctx, name, "POST", reqURL, lb)
 		if err != nil {
 			return s.unreachable(name, err)
 		}
@@ -506,7 +647,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 		ns := getStr("namespace")
 		nm := getStr("name")
 		reqURL := s.backendURL + "/v1/secrets/" + url.PathEscape(ns) + "/" + url.PathEscape(nm) + "/revoke"
-		resp, body, err := s.do(name, "POST", reqURL, nil)
+		resp, body, err := s.do(ctx, name, "POST", reqURL, nil)
 		if err != nil {
 			return s.unreachable(name, err)
 		}
@@ -516,10 +657,10 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 		return s.backendError("revoke_secret", resp, body)
 
 	case "execute_capability":
-		return s.executeCapability(args)
+		return s.executeCapability(ctx, args)
 
 	case "list_capabilities":
-		return s.listCapabilities(args)
+		return s.listCapabilities(ctx, args)
 
 	case "execute_secret":
 		ns := getStr("namespace")
@@ -564,7 +705,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 			return "encode error: " + err.Error(), true
 		}
 
-		resp, body, err := s.do(name, "POST", reqURL, bodyBytes)
+		resp, body, err := s.do(ctx, name, "POST", reqURL, bodyBytes)
 		if err != nil {
 			return s.unreachable(name, err)
 		}
@@ -610,9 +751,10 @@ func (s *Server) backendError(tool string, resp *http.Response, body []byte, ext
 // the standard envelope (a proxy page, an empty reason) gives the status
 // alone: "backend error: <status>".
 func (s *Server) errorText(resp *http.Response, body []byte, extra ...string) string {
+	status := apierr.SafeText(strings.TrimSpace(resp.Status), apierr.MaxClassRunes)
 	b, ok := apierr.Parse(body)
 	if !ok {
-		return "backend error: " + resp.Status
+		return "backend error: " + status
 	}
 	clean := func(v string, max int) string {
 		return apierr.SafeText(strings.TrimSpace(s.redact(v, extra...)), max)
@@ -621,10 +763,24 @@ func (s *Server) errorText(resp *http.Response, body []byte, extra ...string) st
 	if class == "" {
 		class = "error"
 	}
-	detail := clean(b.Detail, apierr.MaxDetailRunes)
-	if strings.Contains(strings.ToLower(detail), "approval timed out") {
+	detail := b.Detail
+	switch {
+	case resp.StatusCode == http.StatusForbidden && b.Error == "PermissionError" && honeytokenDetail.MatchString(detail):
+		// A decoy name must look like any other refusal: the model must not
+		// learn which names are honeytokens (the operator's log keeps the
+		// real body).
+		class, detail = "PolicyDeniedError", "access denied"
+	case resp.StatusCode == http.StatusForbidden && b.Error == "PolicyDeniedError" && approvalTimeoutDetail.MatchString(detail):
 		class = "approval timed out"
-		detail = "a human did not approve in time (" + detail + ")"
+		detail = "a human did not approve in time (" + clean(detail, apierr.MaxDetailRunes) + ")"
+	default:
+		// The registry lists of "unknown capability/action" name things the
+		// agent may not be allowed to see.
+		detail = registeredList.ReplaceAllString(detail, "")
+	}
+	detail = clean(detail, apierr.MaxDetailRunes)
+	if detail == "" {
+		return "backend error: " + status
 	}
 	meta := "HTTP " + strconv.Itoa(resp.StatusCode)
 	if id := clean(b.IncidentID, apierr.MaxIDRunes); id != "" {
@@ -632,6 +788,12 @@ func (s *Server) errorText(resp *http.Response, body []byte, extra ...string) st
 	}
 	return class + ": " + detail + " (" + meta + ")"
 }
+
+var (
+	honeytokenDetail      = regexp.MustCompile(`^Honeytoken access detected\b`)
+	approvalTimeoutDetail = regexp.MustCompile(`approval denied for [^\n]*: approval timed out after \d+s$`)
+	registeredList        = regexp.MustCompile(`\.?\s*Registered:.*$`)
+)
 
 // DefaultAgent was the agent label sent before H1. It is no longer applied
 // automatically: with per-agent tokens the token decides the agent. Pass it
@@ -663,9 +825,18 @@ func (s *Server) SetAgent(agent string) error {
 // logger that writes to the protocol stream (stdout).
 func (s *Server) SetLogger(l *log.Logger) { s.logger = l }
 
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // unreachable logs the transport error (it names the backend URL) and gives
 // the client a fixed message.
 func (s *Server) unreachable(tool string, err error) (string, bool) {
+	if errors.Is(err, context.DeadlineExceeded) || isTimeout(err) {
+		s.logf("%s timed out: %v", tool, err)
+		return "timed out waiting for the vault (the request may still be pending approval)", true
+	}
 	s.logf("%s backend unreachable: %v", tool, err)
 	return "backend unreachable", true
 }
@@ -703,8 +874,8 @@ func (s *Server) timeoutFor(tool string) time.Duration {
 	return DefaultRequestTimeout
 }
 
-func (s *Server) do(tool, method, reqURL string, body []byte) (*http.Response, []byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), s.timeoutFor(tool))
+func (s *Server) do(parent context.Context, tool, method, reqURL string, body []byte) (*http.Response, []byte, error) {
+	ctx, cancel := context.WithTimeout(parent, s.timeoutFor(tool))
 	defer cancel()
 	var bodyReader io.Reader
 	if len(body) > 0 {
