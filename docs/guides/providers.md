@@ -131,8 +131,11 @@ output, but only when that is not a terminal, for example to pipe it into `syste
 
 ## systemd
 
-Under systemd there is no session D-Bus, so `keyring` cannot work. Use `platform` (the TPM, see
-`deploy/rgt-vault-go.service`) or `file` with an **encrypted credential**:
+Under systemd there is no session D-Bus, so `keyring` cannot work. Use `file` with an **encrypted credential**
+(`deploy/rgt-vault-go-file.service`) or `platform` (the TPM, `deploy/rgt-vault-go.service`). `sudo bash
+deploy/setup-daemon.sh --binary PATH --policy FILE [--variant file|tpm]` does everything below and installs the
+unit; `deploy/verify-linux-service.sh` runs it on a spare host, calls the service and removes it again.
+The manual steps for the `file` variant:
 
 ```bash
 sudo -u rgtvault rgt-vault provider seal file --generate --out /var/lib/rgt-vault/key.txt
@@ -165,6 +168,25 @@ If `$CREDENTIALS_DIRECTORY` is set (rgt-vault runs inside a unit with credential
 `--master-key-file` to use a key file explicitly. The credential's ownership and mode under systemd 255 are
 described under the checks above.
 
+## Platform support
+
+What has actually been run, and where. "Verified" names the date and host of a real run, with the commit's own
+scripts or tests; "CI only" means the automated tests pass on the GitHub runner of that OS but nobody has run the
+product by hand there; "unverified" means neither. Dates are YYYY-MM-DD.
+
+| Platform | `keyring` | `file` | `platform` |
+|---|---|---|---|
+| **Linux desktop** (Secret Service on a session bus) | CI only (the `compat` job runs a real gnome-keyring on ubuntu-24.04); no hand run on a desktop | CI only | not applicable (the TPM variant is for servers) |
+| **Linux server** (systemd, no session bus) | does not work: no Secret Service (refused with a remedy) | **verified 2026-11-30**: nitoryu (Ubuntu 24.04, systemd 255), `LoadCredentialEncrypted=` sealed with the host key; and **juzu** (same OS), sealed to the TPM 2.0 (`--with-key=tpm2`). `deploy/verify-linux-service.sh`: start, `/healthz`, a `use` call, restart, `use` again, refusal without the credential, teardown | **TPM verified 2026-11-30**: juzu (TPM 2.0, tpm2-tools 5.6), `verify-linux-service.sh --variant tpm`. Hosts with a TPM but no `tpm2-tools` (nitoryu, hanjo, sori) cannot seal: use `file` |
+| **Windows desktop** (interactive logon) | reported working by the 2026-11-27 assessment on the lab VM (Credential Manager, commit 5a049d2); CI only on windows-latest; not re-run for RGT-541 | CI only on windows-latest | DPAPI **verified 2026-11-30** on the lab VM (Windows 11 Pro 25H2): `provider seal dpapi`, `init`, `serve`, `use` |
+| **Windows service** (scheduled task at boot, SYSTEM) | does not work: no logon session (error 1312, reported by the 2026-11-27 assessment) | CI only | **verified 2026-11-30** on the lab VM: task survived a VM reboot and answered a `use` call; see [windows-service.md](windows-service.md) |
+| **macOS** | **unverified**: the live Keychain tests hang on hosted runners (RGT-507) | CI only (macos-latest runs the `secfile` and file-provider tests) | **unverified** (`provider seal macos` has never run on a Mac; there is none in the lab) |
+
+Secret-file permissions are checked per platform: on Unix a file other users could read is refused. On Windows
+the files that `init`, `token mint`, `enroll-2fa` and `provider seal dpapi` create get a protected owner + SYSTEM
+ACL, `serve` repairs a looser one, and the `secfile` reader refuses a key file whose ACL names anyone else. The
+Windows tests that assert this ran on windows-latest in CI and on the lab VM on 2026-11-30.
+
 ## When the keyring is unreachable
 
 `rgt-vault init` checks the provider, without creating anything, before it creates vault.db. Concurrent
@@ -184,7 +206,7 @@ files it created, and never those of a vault that already existed).
 | `file` via `LoadCredentialEncrypted=` (host key only) | casual copying of the credential file | anyone who also copies `/var/lib/systemd/credential.secret` (same disk) |
 | `keyring` | other users; encrypted at rest under the login password; locked while logged out | any process in the user's unlocked session; does not work headless or under systemd |
 | `platform` TPM | disk theft; the key never exists in a file | root on the running host; PCR changes |
-| `platform` DPAPI (machine scope) | disk theft (bound to the machine) | any local user who can read the blob (restrict its ACL, use entropy) |
+| `platform` DPAPI (machine scope) | disk theft (bound to the machine); other local users, because `provider seal dpapi` writes the blob with an owner + SYSTEM-only ACL | any process on the machine that can read the blob (an Administrator, SYSTEM, anything running as you); a blob copied to a looser folder by hand (use `--entropy-file` to add a second secret) |
 
 **The `file` provider is weaker than TPM or DPAPI at rest** unless it is delivered as an encrypted systemd
 credential. A plain key file is only as safe as the disk, the backups and the account that hold it: anyone
