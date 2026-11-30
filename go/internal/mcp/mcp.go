@@ -4,8 +4,9 @@
 //
 // Tools: list_secrets, lease_secret, revoke_secret, execute_secret and, for the
 // capability platform (python/server/mcp_server.py), execute_capability and
-// list_capabilities. The resource vault://policy exposes a read-only policy
-// summary. A v2 capability token is supplied by the caller as a tool argument
+// list_capabilities. There are no resources: the former vault://policy summary
+// was removed (RGT-536) because no backend route tells a caller what its own
+// token may do; a refused call now carries the server's reason instead. A v2 capability token is supplied by the caller as a tool argument
 // or configured once with LoadCapabilityTokenFile; it is only ever forwarded
 // to the backend and is never logged or echoed.
 package mcp
@@ -13,14 +14,21 @@ package mcp
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/apierr"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/netguard"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/transport"
@@ -30,10 +38,6 @@ import (
 // DefaultBackendURL is the backend a Server talks to when none is given: the
 // vault server's default listen address (cmd/server: 127.0.0.1:8765, D6).
 const DefaultBackendURL = "http://127.0.0.1:8765"
-
-// PolicyResourceURI is the URI of the read-only policy summary resource
-// (python: @mcp.resource("vault://policy")).
-const PolicyResourceURI = "vault://policy"
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -74,10 +78,9 @@ type Server struct {
 	// (a tool argument overrides it). It is a credential: never logged,
 	// never put in a tool result.
 	capToken string
-	// policyFile, when set, is the ABAC policy file the policy summary
-	// resource counts rules in. The backend has no policy-summary route, so
-	// without it the rule count is reported as null.
-	policyFile string
+	// approvalWait bounds a call that may wait for a human (lease_secret,
+	// execute_secret, execute_capability); other calls use requestTimeout.
+	approvalWait time.Duration
 }
 
 // NewServer initializes a new Server with trimmed backendURL, default client timeout,
@@ -87,10 +90,12 @@ func NewServer(backendURL, token string) *Server {
 		backendURL = DefaultBackendURL
 	}
 	return &Server{
-		backendURL: strings.TrimSuffix(backendURL, "/"),
-		token:      token,
+		backendURL:   strings.TrimSuffix(backendURL, "/"),
+		token:        token,
+		approvalWait: DefaultApprovalWait,
 		httpClient: &http.Client{
-			Timeout:       10 * time.Second,
+			// No client-wide Timeout: each call sets its own deadline (do),
+			// because a call that waits for approval outlives 10 seconds.
 			Transport:     &http.Transport{DialContext: netguard.NewDialer(true).DialContext},
 			CheckRedirect: transport.NoRedirect, // never replay the bearer token to a redirect target
 		},
@@ -130,45 +135,210 @@ func (s *Server) writeResponse(out io.Writer, resp *rpcResponse) error {
 	return nil
 }
 
-// Serve handles incoming JSON-RPC messages from the in reader and writes responses to the out writer.
+// Limits of the concurrent tools/call handling in Serve.
+const (
+	// maxInFlightCalls bounds the tools/call requests running at once; one
+	// more is refused at once with a tool error, so a flood cannot spawn an
+	// unbounded number of goroutines (or backend requests).
+	maxInFlightCalls = 8
+	// shutdownGrace is how long Serve, after the client closed its end,
+	// lets in-flight calls finish (a scripted client may pipe its requests
+	// and close stdin straight away) before it cancels what is left (a call
+	// parked on an approval).
+	shutdownGrace = 1500 * time.Millisecond
+)
+
+// session is the state of one Serve: the serialised writer and the in-flight
+// tools/call requests (cancellable by id).
+type session struct {
+	s   *Server
+	out io.Writer
+	ctx context.Context
+	wg  sync.WaitGroup
+
+	wmu    sync.Mutex    // serialises writes to out
+	werr   error         // first write error
+	failed chan struct{} // closed on the first write error
+
+	mu       sync.Mutex
+	inflight map[string]*inflightCall
+}
+
+type inflightCall struct {
+	cancel    context.CancelFunc
+	cancelled bool // cancelled by notifications/cancelled: no response is sent
+}
+
+func (ss *session) write(resp *rpcResponse) {
+	ss.wmu.Lock()
+	defer ss.wmu.Unlock()
+	if ss.werr != nil {
+		return
+	}
+	if ss.werr = ss.s.writeResponse(ss.out, resp); ss.werr != nil {
+		close(ss.failed)
+	}
+}
+
+func (ss *session) writeErr() error {
+	ss.wmu.Lock()
+	defer ss.wmu.Unlock()
+	return ss.werr
+}
+
+// cancel handles notifications/cancelled: the matching in-flight call (if
+// any) has its backend request cancelled and gets no response.
+func (ss *session) cancel(params json.RawMessage) {
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if json.Unmarshal(params, &p) != nil || len(p.RequestID) == 0 {
+		return
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if c, ok := ss.inflight[strings.TrimSpace(string(p.RequestID))]; ok {
+		c.cancelled = true
+		c.cancel()
+	}
+}
+
+// startCall runs a tools/call request in its own goroutine so that a call
+// parked on a human approval does not block ping, tools/list or other calls.
+func (ss *session) startCall(req rpcRequest) {
+	key := strings.TrimSpace(string(req.ID))
+	ss.mu.Lock()
+	if _, dup := ss.inflight[key]; dup {
+		ss.mu.Unlock()
+		ss.write(&rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32600, Message: "request id already in flight"}})
+		return
+	}
+	if len(ss.inflight) >= maxInFlightCalls {
+		ss.mu.Unlock()
+		ss.write(callResult(req.ID, "too many tool calls in flight; wait for one to finish", true))
+		return
+	}
+	ctx, cancel := context.WithCancel(ss.ctx)
+	c := &inflightCall{cancel: cancel}
+	ss.inflight[key] = c
+	ss.mu.Unlock()
+
+	ss.wg.Add(1)
+	go func() {
+		defer ss.wg.Done()
+		defer cancel()
+		var resp *rpcResponse
+		func() {
+			// A panic in a handler must neither kill the process nor leak
+			// the slot: the caller gets an internal error.
+			defer func() {
+				if r := recover(); r != nil {
+					ss.s.logf("%s: panic in tools/call: %v", key, r)
+					resp = &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32603, Message: "internal error"}}
+				}
+			}()
+			resp = ss.s.handleCtx(ctx, req)
+		}()
+		ss.mu.Lock()
+		delete(ss.inflight, key)
+		skip := c.cancelled || ss.ctx.Err() != nil && ctx.Err() != nil
+		ss.mu.Unlock()
+		if resp != nil && !skip {
+			ss.write(resp)
+		}
+	}()
+}
+
+// Serve handles incoming JSON-RPC messages from the in reader and writes
+// responses to the out writer. Requests other than tools/call are answered in
+// order as they arrive; each tools/call runs concurrently (at most
+// maxInFlightCalls), so a call waiting for an approval never blocks the rest
+// of the session. When in ends, in-flight calls get shutdownGrace to finish
+// and are then cancelled; Serve returns once they are done.
 func (s *Server) Serve(in io.Reader, out io.Writer) error {
+	ctx, cancelAll := context.WithCancel(context.Background())
+	defer cancelAll()
+	ss := &session{s: s, out: out, ctx: ctx, inflight: map[string]*inflightCall{}, failed: make(chan struct{})}
+
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
-	for scanner.Scan() {
-		line := scanner.Text()
+	// The reader runs on its own goroutine so that a broken output (the
+	// client is gone but stdin is still open) is noticed without waiting for
+	// the next input line. It ends when in does.
+	lines := make(chan string)
+	var scanErr error
+	go func() {
+		defer close(lines)
+		for scanner.Scan() {
+			select {
+			case lines <- scanner.Text():
+			case <-ss.failed:
+				return
+			}
+		}
+		scanErr = scanner.Err()
+	}()
+
+serve:
+	for {
+		var line string
+		select {
+		case l, ok := <-lines:
+			if !ok {
+				break serve
+			}
+			line = l
+		case <-ss.failed:
+			cancelAll()
+			break serve
+		}
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
 
 		var req rpcRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			resp := &rpcResponse{
+			ss.write(&rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
-				Error: &rpcError{
-					Code:    -32700,
-					Message: err.Error(),
-				},
-			}
-			if err := s.writeResponse(out, resp); err != nil {
-				return err
+				Error:   &rpcError{Code: -32700, Message: err.Error()},
+			})
+			continue
+		}
+		if isNotification(req) {
+			if req.Method == "notifications/cancelled" {
+				ss.cancel(req.Params)
 			}
 			continue
 		}
-
-		resp := s.handle(req)
-		if resp != nil {
-			if err := s.writeResponse(out, resp); err != nil {
-				return err
-			}
+		if req.Method == "tools/call" && req.JSONRPC == "2.0" && strings.TrimSpace(string(req.ID)) != "null" {
+			ss.startCall(req)
+			continue
+		}
+		if resp := s.handle(req); resp != nil {
+			ss.write(resp)
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
+	// The client is gone (or the pipe broke): finish what is quick, cancel the rest.
+	done := make(chan struct{})
+	go func() { ss.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(shutdownGrace):
+		cancelAll()
+		<-done
+	}
+	if err := ss.writeErr(); err != nil {
 		return err
 	}
-	return nil
+	select {
+	case <-lines: // drained: the reader has finished, scanErr is final
+		return scanErr
+	default:
+		return nil
+	}
 }
 
 // toolSpec is the single source of truth for a tool: tools/list publishes it
@@ -262,17 +432,33 @@ func lookupTool(name string) (toolSpec, bool) {
 	return toolSpec{}, false
 }
 
+// approvalNote is appended to the description of every tool that can wait for
+// a human; it names the time limit so the model (and its client) know a slow
+// call is a pending approval, not a hang.
+func (s *Server) approvalNote() string {
+	return " May wait up to " + s.approvalWait.Round(time.Second).String() +
+		" for a human to approve it; a refusal or a timeout comes back as an error with the reason."
+}
+
+// waitsForApproval lists the tools whose backend call may block on the
+// approval broker.
+var waitsForApproval = map[string]bool{"lease_secret": true, "execute_secret": true, "execute_capability": true}
+
 // toolListing renders toolSpecs as the tools/list result.
-func toolListing() []any {
+func (s *Server) toolListing() []any {
 	out := make([]any, 0, len(toolSpecs))
 	for _, t := range toolSpecs {
 		req := make([]any, len(t.Required))
 		for i, r := range t.Required {
 			req[i] = r
 		}
+		desc := t.Description
+		if waitsForApproval[t.Name] {
+			desc += s.approvalNote()
+		}
 		out = append(out, map[string]any{
 			"name":        t.Name,
-			"description": t.Description,
+			"description": desc,
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": t.Properties,
@@ -310,6 +496,20 @@ func isNotification(req rpcRequest) bool {
 }
 
 func (s *Server) handle(req rpcRequest) *rpcResponse {
+	return s.handleCtx(context.Background(), req)
+}
+
+// callResult is a tools/call result carrying one text item.
+func callResult(id json.RawMessage, text string, isError bool) *rpcResponse {
+	return &rpcResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{
+		"content": []any{map[string]any{"type": "text", "text": text}},
+		"isError": isError,
+	}}
+}
+
+// handleCtx is handle with a context that cancels the backend request of a
+// tools/call.
+func (s *Server) handleCtx(ctx context.Context, req rpcRequest) *rpcResponse {
 	if isNotification(req) {
 		return nil
 	}
@@ -330,8 +530,7 @@ func (s *Server) handle(req rpcRequest) *rpcResponse {
 		result := map[string]any{
 			"protocolVersion": negotiateProtocolVersion(req.Params),
 			"capabilities": map[string]any{
-				"tools":     map[string]any{},
-				"resources": map[string]any{},
+				"tools": map[string]any{},
 			},
 			"serverInfo": map[string]any{
 				"name":    s.serverName,
@@ -348,40 +547,8 @@ func (s *Server) handle(req rpcRequest) *rpcResponse {
 		return &rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": toolListing()},
+			Result:  map[string]any{"tools": s.toolListing()},
 		}
-
-	case "resources/list":
-		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"resources": []any{
-			map[string]any{
-				"uri":         PolicyResourceURI,
-				"name":        "policy",
-				"title":       "Policy summary",
-				"description": "Read-only, non-sensitive policy metadata: rule count and default lease TTL.",
-				"mimeType":    "application/json",
-			},
-		}}}
-
-	case "resources/templates/list":
-		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"resourceTemplates": []any{}}}
-
-	case "resources/read":
-		var params struct {
-			URI string `json:"uri"`
-		}
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}
-		}
-		if params.URI != PolicyResourceURI {
-			return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32002, Message: "resource not found"}}
-		}
-		text, err := json.Marshal(s.policySummary())
-		if err != nil {
-			return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32603, Message: "internal error"}}
-		}
-		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"contents": []any{
-			map[string]any{"uri": PolicyResourceURI, "mimeType": "application/json", "text": string(text)},
-		}}}
 
 	case "tools/call":
 		var params struct {
@@ -399,7 +566,7 @@ func (s *Server) handle(req rpcRequest) *rpcResponse {
 			}
 		}
 
-		text, isError := s.callTool(params.Name, params.Arguments)
+		text, isError := s.callToolCtx(ctx, params.Name, params.Arguments)
 		result := map[string]any{
 			"content": []any{
 				map[string]any{
@@ -428,6 +595,10 @@ func (s *Server) handle(req rpcRequest) *rpcResponse {
 }
 
 func (s *Server) callTool(name string, args map[string]any) (string, bool) {
+	return s.callToolCtx(context.Background(), name, args)
+}
+
+func (s *Server) callToolCtx(ctx context.Context, name string, args map[string]any) (string, bool) {
 	getStr := func(key string) string {
 		val, ok := args[key]
 		if !ok {
@@ -455,7 +626,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 	case "list_secrets":
 		ns := getStr("namespace")
 		reqURL := s.backendURL + "/v1/secrets?namespace=" + url.QueryEscape(ns)
-		resp, body, err := s.do("GET", reqURL, nil)
+		resp, body, err := s.do(ctx, name, "GET", reqURL, nil)
 		if err != nil {
 			return s.unreachable(name, err)
 		}
@@ -497,7 +668,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 		if err != nil {
 			return "encode error", true
 		}
-		resp, body, err := s.do("POST", reqURL, lb)
+		resp, body, err := s.do(ctx, name, "POST", reqURL, lb)
 		if err != nil {
 			return s.unreachable(name, err)
 		}
@@ -522,7 +693,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 		ns := getStr("namespace")
 		nm := getStr("name")
 		reqURL := s.backendURL + "/v1/secrets/" + url.PathEscape(ns) + "/" + url.PathEscape(nm) + "/revoke"
-		resp, body, err := s.do("POST", reqURL, nil)
+		resp, body, err := s.do(ctx, name, "POST", reqURL, nil)
 		if err != nil {
 			return s.unreachable(name, err)
 		}
@@ -532,10 +703,10 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 		return s.backendError("revoke_secret", resp, body)
 
 	case "execute_capability":
-		return s.executeCapability(args)
+		return s.executeCapability(ctx, args)
 
 	case "list_capabilities":
-		return s.listCapabilities(args)
+		return s.listCapabilities(ctx, args)
 
 	case "execute_secret":
 		ns := getStr("namespace")
@@ -580,7 +751,7 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 			return "encode error: " + err.Error(), true
 		}
 
-		resp, body, err := s.do("POST", reqURL, bodyBytes)
+		resp, body, err := s.do(ctx, name, "POST", reqURL, bodyBytes)
 		if err != nil {
 			return s.unreachable(name, err)
 		}
@@ -601,19 +772,88 @@ const maxLoggedErrorBody = 512
 const maxBackendBody = 4 << 20
 
 // backendError turns a non-success backend response into a tool error. The
-// backend's error body may contain internal details (paths, stack context,
-// policy internals) it was never meant to hand to an arbitrary MCP client, so
-// the body is only logged (stderr, truncated) and the client gets the status.
-func (s *Server) backendError(tool string, resp *http.Response, body []byte) (string, bool) {
+// full body is logged (stderr, truncated, credentials redacted). The model
+// gets the server's own error envelope (errorText): its detail strings are
+// written for callers, so the model can tell "wrong purpose" from "ask the
+// human" from "not allowed at all"; stack traces and log-only internals are
+// never in the envelope.
+func (s *Server) backendError(tool string, resp *http.Response, body []byte, extra ...string) (string, bool) {
 	// Redact credentials before truncating so a cut can never leave a token
 	// prefix behind.
-	logged := s.redact(string(body))
+	logged := s.redact(string(body), extra...)
 	if len(logged) > maxLoggedErrorBody {
 		logged = logged[:maxLoggedErrorBody]
 	}
 	s.logf("%s backend error: %s - %q", tool, resp.Status, logged)
-	return "backend error: " + resp.Status, true
+	return s.errorText(resp, body, extra...), true
 }
+
+// isAccessRefusal reports whether a backend answer refuses access to a secret
+// name: a 403 PermissionError (the vault's honeytoken refusal; its only other
+// source, rate limiting, is a 429, whatever the wording) or a 403 policy
+// denial of a read/write.
+func isAccessRefusal(status int, b apierr.Body) bool {
+	if status != http.StatusForbidden {
+		return false
+	}
+	return b.Error == "PermissionError" ||
+		(b.Error == "PolicyDeniedError" && policyDenialDetail.MatchString(b.Detail))
+}
+
+// errorText renders the model-facing text of a refused call:
+//
+//	<error class>: <detail> (HTTP <code>, incident <id>)
+//
+// Every piece is redacted of credentials, neutralised (control characters,
+// bidi overrides, invalid UTF-8 become "?") and capped. A body that is not
+// the standard envelope (a proxy page, an empty reason) gives the status
+// alone: "backend error: <status>".
+func (s *Server) errorText(resp *http.Response, body []byte, extra ...string) string {
+	status := apierr.SafeText(strings.TrimSpace(resp.Status), apierr.MaxClassRunes)
+	b, ok := apierr.Parse(body)
+	if !ok {
+		return "backend error: " + status
+	}
+	clean := func(v string, max int) string {
+		return apierr.SafeText(strings.TrimSpace(s.redact(v, extra...)), max)
+	}
+	class := clean(b.Error, apierr.MaxClassRunes)
+	if class == "" {
+		class = "error"
+	}
+	detail := b.Detail
+	switch {
+	case isAccessRefusal(resp.StatusCode, b):
+		// Every refusal of a name looks the same to the model: a policy
+		// denial, a denied namespace and a honeytoken (a decoy) must not be
+		// told apart, and none may name the secret (the operator's log keeps
+		// the real body). A name that does not exist stays "not found": the
+		// server's existing behaviour.
+		class, detail = "PolicyDeniedError", "access denied"
+	case resp.StatusCode == http.StatusForbidden && b.Error == "PolicyDeniedError" && approvalTimeoutDetail.MatchString(detail):
+		class = "approval timed out"
+		detail = "a human did not approve in time (" + clean(detail, apierr.MaxDetailRunes) + ")"
+	default:
+		// The registry lists of "unknown capability/action" name things the
+		// agent may not be allowed to see.
+		detail = registeredList.ReplaceAllString(detail, "")
+	}
+	detail = clean(detail, apierr.MaxDetailRunes)
+	if detail == "" {
+		return "backend error: " + status
+	}
+	meta := "HTTP " + strconv.Itoa(resp.StatusCode)
+	if id := clean(b.IncidentID, apierr.MaxIDRunes); id != "" {
+		meta += ", incident " + id
+	}
+	return class + ": " + detail + " (" + meta + ")"
+}
+
+var (
+	policyDenialDetail    = regexp.MustCompile(`^Agent '.*' denied (read|write) access to `)
+	approvalTimeoutDetail = regexp.MustCompile(`approval denied for [^\n]*: approval timed out after \d+s$`)
+	registeredList        = regexp.MustCompile(`\.?\s*Registered:.*$`)
+)
 
 // DefaultAgent was the agent label sent before H1. It is no longer applied
 // automatically: with per-agent tokens the token decides the agent. Pass it
@@ -645,9 +885,18 @@ func (s *Server) SetAgent(agent string) error {
 // logger that writes to the protocol stream (stdout).
 func (s *Server) SetLogger(l *log.Logger) { s.logger = l }
 
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // unreachable logs the transport error (it names the backend URL) and gives
 // the client a fixed message.
 func (s *Server) unreachable(tool string, err error) (string, bool) {
+	if errors.Is(err, context.DeadlineExceeded) || isTimeout(err) {
+		s.logf("%s timed out: %v", tool, err)
+		return "timed out waiting for the vault (the request may still be pending approval)", true
+	}
 	s.logf("%s backend unreachable: %v", tool, err)
 	return "backend unreachable", true
 }
@@ -658,13 +907,42 @@ func (s *Server) logf(format string, args ...any) {
 	}
 }
 
-func (s *Server) do(method, reqURL string, body []byte) (*http.Response, []byte, error) {
+// DefaultRequestTimeout bounds an ordinary backend call; DefaultApprovalWait
+// bounds a call that may wait for a human: the server's default
+// --approval-timeout (120s) plus a margin so the server's own "approval timed
+// out" answer arrives before this side gives up.
+const (
+	DefaultRequestTimeout = 10 * time.Second
+	DefaultApprovalWait   = 130 * time.Second
+)
+
+// SetApprovalWait sets how long lease_secret, execute_secret and
+// execute_capability wait for the backend (set it to the server's
+// --approval-timeout plus a margin). d <= 0 keeps DefaultApprovalWait.
+func (s *Server) SetApprovalWait(d time.Duration) {
+	if d <= 0 {
+		d = DefaultApprovalWait
+	}
+	s.approvalWait = d
+}
+
+// timeoutFor is the deadline of a call to tool.
+func (s *Server) timeoutFor(tool string) time.Duration {
+	if waitsForApproval[tool] {
+		return s.approvalWait
+	}
+	return DefaultRequestTimeout
+}
+
+func (s *Server) do(parent context.Context, tool, method, reqURL string, body []byte) (*http.Response, []byte, error) {
+	ctx, cancel := context.WithTimeout(parent, s.timeoutFor(tool))
+	defer cancel()
 	var bodyReader io.Reader
 	if len(body) > 0 {
 		bodyReader = bytes.NewReader(body)
 	}
 
-	req, err := http.NewRequest(method, reqURL, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -10,8 +10,8 @@
 // simulate, fingerprint, rotate, audit, verify-audit, status.
 //
 // Subcommands that open the vault files directly: serve, init, enroll-2fa,
-// export, import, migrate check, provider seal, and the offline forms of
-// get, verify-audit and status (--offline, or an explicit --db).
+// export, import, honeytoken, migrate check, provider seal, and the offline
+// forms of get, verify-audit and status (--offline, or an explicit --db).
 package main
 
 import (
@@ -429,6 +429,7 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 		newUseCmd(newCLI), newActionsCmd(newCLI), newRequestsCmd(newOperatorCLI),
 		initCmd, serveCmd, statusCmd, mcpCmd, tuiCmd, newVersionCmd(),
 		newEnroll2FACmd(&vf, stdout), newExportCmd(&vf, stdout), newImportCmd(&vf, stdin, stdout),
+		newHoneytokenCmd(&vf, stdout),
 		newMigrateCmd(&vf, stdout), newProviderCmd(stdin, stdout),
 		newCryptoAuditCmd(stdout), newTokenCmd(&vf, stdin, stdout), newCapTokenCmd())
 	return rootCmd

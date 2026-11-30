@@ -229,6 +229,33 @@ rgt-vault import --in backup.b64 --yes     # REPLACES the vault's contents; same
 The format is Python's export v1: either line can import the other's export. Secrets are bound to
 the vault id and key, so an export restores only into the same vault.
 
+## Honeytokens
+
+A honeytoken is a decoy `(namespace, name)` path. Any agent that leases, uses or fingerprints one
+is refused (`PermissionError`, 403) and the attempt is written to the audit log as
+`HONEYTOKEN_TRIGGERED`; register names an agent should never touch.
+
+```bash
+rgt-vault honeytoken add AWS_ROOT_PRODUCTION --namespace aws   # register a decoy
+rgt-vault honeytoken list                                     # print every decoy as namespace/name
+rgt-vault honeytoken remove AWS_ROOT_PRODUCTION --namespace aws
+```
+
+These commands open the vault files directly, like `export`/`import`: only someone with the
+database, the keychain and the master key can run them. They can run while `serve` is up (SQLite
+WAL; writes wait up to 5 s for the lock), and a change takes effect on the next request. Each add
+and remove writes `HONEYTOKEN_ADDED` / `HONEYTOKEN_REMOVED` to the audit log.
+
+- `add` refuses a name that already holds a secret (any version or status): a decoy would make that
+  secret unreadable. Registering the same decoy twice is harmless.
+- A secret written later under a decoy's name is stored, but every read, lease or fingerprint of it
+  is refused as a honeytoken hit (the decoy wins).
+- No route returns a decoy's name to an agent. The audit log does carry it (the
+  `HONEYTOKEN_*` rows), and that is readable only with the `audit` or `operator` scope.
+- A decoy is **not** indistinguishable from a missing name: a hit answers 403 `PermissionError`
+  (`Honeytoken access detected: NS/NAME`), a missing name 404 `SecretNotFoundError`. This is the
+  Python line's behaviour, kept for parity.
+
 ## Two-factor approval
 
 ```bash
