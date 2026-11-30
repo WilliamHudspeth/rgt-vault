@@ -1,31 +1,48 @@
 # RGT Vault Documentation
 
-Welcome to the RGT Vault documentation. This hub points to all resources necessary for understanding, adopting, and maintaining RGT Vault.
+Welcome to the RGT Vault documentation. This hub points to the resources for understanding, adopting, and maintaining RGT Vault. The Go binary (`rgt-vault`) is the supported line; the Python line is end-of-life and its pages are labelled as such.
 
 ## Navigation
 
-* **[Getting Started](getting-started/)**
+* **Getting Started**
   * [Installation](getting-started/installation.md)
-  * Quickstart (coming soon)
+  * [Quickstart (Go)](getting-started/quickstart.md): from `init` to an agent using a secret it never sees, approvals, audit, backup, honeytokens and MCP; run in CI
+  * [Quickstart (Python line, end-of-life)](getting-started/quickstart-python.md)
 
-* **[Concepts](concepts/)**
-  * Capabilities (coming soon)
-  * Security Model (coming soon)
-  * Threat Model (coming soon)
+* **Concepts**
+  * [Capabilities](concepts/capabilities.md)
+  * [Security Model](concepts/security-model.md)
+  * [Trust Boundary](concepts/trust-boundary.md)
+  * [Threat Model](security/threat-model.md)
 
-* **[Architecture](architecture/)**
-  * Overview (coming soon)
-  * Execution Flow (coming soon)
-  * Cryptography (coming soon)
+* **Architecture**
+  * [Overview](architecture/overview.md)
+  * [Execution Flow](architecture/execution-flow.md)
+  * [Cryptography](architecture/crypto.md)
+  * [Egress Proxy Model](architecture/egress-proxy-model.md)
+  * [Decisions (ADRs)](adr/README.md)
 
-* **[Guides](guides/)**
-  * [CLI Reference](guides/usage.md)
+* **Guides**
+  * [CLI Reference](guides/cli.md)
+  * [Policies](guides/policies.md)
+  * [Providers (master-key storage)](guides/providers.md)
+  * [TLS](guides/tls.md)
+  * [Python API guide (Python line, end-of-life)](guides/api.md)
+  * [Capability tokens](guides/capabilities.md)
   * [MCP Server](guides/mcp.md)
   * [Migration Guide](guides/migration.md)
+  * [Python to Go migration](guides/migration-python-to-go.md)
+  * [Agent identity migration](guides/agent-identity-migration.md)
 
-* **[Reference](reference/)**
-  * Configuration (coming soon)
-  * HTTP API (coming soon)
+* **Design notes**
+  * [Destination allow-list](design/destinations.md)
+  * [File provider](design/file-provider.md)
+  * [Asymmetric tokens](design/asymmetric-tokens.md)
+  * [Honey capabilities](design/honey-capabilities.md)
 
-* **[Archive](archive/)**
-  * Historical Audits, Reviews, and Program Management Docs
+* **Project**
+  * [Roadmap](ROADMAP.md)
+  * [Governance](governance/GOVERNANCE.md)
+
+* **Archive**
+  * [Historical audits, reviews, and program management docs](archive/)

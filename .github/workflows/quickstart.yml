@@ -1,0 +1,51 @@
+name: quickstart
+
+# RGT-524: the Go quickstart (docs/getting-started/quickstart.md) is run literally.
+# scripts/quickstart-check.sh extracts the page's `bash quickstart` blocks and runs them
+# against a freshly built binary in a throwaway HOME (--provider file, loopback, a local
+# HTTPS mock as the upstream). A renamed command, a dropped flag or a block that no longer
+# runs fails this job. Linux only: the mock's certificate is trusted through SSL_CERT_FILE,
+# which Go ignores on Windows and macOS (the vault itself is covered there by the Go tests).
+
+on:
+  pull_request:
+    branches: [main, master]
+    paths:
+      - "docs/**"
+      - "go/**"
+      - "scripts/quickstart-*"
+      - "scripts/check_links.sh"
+      - ".github/workflows/quickstart.yml"
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quickstart:
+    name: quickstart (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Run docs/getting-started/quickstart.md
+        run: scripts/quickstart-check.sh
+
+  links:
+    name: docs links
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check local links in the docs index and the getting-started pages
+        run: scripts/check_links.sh docs/README.md docs/getting-started/*.md
