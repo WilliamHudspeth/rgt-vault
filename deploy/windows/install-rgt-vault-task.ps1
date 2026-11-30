@@ -84,7 +84,16 @@ foreach ($p in @($Exe, $Policy, $Blob, (Join-Path $StateDir 'vault.db'), (Join-P
 $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')  # SYSTEM, Administrators, TrustedInstaller
 $FullWrite = [int](0x2 -bor 0x4 -bor 0x10 -bor 0x100 -bor 0x10000 -bor 0x40 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000)      # data, append, EA, attributes, delete, delete-child, DACL, owner, GenericAll, GenericWrite
 $StructWrite = [int](0x10000 -bor 0x40 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000)                                       # delete, delete-child, DACL, owner (rename/replace a folder)
-function Sid($identity) { try { $identity.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { "$identity" } }
+function Sid($identity) {
+    # $identity is an IdentityReference (ACE) or a string (Get-Acl .Owner); either becomes a SID string.
+    try {
+        if ($identity -is [string]) {
+            if ($identity -match '^S-1-') { return $identity }
+            $identity = New-Object System.Security.Principal.NTAccount($identity)
+        }
+        $identity.Translate([System.Security.Principal.SecurityIdentifier]).Value
+    } catch { "$identity" }
+}
 function Test-Untrusted([string]$path, [int]$mask) {
     # Returns a description of the first ACE or owner that lets a non-trusted account modify $path, or $null.
     $acl = Get-Acl -LiteralPath $path
