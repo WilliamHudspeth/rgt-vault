@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -90,10 +91,26 @@ type StackOptions struct {
 	// tokens with (file contents, surrounding whitespace trimmed). Empty
 	// means /v1/capabilities/execute fails closed.
 	HarnessKeyFile string
+	// HarnessPubKeyFiles are the Ed25519 public keys (PEM PUBLIC KEY) the
+	// server trusts for v3 capability tokens, each under its KeyID
+	// (RGT-519). The server only ever loads public keys: it cannot mint a
+	// v3 token. With both HarnessKeyFile and HarnessPubKeyFiles set, a
+	// token goes to exactly one verifier by its version ("v": 2 -> HMAC,
+	// 3 -> Ed25519, anything else refused; captoken.VersionDispatcher).
+	HarnessPubKeyFiles []string
 
 	// AllowPrivateNetwork lets the built-in HTTP actions reach loopback and
 	// private addresses (python --allow-private-network; SSRF risk).
 	AllowPrivateNetwork bool
+
+	// Destinations is the serve --destinations mode (RGT-523): enforce (the
+	// zero value) or warn (temporary migration switch; relaxes only secrets
+	// without a destinations entry).
+	Destinations actions.DestinationMode
+
+	// actionsOverride lets in-package tests adjust the action config (root
+	// CAs, resolver and dial seams). Never set outside tests.
+	actionsOverride func(*actions.Config)
 
 	// RateLimit / RateWindow configure the vault's per-agent lease limiter
 	// (zero = vault.DefaultRateLimit per vault.DefaultRateWindow).
@@ -115,6 +132,15 @@ type Stack struct {
 	Capabilities *capabilities.Registry
 	// DBPath is the resolved database path.
 	DBPath string
+	// TokenFormats describes the capability tokens the server accepts, for
+	// the start-up log ("" = none: capability execution fails closed).
+	TokenFormats string
+	// DestinationMode is the destination check's mode (shown at start-up).
+	DestinationMode actions.DestinationMode
+	// DestinationWarnings are the start-up lines about the destination
+	// allow-list (mode, gaps per namespace, entries naming no stored
+	// secret). They name namespaces only. serve logs each as a WARNING.
+	DestinationWarnings []string
 }
 
 // Close closes the vault.
@@ -185,6 +211,65 @@ func readTrimmed(path, what string) ([]byte, error) {
 	return b, nil
 }
 
+// capabilityVerifier builds the capability-token verifier from the harness
+// key options: v2 (HMAC, HarnessKeyFile), v3 (Ed25519 public keys,
+// HarnessPubKeyFiles), or both behind a strict version dispatcher. Nil
+// means none is configured. It also returns a description for the log.
+//
+// Only public keys are loaded for v3 (LoadEd25519PublicKeyFile refuses a
+// private key file), and no signer is attached, so the verifier cannot
+// mint v3 tokens.
+func capabilityVerifier(o StackOptions) (captoken.TokenVerifier, string, error) {
+	var hv *captoken.HMACTokenVerifier
+	if o.HarnessKeyFile != "" {
+		key, err := readTrimmed(o.HarnessKeyFile, "harness key file")
+		if err != nil {
+			return nil, "", err
+		}
+		if hv, err = captoken.NewHMACTokenVerifier(key); err != nil {
+			return nil, "", fmt.Errorf("harness key: %w", err)
+		}
+	}
+	var ev *captoken.Ed25519Verifier
+	if len(o.HarnessPubKeyFiles) > 0 {
+		paths := make([]string, 0, len(o.HarnessPubKeyFiles))
+		for _, p := range o.HarnessPubKeyFiles {
+			if p == "" {
+				return nil, "", errors.New("harness public key file: empty path")
+			}
+			ep, err := ExpandHome(p)
+			if err != nil {
+				return nil, "", err
+			}
+			paths = append(paths, ep)
+		}
+		var err error
+		if ev, err = captoken.NewEd25519VerifierFromFiles(paths); err != nil {
+			return nil, "", fmt.Errorf("harness public key: %w", err)
+		}
+	}
+	var inner captoken.TokenVerifier
+	var desc string
+	switch {
+	case hv != nil && ev != nil:
+		d, err := captoken.NewVersionDispatcher(hv, ev)
+		if err != nil {
+			return nil, "", err
+		}
+		inner = d
+		desc = "v2 (HMAC) and v3 (Ed25519, key ids " + strings.Join(ev.KeyIDs(), ", ") + "), chosen by token version"
+	case hv != nil:
+		inner, desc = hv, "v2 (HMAC)"
+	case ev != nil:
+		inner, desc = ev, "v3 (Ed25519, key ids "+strings.Join(ev.KeyIDs(), ", ")+")"
+	default:
+		return nil, "", nil
+	}
+	// Capability tokens are single-use by default: the guard remembers each
+	// token id until the token expires (batch H2, RGT-338).
+	return captoken.NewReplayGuard(inner), desc, nil
+}
+
 // OpenStack opens the vault described by o, with the built-in actions and
 // capabilities registered.
 func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
@@ -250,22 +335,47 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 		return nil, errors.New("a TOTP secret file only applies with RequireApproval")
 	}
 
-	var verifier captoken.TokenVerifier
-	if o.HarnessKeyFile != "" {
-		key, err := readTrimmed(o.HarnessKeyFile, "harness key file")
-		if err != nil {
-			return nil, err
-		}
-		hv, err := captoken.NewHMACTokenVerifier(key)
-		if err != nil {
-			return nil, fmt.Errorf("harness key: %w", err)
-		}
-		// Capability tokens are single-use by default: the guard remembers
-		// each token id until the token expires (batch H2, RGT-338).
-		verifier = captoken.NewReplayGuard(hv)
+	verifier, tokenFormats, err := capabilityVerifier(o)
+	if err != nil {
+		return nil, err
 	}
 
-	acts, err := actions.NewBuiltinRegistry(actions.Config{AllowPrivateNetwork: o.AllowPrivateNetwork})
+	// RGT-523: the destination allow-list, built from the SAME policy text
+	// the vault gets. With no policy or no "destinations:" section it is
+	// empty and every HTTP action is refused (NO_LIST). The audit callback
+	// needs the vault, which opens below; nothing runs an action before
+	// OpenStack returns.
+	var opened *vault.Vault
+	alerts := o.Notifier
+	if alerts == nil {
+		alerts = approval.LogNotifier{}
+	}
+	dest, err := actions.NewDestinationPolicy(actions.DestinationOptions{
+		PolicyYAML: policyYAML,
+		Mode:       o.Destinations,
+		Audit: func(ctx context.Context, r actions.DestinationRefusal) error {
+			if opened == nil {
+				return errors.New("vault is not open")
+			}
+			return opened.Audit(ctx, vault.DestinationRefusedEvent,
+				sql.NullString{String: r.Use.Name, Valid: r.Use.Name != ""}, r.AuditDetails(),
+				sql.NullString{String: r.Use.Agent, Valid: r.Use.Agent != ""})
+		},
+		Alert: func(ctx context.Context, r actions.DestinationRefusal, suppressed int) {
+			alerts.Notify(ctx, approval.Event{
+				Kind: approval.EventKind(vault.DestinationRefusedEvent), Agent: r.Use.Agent,
+				Detail: r.AlertDetail(suppressed), Time: time.Now(),
+			})
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	acfg := actions.Config{AllowPrivateNetwork: o.AllowPrivateNetwork, Destinations: dest}
+	if o.actionsOverride != nil {
+		o.actionsOverride(&acfg)
+	}
+	acts, err := actions.NewBuiltinRegistry(acfg)
 	if err != nil {
 		return nil, err
 	}
@@ -295,8 +405,19 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 	if err != nil {
 		return nil, err
 	}
+	opened = v
+	stored, err := v.Store().IterAllActiveSecrets(ctx)
+	if err != nil {
+		_ = v.Close()
+		return nil, err
+	}
+	refs := make([]actions.SecretRef, 0, len(stored))
+	for _, s := range stored {
+		refs = append(refs, actions.SecretRef{Namespace: s.Namespace, Name: s.Name})
+	}
 	return &Stack{Vault: v, Broker: broker, GatedOps: o.RequireApprovalFor, Notifier: o.Notifier,
-		Actions: acts, Capabilities: caps, DBPath: dbPath}, nil
+		Actions: acts, Capabilities: caps, DBPath: dbPath,
+		DestinationMode: dest.Mode(), DestinationWarnings: dest.StartupWarnings(refs), TokenFormats: tokenFormats}, nil
 }
 
 // maxTOTPSecretFile bounds what is read from the TOTP secret file.
