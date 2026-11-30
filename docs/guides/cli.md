@@ -457,6 +457,12 @@ rgt-vault status                                       # with an operator token:
 - The freeze applies on the next request. Requests waiting for approval are denied when it starts. Each
   transition is audited (`VAULT_FROZEN`, `VAULT_UNFROZEN`, `VAULT_UNFREEZE_REFUSED`) and sent as a security event.
 - While frozen the operator can still read and verify the audit log and deny requests.
+- The signal freeze is in memory: a restart lifts it. The file is the durable freeze (`serve` starts frozen when
+  it exists). The file's directory must exist and must not be writable by other users, or `serve` refuses to start
+  (`--allow-writable-freeze-dir` overrides with a warning).
+- The offline commands (`get --offline`, `export`, `import`, `honeytoken`) ignore the freeze: they need the master
+  secret and no server. In a gateway cutover the Python backend is not frozen.
+- `GET /healthz` shows the freeze file's path to every audit-scope token.
 - In `rgt-vault tui`, `P` then `y` creates the server's freeze file (the TUI must run on the server's host);
   "clear screen & quit" moved to `X`.
 - `--hook off|log` (env `RGT_VAULT_HOOK`, default `off`) picks the vault hook: `log` allows everything and keeps an

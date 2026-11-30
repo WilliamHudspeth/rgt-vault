@@ -57,3 +57,25 @@ func (v *Vault) ListHoneytokens(ctx context.Context) ([]store.Honeytoken, error)
 	})
 	return out, err
 }
+
+// RecordHoneytokenAccess writes the same HONEYTOKEN_TRIGGERED row an access
+// to (namespace, name) would write, if it is a honeytoken, and reports
+// whether it was. The server's kill switch (RGT-540) calls it before
+// refusing a frozen request, because a frozen vault refuses before its own
+// honeytoken check runs: a tripwire must still fire during a freeze. It
+// grants nothing; invalid parameters are simply not a honeytoken.
+func (v *Vault) RecordHoneytokenAccess(ctx context.Context, namespace, name, agent, purpose string) (bool, error) {
+	if validateParams(pNamespace(namespace), pName(name)) != nil {
+		return false, nil
+	}
+	hit := false
+	err := v.withR(func() error {
+		err := v.checkHoneytoken(ctx, namespace, name, agent, purpose)
+		if errors.Is(err, ErrHoneytoken) {
+			hit = true
+			return nil
+		}
+		return err
+	})
+	return hit, err
+}

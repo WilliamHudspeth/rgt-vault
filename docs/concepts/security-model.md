@@ -22,13 +22,22 @@ The system fails closed under all error conditions:
   with `lstat`, so creating the file takes effect on the next request. A dangling symlink counts as present, and
   so does any error other than "does not exist" (a permission error freezes: fail closed).
 * **The in-memory freeze** is set: `SIGUSR1` sets it, `SIGUSR2` clears it (Unix only; on Windows use the file).
+  `serve` captures these signals from its first instruction, so a `SIGUSR1` sent while the vault is still opening
+  is applied as soon as it is open. The signal freeze lives in memory only: **any restart lifts it** (including a
+  systemd `Restart=`). Use the file for a durable freeze; a freeze file present at start-up makes `serve` start
+  frozen (audited as `VAULT_FROZEN`, "frozen at start-up").
 
 Precedence: `SIGUSR2` clears only the in-memory freeze. It never lifts a freeze that the file still asserts; the
 refused unfreeze is logged, audited as `VAULT_UNFREEZE_REFUSED` and sent as a security event. Removing the file
 ends only the file's freeze: a freeze set by `SIGUSR1` stays until `SIGUSR2`. There is no HTTP or MCP endpoint
-that unfreezes, so an agent cannot lift a freeze through the vault. Put the freeze file in a directory agents
-cannot write to (an agent running as the same Unix user can send `SIGUSR2` or delete the file; run agents as a
-different user).
+that unfreezes, so an agent cannot lift a freeze through the vault.
+
+The freeze file's directory must exist at start-up, and it and its ancestors must be owned by the server's user or
+root and not writable by group or others (a root-owned sticky ancestor such as `/tmp` is accepted); otherwise
+`serve` refuses to start, because whoever can write there can delete the file and lift the freeze.
+`--allow-writable-freeze-dir` accepts such a directory with a warning. An agent running as the same Unix user as
+`serve` can still send `SIGUSR2` (which never lifts the file's freeze) or delete the file: run agents as a
+different user.
 
 While frozen:
 
@@ -40,14 +49,26 @@ While frozen:
 * requests waiting for operator approval (reads under `--require-approval`, operations under
   `--require-approval-for`) are denied when the freeze starts, nothing new is parked, and an approval that races
   the freeze is overridden; a secret leased just before the freeze is not handed out or sent to an action;
+* a honeytoken still trips: a lease, use or fingerprint of a decoy while frozen writes the same
+  `HONEYTOKEN_TRIGGERED` row as when not frozen and sends a security event; the caller gets the same 503 as for
+  any other name;
 * the operator can still read and verify the audit log, list the (empty) approval queue and deny requests;
-* `GET /healthz` with an audit or operator token shows `"frozen": true` and `"freeze_file"`; `rgt-vault status`
+* `GET /healthz` with an audit or operator token shows `"frozen": true` and `"freeze_file"` (so the freeze file's
+  path is visible to every audit-scope token); `rgt-vault status`
   prints `Frozen: true`; the TUI header shows `[FROZEN]`.
 
 Every transition writes an audit row (`VAULT_FROZEN` with the reason and the number of pending approvals denied,
 `VAULT_UNFROZEN`) and sends a security event to the log and the security webhook. The freeze file is polled
-every second for these transitions; enforcement does not wait for the poll. In the TUI, `P` (after `y`) creates
+every second for these transitions; enforcement does not wait for the poll, so a file freeze shorter than the poll
+interval is enforced but may leave no audit row. In the TUI, `P` (after `y`) creates
 the freeze file the server reports, when the TUI runs on the server's host.
 
 ## Blast Radius Reduction
 A stolen capability token only authorizes one specific action, bound to specific parameters, for a limited time. A stolen token cannot be used to extract the underlying secret, and an agent with arbitrary code execution cannot dump the secret because it never crosses the vault boundary.
+
+What the freeze does **not** cover:
+
+* the offline commands (`get --offline`, `export`, `import`, `honeytoken`, `status --offline`): they open the
+  database directly with the master secret, need no server and are operator-only;
+* in a gateway cutover (`cmd/gateway`), the Python backend: only the Go server is frozen;
+* an action or capability that was already running when the freeze began: it runs to completion.

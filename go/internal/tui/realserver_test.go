@@ -48,6 +48,7 @@ type realEnv struct {
 func startReal(t *testing.T) *realEnv {
 	t.Helper()
 	dir := t.TempDir()
+	_ = os.Chmod(dir, 0o700) // the freeze file directory must be private
 	secret, err := totp.GenerateSecret(20)
 	if err != nil {
 		t.Fatal(err)

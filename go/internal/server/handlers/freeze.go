@@ -1,9 +1,17 @@
 package handlers
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"net/http"
 	"strings"
+	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
 
 // ErrVaultFrozen is the refusal of every vault operation and agent call
@@ -61,6 +69,7 @@ func allowedWhileFrozen(r *http.Request) bool {
 func (h *Handlers) FreezeGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h.frozen() && !allowedWhileFrozen(r) {
+			h.recordFrozenHoneytoken(r)
 			writeError(w, r, frozenError())
 			return
 		}
@@ -77,4 +86,61 @@ func (h *Handlers) fail(w http.ResponseWriter, r *http.Request, err error) {
 		err = frozenError()
 	}
 	writeError(w, r, err)
+}
+
+// maxFrozenBodyPeek bounds the body read for the honeytoken record below.
+const maxFrozenBodyPeek = 64 << 10
+
+// recordFrozenHoneytoken keeps the honeytoken tripwire working during a
+// freeze (review M-3): the vault refuses a frozen request before its own
+// honeytoken check runs, so for the routes that trigger a honeytoken when
+// the vault is not frozen (lease, use, fingerprint) the gate records the
+// same HONEYTOKEN_TRIGGERED row first and raises a security event. The
+// caller's answer does not change: the same 503 VaultFrozen as any other
+// frozen request.
+func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
+	if h.Vault == nil {
+		return
+	}
+	rest, ok := strings.CutPrefix(r.URL.Path, "/v1/secrets/")
+	if !ok {
+		return
+	}
+	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
+	p, _ := PrincipalFromContext(r.Context())
+	agent, purpose := p.Agent, ""
+	switch {
+	case r.Method == http.MethodGet && len(parts) == 2:
+		agent, purpose = vault.SystemAgent, "fingerprint"
+	case r.Method == http.MethodPost && len(parts) == 3 && (parts[2] == "use" || parts[2] == "lease"):
+		var body struct {
+			Agent   *string `json:"agent"`
+			Purpose *string `json:"purpose"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, maxFrozenBodyPeek)).Decode(&body)
+		}
+		if p.Legacy && body.Agent != nil {
+			agent = *body.Agent // legacy: the self-asserted subject, as the handler would use
+		}
+		if body.Purpose != nil {
+			purpose = *body.Purpose
+		} else if parts[2] == "lease" {
+			purpose = LeasePurposeDefault
+		}
+	default:
+		return
+	}
+	ns, name := parts[0], parts[1]
+	ctx := context.WithoutCancel(r.Context())
+	hit, err := h.Vault.RecordHoneytokenAccess(ctx, ns, name, agent, purpose)
+	if err != nil {
+		log.Printf("WARNING: honeytoken check while frozen failed: %s", LogSafe(err.Error()))
+		return
+	}
+	if hit {
+		h.notify(ctx, approval.Event{Kind: approval.EventKind("HONEYTOKEN_TRIGGERED"), Agent: agent,
+			Detail: "honeytoken " + ns + "/" + name + " accessed while the vault is frozen (token=" + p.TokenID + " ip=" + ClientIP(r) + ")",
+			Time:   time.Now()})
+	}
 }

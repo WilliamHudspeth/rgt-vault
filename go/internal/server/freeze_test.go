@@ -31,7 +31,7 @@ type freezeEnv struct {
 // approvalOn keeps --require-approval; gated adds --require-approval-for.
 func newFreezeEnv(t *testing.T, approvalOn bool, gated []approval.GatedOp, mod func(*StackOptions)) *freezeEnv {
 	t.Helper()
-	file := filepath.Join(t.TempDir(), "freeze")
+	file := filepath.Join(privateDir(t), "freeze")
 	notes := &recNotifier{}
 	e := newH2Env(t, func(o *StackOptions) {
 		o.FreezeFile = file
@@ -300,7 +300,7 @@ func TestFreezePrecedenceFileAndSignal(t *testing.T) {
 		t.Fatal("SIGUSR2 lifted a freeze the file asserts")
 	}
 	refused := f.waitRows(EventUnfreezeRefused, 1)
-	if !strings.Contains(refused[0].details, "USR2 signal ignored") || f.notes.count(EventUnfreezeRefused) != 1 {
+	if !strings.Contains(refused[0].details, "still asserts the freeze") || f.notes.count(EventUnfreezeRefused) != 1 {
 		t.Fatalf("refusal row %+v events %v", refused[0], f.notes.kinds())
 	}
 
@@ -340,7 +340,7 @@ func TestFreezePrecedenceFileAndSignal(t *testing.T) {
 }
 
 func TestFreezeAtStartupIsAuditedAndEnforced(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "freeze")
+	file := filepath.Join(privateDir(t), "freeze")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestFreezeFileUncheckableFailsClosed(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
-	dir := filepath.Join(t.TempDir(), "locked")
+	dir := filepath.Join(privateDir(t), "locked")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -422,4 +422,15 @@ func TestFreezeControllerNilSafe(t *testing.T) {
 	}
 	fc.Close()
 	_ = fmt.Sprint(fc)
+}
+
+// privateDir returns a fresh 0700 directory: the freeze file's directory
+// must not be writable by others (the test umask may be 002).
+func privateDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

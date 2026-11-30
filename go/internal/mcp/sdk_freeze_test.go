@@ -18,7 +18,7 @@ import (
 )
 
 func TestSDKClient_FreezeFileFailsClosed(t *testing.T) {
-	freeze := filepath.Join(t.TempDir(), "freeze")
+	freeze := filepath.Join(privateDir(t), "freeze")
 	rb := startRealBackendWith(t, func(o *server.StackOptions) { o.FreezeFile = freeze })
 	rb.seed(t, "prod", "api-key", "s3cr3t-value")
 
@@ -67,4 +67,15 @@ func TestSDKClient_FreezeFileFailsClosed(t *testing.T) {
 	if txt, isErr := capability(202); isErr {
 		t.Fatalf("execute_capability after the freeze: %q", txt)
 	}
+}
+
+// privateDir returns a fresh 0700 directory: the freeze file's directory
+// must not be writable by others (the test umask may be 002).
+func privateDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

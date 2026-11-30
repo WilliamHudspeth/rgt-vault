@@ -157,24 +157,29 @@ func (c *FreezeController) sourceText() string {
 // check compares the current state with the last one and handles a
 // transition. reason is the trigger ("" for the poller: the file);
 // unfreezeReq marks an explicit unfreeze (SIGUSR2) so a refusal can be
-// reported.
+// reported. The recorded reason always names what actually changed the
+// state: a trigger that points the other way (a SIGUSR2 arriving after the
+// file appeared but before the poll saw it) never becomes the reason of a
+// freeze (review L-1).
 func (c *FreezeController) check(ctx context.Context, reason string, unfreezeReq bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.hook.Frozen()
 	if now && unfreezeReq {
-		detail := fmt.Sprintf("Reason: %s ignored: %s still asserts the freeze", reason, c.sourceText())
+		detail := fmt.Sprintf("Reason: %s cleared the signal freeze (if any), but %s still asserts the freeze: "+
+			"the vault stays frozen until it is removed", reason, c.sourceText())
 		c.logf("WARNING: %s", handlers.LogSafe(detail))
 		c.record(ctx, EventUnfreezeRefused, detail)
 	}
 	if now != c.last {
 		c.last = now
-		if reason == "" {
-			if now {
-				reason = "freeze file created (" + c.hook.FreezeFile() + ")"
-			} else {
-				reason = "freeze file removed (" + c.hook.FreezeFile() + ")"
-			}
+		triggerFreezes := reason != "" && !unfreezeReq
+		triggerUnfreezes := reason != "" && unfreezeReq
+		switch {
+		case now && !triggerFreezes:
+			reason = "freeze file created (" + c.hook.FreezeFile() + ")"
+		case !now && !triggerUnfreezes:
+			reason = "freeze file removed (" + c.hook.FreezeFile() + ")"
 		}
 		c.transition(ctx, now, reason)
 		return

@@ -21,6 +21,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/totp"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
@@ -132,6 +133,11 @@ type StackOptions struct {
 	// (audit row, security event, pending approvals denied); zero means
 	// DefaultFreezePoll. Requests check the file themselves.
 	FreezePoll time.Duration
+	// AllowWritableFreezeDir accepts a freeze file whose directory (or an
+	// ancestor) other users could write to (serve
+	// --allow-writable-freeze-dir). Such a user could delete the file and
+	// lift the freeze, so by default it is refused at start-up.
+	AllowWritableFreezeDir bool
 	// Logf receives the freeze transitions and refusals (nil = log.Printf).
 	Logf func(format string, args ...any)
 }
@@ -370,7 +376,7 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 
 	// RGT-540: the hook carries the kill switch (freeze file + in-memory
 	// freeze); the vault denies every hooked operation while it is frozen.
-	hook, err := newHook(o)
+	hook, freezeWarning, err := newHook(o)
 	if err != nil {
 		return nil, err
 	}
@@ -471,27 +477,50 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 	return &Stack{Vault: v, Broker: broker, GatedOps: o.RequireApprovalFor, Notifier: o.Notifier,
 		Actions: acts, Capabilities: caps, DBPath: dbPath,
 		DestinationMode: dest.Mode(), DestinationWarnings: dest.StartupWarnings(refs), TokenFormats: tokenFormats,
-		PolicyWarnings: policyWarnings(v), Hook: hook, Freeze: freeze}, nil
+		PolicyWarnings: append(policyWarnings(v), freezeWarning...), Hook: hook, Freeze: freeze}, nil
 }
 
 // newHook builds the vault hook of o (off or log) with the freeze file.
-func newHook(o StackOptions) (hooks.Hook, error) {
+//
+// The freeze file's directory is checked at start-up (review L-2): it must
+// exist (a typo would leave an operator unable to freeze), and it and its
+// ancestors must not be writable by other users (secfile.CheckDir: owned by
+// the euid or root, not group/other-writable; a root-owned sticky ancestor
+// such as /tmp is accepted), because whoever can write there can delete the
+// file and lift the freeze. AllowWritableFreezeDir turns the second refusal
+// into a warning.
+func newHook(o StackOptions) (hooks.Hook, []string, error) {
 	switch o.HookMode {
 	case "", "off", "log":
 	default:
-		return nil, fmt.Errorf("unknown hook mode %q: use 'off' or 'log'", o.HookMode)
+		return nil, nil, fmt.Errorf("unknown hook mode %q: use 'off' or 'log'", o.HookMode)
 	}
 	freezeFile := ""
+	var warnings []string
 	if o.FreezeFile != "" {
 		p, err := ExpandHome(o.FreezeFile)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if freezeFile, err = filepath.Abs(p); err != nil {
-			return nil, fmt.Errorf("freeze file: %w", err)
+			return nil, nil, fmt.Errorf("freeze file: %w", err)
+		}
+		dir := filepath.Dir(freezeFile)
+		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+			return nil, nil, fmt.Errorf("freeze file %s: its directory %s does not exist or is not a directory: create it "+
+				"(owned by you, not writable by group or others)", freezeFile, dir)
+		}
+		if err := secfile.CheckDir(dir); err != nil {
+			if !o.AllowWritableFreezeDir {
+				return nil, nil, fmt.Errorf("freeze file %s: %w; another user who can write there could delete the file "+
+					"and lift the freeze (fix the directory, or pass --allow-writable-freeze-dir)", freezeFile, err)
+			}
+			warnings = append(warnings, fmt.Sprintf("--allow-writable-freeze-dir: the freeze file's directory is not "+
+				"protected (%v): another user could delete the file and lift the freeze", err))
 		}
 	}
-	return hooks.FromConfig(hooks.Config{Mode: o.HookMode, FreezeFile: freezeFile})
+	h, err := hooks.FromConfig(hooks.Config{Mode: o.HookMode, FreezeFile: freezeFile})
+	return h, warnings, err
 }
 
 // policyWarnings names policy keys the Go server parses but does not apply.

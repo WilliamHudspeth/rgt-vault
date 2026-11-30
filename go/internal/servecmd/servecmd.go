@@ -61,6 +61,9 @@
 //	                                      approvals are denied. SIGUSR1 also freezes,
 //	                                      SIGUSR2 unfreezes (Unix), but never while the
 //	                                      file still exists
+//	                                      The file's directory must exist and not be
+//	                                      writable by other users
+//	--allow-writable-freeze-dir           accept such a directory anyway (warning)
 //	--hook / RGT_VAULT_HOOK               vault hook: off (default) or log
 //	CORS_ALLOWED_ORIGINS                  comma-separated exact origins; unset = no CORS
 //	RGT_VAULT_MAX_BODY_BYTES              request body limit, default 1 MiB
@@ -287,6 +290,8 @@ type Flags struct {
 	FreezeFile string
 	// Hook is the vault hook mode: off (default) or log (RGT-540).
 	Hook string
+	// AllowWritableFreezeDir accepts an unprotected freeze file directory.
+	AllowWritableFreezeDir bool
 
 	// RequireApprovalFor lists mutating operations (set, rotate, revoke,
 	// all) that also wait for operator approval (batch H2; default none).
@@ -327,6 +332,7 @@ type config struct {
 	destinations        actions.DestinationMode
 	freezeFile          string
 	hookMode            string
+	allowWritableFreeze bool
 
 	gatedOps           []approval.GatedOp
 	securityWebhook    string
@@ -403,6 +409,10 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 	cfg.gatedOps = gated
 	cfg.freezeFile = firstNonEmpty(f.FreezeFile, getenv("RGT_VAULT_FREEZE_FILE"))
 	cfg.hookMode = firstNonEmpty(f.Hook, getenv("RGT_VAULT_HOOK"), "off")
+	cfg.allowWritableFreeze = f.AllowWritableFreezeDir
+	if cfg.allowWritableFreeze && cfg.freezeFile == "" {
+		return config{}, errors.New("--allow-writable-freeze-dir needs --freeze-file")
+	}
 	if cfg.hookMode != "off" && cfg.hookMode != "log" {
 		return config{}, fmt.Errorf("invalid --hook %q: use 'off' or 'log'", cfg.hookMode)
 	}
@@ -550,6 +560,7 @@ func NewCommand(env Env, vf *VaultFlags) *cobra.Command {
 	fs.StringArrayVar(&f.HarnessPubKeyFiles, "harness-pubkey-file", nil, "Ed25519 public key (PEM PUBLIC KEY) trusted for v3 capability tokens; repeat for several issuers or a rotation (env RGT_VAULT_HARNESS_PUBKEY_FILE, paths separated by the OS path-list separator). The server never holds the private key")
 	fs.BoolVar(&f.AllowPrivateNetwork, "allow-private-network", false, "let built-in HTTP actions reach loopback/private addresses (SSRF risk)")
 	fs.StringVar(&f.FreezeFile, "freeze-file", "", "kill switch: while this file exists every vault operation and agent call is refused (503 VaultFrozen) and pending approvals are denied; SIGUSR1 also freezes and SIGUSR2 unfreezes (Unix), but never while the file exists (env RGT_VAULT_FREEZE_FILE)")
+	fs.BoolVar(&f.AllowWritableFreezeDir, "allow-writable-freeze-dir", false, "accept a --freeze-file whose directory other users can write to (they could delete the file and lift the freeze; logged as a warning)")
 	fs.StringVar(&f.Hook, "hook", "", "vault hook consulted before every sensitive operation: off (default) or log (records each consultation in memory, allows) (env RGT_VAULT_HOOK)")
 	fs.StringVar(&f.Destinations, "destinations", "enforce", "destination allow-list mode: enforce, or warn (TEMPORARY, removed in the next release: secrets with no destinations: entry are sent to any host, logged and audited; secrets with an entry stay enforced) (env RGT_VAULT_DESTINATIONS)")
 	return cmd
@@ -737,6 +748,12 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	}
 	logger := env.logger()
 	stdout := env.stdout()
+	// RGT-540 (review M-2): capture SIGUSR1/SIGUSR2 from the very start. The
+	// vault takes a while to open (key derivation); a freeze signal sent
+	// meanwhile is buffered and applied as soon as the kill switch exists,
+	// instead of being swallowed.
+	freezeSigs := hooks.NotifyFreezeSignals()
+	defer freezeSigs.Stop()
 
 	tlsOn := cfg.tls.Enabled()
 	insecureWarning, err := server.CheckBind(cfg.host, tlsOn, cfg.allowInsecure)
@@ -789,23 +806,24 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		notifier = approval.Multi{notifier, wh}
 	}
 	stack, err := server.OpenStack(ctx, server.StackOptions{
-		DBPath:              cfg.vault.DB,
-		PolicyFile:          cfg.vault.Policy,
-		MasterProvider:      prov,
-		RequireApproval:     cfg.requireApproval,
-		RequireApprovalFor:  cfg.gatedOps,
-		Notifier:            notifier,
-		TOTPSecretFile:      cfg.totpSecretFile,
-		ApprovalTimeout:     cfg.approvalTimeout,
-		HarnessKeyFile:      cfg.harnessKeyFile,
-		HarnessPubKeyFiles:  cfg.harnessPubKeyFiles,
-		AllowPrivateNetwork: cfg.allowPrivateNetwork,
-		Destinations:        cfg.destinations,
-		KDFParams:           env.KDFParams,
-		HookMode:            cfg.hookMode,
-		FreezeFile:          cfg.freezeFile,
-		FreezePoll:          env.FreezePoll,
-		Logf:                logger.Printf,
+		DBPath:                 cfg.vault.DB,
+		PolicyFile:             cfg.vault.Policy,
+		MasterProvider:         prov,
+		RequireApproval:        cfg.requireApproval,
+		RequireApprovalFor:     cfg.gatedOps,
+		Notifier:               notifier,
+		TOTPSecretFile:         cfg.totpSecretFile,
+		ApprovalTimeout:        cfg.approvalTimeout,
+		HarnessKeyFile:         cfg.harnessKeyFile,
+		HarnessPubKeyFiles:     cfg.harnessPubKeyFiles,
+		AllowPrivateNetwork:    cfg.allowPrivateNetwork,
+		Destinations:           cfg.destinations,
+		KDFParams:              env.KDFParams,
+		HookMode:               cfg.hookMode,
+		FreezeFile:             cfg.freezeFile,
+		AllowWritableFreezeDir: cfg.allowWritableFreeze,
+		FreezePoll:             env.FreezePoll,
+		Logf:                   logger.Printf,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to open vault: %w", WithKeyringRemedy(err))
@@ -833,9 +851,9 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		logger.Printf("WARNING: %s", handlers.LogSafe(w))
 	}
 	// RGT-540: SIGUSR1 freezes, SIGUSR2 unfreezes (no-op without POSIX
-	// signals). The freeze file always wins over SIGUSR2.
-	stopFreezeSig := hooks.InstallFreezeSignalHandler(stack.Freeze)
-	defer stopFreezeSig()
+	// signals). The freeze file always wins over SIGUSR2. A signal freeze is
+	// in memory only: a restart lifts it (the file is the durable freeze).
+	freezeSigs.Attach(stack.Freeze) // replays a signal that arrived during start-up
 	logger.Printf("Hook: %s", stack.Hook.ID())
 	if ff := stack.Freeze.FreezeFile(); ff != "" {
 		logger.Printf("Kill switch: create %s to freeze the vault (SIGUSR1/SIGUSR2 on Unix too)", handlers.LogSafe(ff))
