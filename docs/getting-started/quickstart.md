@@ -127,8 +127,8 @@ agent() { RGT_VAULT_TOKEN_FILE="$HOME/coder.token" rgt-vault "$@"; }
 ```
 
 ```text expect
-WARNING: TOKEN_MINTED token=tok_0000000000000000 agent=coder scopes=agent expires=never by=you
-minted id tok_0000000000000000  agent coder  scopes agent  expires never
+WARNING: TOKEN_MINTED token=tok_<id> agent=coder scopes=agent expires=never by=you
+minted id tok_<id>  agent coder  scopes agent  expires never
 token written to /home/you/coder.token (0600)
 ```
 
@@ -226,8 +226,8 @@ RGT_VAULT_TOKEN_FILE="$HOME/reader.token" rgt-vault get GITHUB_TOKEN --namespace
 ```
 
 ```text expect
-WARNING: TOKEN_MINTED token=tok_0000000000000000 agent=reader scopes=agent,lease expires=never by=you
-minted id tok_0000000000000000  agent reader  scopes agent,lease  expires never
+WARNING: TOKEN_MINTED token=tok_<id> agent=reader scopes=agent,lease expires=never by=you
+minted id tok_<id>  agent reader  scopes agent,lease  expires never
 token written to /home/you/reader.token (0600)
 ghp_EXAMPLE_not_a_real_token
 ```
@@ -282,7 +282,7 @@ so run it in the background and approve from the operator side:
 ```bash quickstart
 agent use PAYMENTS_KEY --namespace demo --action echo --purpose quickstart > use.out 2>&1 &
 USE_PID=$!
-for _ in $(seq 50); do REQ_ID=$(rgt-vault requests list | grep -oE '^[0-9a-f-]{36}' | head -1 || true); [ -n "$REQ_ID" ] && break; sleep 0.2; done
+for _ in $(seq 50); do REQ_ID=$(rgt-vault requests list 2>/dev/null | grep -oE '^[0-9a-f-]{36}' | head -1 || true); [ -n "$REQ_ID" ] && break; sleep 0.2; done
 rgt-vault requests list
 ```
 
