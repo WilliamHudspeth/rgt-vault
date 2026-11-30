@@ -43,7 +43,7 @@ jobs:
           cache-dependency-path: go/go.sum
       - name: Lint the scripts and vet the helpers
         run: |
-          shellcheck -x examples/demo/*.sh
+          shellcheck -x -P SCRIPTDIR examples/demo/*.sh
           cd examples/demo && go vet ./...
       - name: Five-minute story (the one on stage)
         run: bash examples/demo/run-all.sh

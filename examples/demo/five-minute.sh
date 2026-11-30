@@ -12,6 +12,7 @@ DEMO=${DEMO:?set DEMO to the staged directory}
 . "$DEMO/env.sh"
 export HOME="$DEMO/home"   # a default path under HOME would land in the sandbox, and run-all.sh checks it is empty
 unset -f rgt-vault   # the scripts use rv (lib.sh), which does the same
+MODE=""; PORT=""   # set by stage.conf below
 # shellcheck disable=SC1091
 . "$DEMO/stage.conf"
 U=$RGT_DEMO_API_URL
