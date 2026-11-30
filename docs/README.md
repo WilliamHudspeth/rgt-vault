@@ -33,12 +33,14 @@ Welcome to the RGT Vault documentation. This hub points to the resources for und
   * [Migration Guide](guides/migration.md)
   * [Python to Go migration](guides/migration-python-to-go.md)
   * [Agent identity migration](guides/agent-identity-migration.md)
+  * [Secure buffer patterns (Python line, end-of-life)](guides/secure-buffer-patterns.md)
 
 * **Design notes**
   * [Destination allow-list](design/destinations.md)
   * [File provider](design/file-provider.md)
   * [Asymmetric tokens](design/asymmetric-tokens.md)
   * [Honey capabilities](design/honey-capabilities.md)
+  * [Intent verification and risk scoring](design/intent-verification-risk-scoring.md) (design only, not implemented)
 
 * **Project**
   * [Roadmap](ROADMAP.md)

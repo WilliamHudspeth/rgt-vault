@@ -91,10 +91,10 @@ func TestEnroll2FAServeHintIsAValidServeCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := serve.Flags().Parse(args); err != nil {
+	if err := serve.ParseFlags(args); err != nil {
 		t.Fatalf("serve does not accept the hint %q: %v", line, err)
 	}
-	for _, flag := range []string{"require-approval", "totp-secret-file"} {
+	for _, flag := range []string{"require-approval", "totp-secret-file", "policy"} {
 		if f := serve.Flags().Lookup(flag); f == nil || !f.Changed {
 			t.Errorf("hint %q does not set --%s", line, flag)
 		}
@@ -106,5 +106,26 @@ func TestEnroll2FAServeHintIsAValidServeCommand(t *testing.T) {
 	}
 	if f := serve.Flags().Lookup("totp-secret-file"); f == nil || f.Value.String() != out {
 		t.Errorf("hint points at %v, want %s", f, out)
+	}
+}
+
+// The hint is a complete command: it carries the policy (without one every
+// request is denied), the provider the operator selected, and a path with a
+// space is quoted so it can be pasted into a shell.
+func TestEnroll2FAServeHintIsComplete(t *testing.T) {
+	e := newVaultEnv(t)
+	out := filepath.Join(e.dir, "my sec", "totp.secret")
+	code, stdout, stderr := runCLI(t, "", "--provider", "file", "--master-key-file", filepath.Join(e.dir, "k key"),
+		"--policy", "/etc/rgt/p.yaml", "enroll-2fa", "--out", out)
+	if code != 0 {
+		t.Fatalf("enroll-2fa: exit %d: %s", code, stderr)
+	}
+	for _, want := range []string{
+		"--provider file", "--master-key-file '" + filepath.Join(e.dir, "k key") + "'",
+		"--policy /etc/rgt/p.yaml", "--require-approval", "--totp-secret-file '" + out + "'",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("hint lacks %q:\n%s", want, stdout)
+		}
 	}
 }

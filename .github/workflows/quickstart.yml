@@ -4,18 +4,16 @@ name: quickstart
 # scripts/quickstart-check.sh extracts the page's `bash quickstart` blocks and runs them
 # against a freshly built binary in a throwaway HOME (--provider file, loopback, a local
 # HTTPS mock as the upstream). A renamed command, a dropped flag or a block that no longer
-# runs fails this job. Linux only: the mock's certificate is trusted through SSL_CERT_FILE,
+# runs fails this job; so does a documented sample output that differs from what the
+# command prints. Linux only: the mock's certificate is trusted through SSL_CERT_FILE,
 # which Go ignores on Windows and macOS (the vault itself is covered there by the Go tests).
 
+# No `paths:` filter: the quickstart depends on the Go code, the docs, the scripts and the
+# policy/CLI guides, and a filter would leave a pull request with no report at all when it
+# touches none of them. The job takes about a minute.
 on:
   pull_request:
     branches: [main, master]
-    paths:
-      - "docs/**"
-      - "go/**"
-      - "scripts/quickstart-*"
-      - "scripts/check_links.sh"
-      - ".github/workflows/quickstart.yml"
   push:
     branches: [main, master]
   workflow_dispatch:
@@ -38,7 +36,7 @@ jobs:
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
-      - name: Run docs/getting-started/quickstart.md
+      - name: Run the quickstarts (go/README.md and docs/getting-started/quickstart.md)
         run: scripts/quickstart-check.sh
 
   links:
