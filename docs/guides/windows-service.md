@@ -24,11 +24,15 @@ this provider (see the threat model in [providers.md](providers.md#threat-model)
 Run PowerShell **as Administrator**. Paths are the defaults of the install script; use your own and pass them
 as parameters (the test run used a throw-away folder and port).
 
-**1. The binary and the state folder.** Put `rgt-vault.exe` where only Administrators can write
-(`C:\Program Files\rgt-vault\`). Make the state folder and lock it to `SYSTEM` and Administrators:
+**1. The binary and the state folder.** Put `rgt-vault.exe` in `C:\Program Files\rgt-vault\`, where only
+Administrators, SYSTEM and TrustedInstaller can write. This matters: the task runs the program as SYSTEM at every
+boot, so whoever can replace it gets SYSTEM. The install script refuses an exe (or a folder above it) that a
+non-administrator could change or rename. Then make the state folder, mark it as the vault's and lock it to
+`SYSTEM` and Administrators:
 
 ```powershell
 New-Item -ItemType Directory 'C:\ProgramData\rgt-vault' | Out-Null
+New-Item -ItemType File 'C:\ProgramData\rgt-vault\.rgt-vault-state' | Out-Null   # the script refuses a folder without it
 icacls 'C:\ProgramData\rgt-vault' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
 ```
 
@@ -71,8 +75,10 @@ blocks unsigned scripts by default; `-ExecutionPolicy Bypass` here affects only 
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\install-rgt-vault-task.ps1 -Start
 ```
 
-It re-applies the folder ACL of step 1, then registers the task `rgt-vault`: trigger *at startup*, account
-`SYSTEM`, restart on failure (3 times, a minute apart), no time limit, and the equivalent of
+It checks the exe and the marker (it stops with the reason and the safe default path otherwise), re-applies the
+folder ACL of step 1, then registers the task `rgt-vault`: trigger *at startup* (`-StartDelaySeconds N` delays
+it), account `SYSTEM`, restart on failure (60 times, a minute apart: a task that fails 60 times in a row stays
+stopped, so watch `serve.log`), no time limit, and the equivalent of
 
 ```
 cmd /c set "VAULT_DPAPI_BLOB=C:\ProgramData\rgt-vault\sealed.bin"&& set APP_ENV=production&&
@@ -81,8 +87,9 @@ cmd /c set "VAULT_DPAPI_BLOB=C:\ProgramData\rgt-vault\sealed.bin"&& set APP_ENV=
 ```
 
 The environment variable is set for that process only; no machine-wide variable is created. Extra `serve`
-flags (`--require-approval --totp-secret-file ...`, TLS) go in `-ExtraServeArgs`. `-Start` starts it now and
-waits for `/healthz`.
+flags (`--require-approval --totp-secret-file ...`, TLS) go in `-ExtraServeArgs`; each is quoted, and a path with
+`& | ^ % < >` or a quote is refused because the line passes through `cmd.exe`. `-Start` starts it now and waits
+for `/healthz`.
 
 **5. Use it.** From any account that holds a token:
 
@@ -94,15 +101,35 @@ $env:RGT_VAULT_TOKEN_FILE = "$S\myagent.token"
 
 ## What `serve` does with the files
 
-At every start `serve` checks the token store and the operator token. A file whose DACL is already a protected
-one that names only `SYSTEM`, the account running `serve` and individual user accounts is left alone (so a
-`SYSTEM` task does not lock out the Administrator who ran `init`). Anything else is replaced by a protected
-DACL for the account running `serve` and `SYSTEM`: inherited entries and group entries (Administrators, Users,
-Everyone, Authenticated Users) are removed. An unprotected file copied in from a profile folder is repaired
-this way.
+At every start `serve` checks the token store (with `--legacy-shared-token`, also the legacy token files); `init`
+checks the operator token the same way when the file already exists. A file whose DACL is protected, has no
+inherited entry and names only the account running `serve`, `SYSTEM`, Administrators and the file's owner is left
+alone. Anything else (inherited entries, Users, Everyone, Authenticated Users, Guests, another account, a deny
+entry, whatever the access) is replaced by a protected DACL. That is the same set of accounts the `secfile`
+reader trusts for key files. The replacement depends on who runs `serve`:
+
+- an ordinary account: that account and `SYSTEM`;
+- `SYSTEM` (the scheduled task): `SYSTEM` and Administrators. The administrator who ran `init` keeps access
+  through the Administrators group, **from an elevated prompt**; a non-elevated shell no longer reads
+  `tokens.json` after the first start. (`operator.token` is not touched by `serve`; it keeps the DACL `init`
+  gave it.)
 
 `vault.db` and `keychain.json` are not secrets in themselves (the data is encrypted) and keep the state
-folder's ACL. That is why step 1 matters.
+folder's ACL. That is why step 1 matters. `serve` does not touch `sealed.bin`, `operator.token`, the harness key
+or the TOTP secret; they keep the DACL they were created with.
+
+## Who can read what (the boundary)
+
+The account that ran steps 2 and 3 keeps **full control** of `sealed.bin`, `operator.token`, `harness.key`,
+`totp.secret` and the agent tokens it minted (they were created for that user and SYSTEM). Machine-scope DPAPI
+means anyone who reads `sealed.bin` can unseal it. So an agent that runs as that same account, or as any
+Administrator, is inside the boundary and can open the vault directly. For the boundary to mean anything:
+
+- run agents as **separate, non-administrator accounts**, and give each only its own token file
+  (`icacls file /grant 'DOMAIN\agent:R'`);
+- after setup, remove your own entry from the files you do not need to read as that user:
+  `icacls "$S\sealed.bin" /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F'` (use an elevated prompt, as an
+  Administrator, when you need them again).
 
 ## Operate
 
@@ -115,8 +142,12 @@ folder's ACL. That is why step 1 matters.
 | Upgrade | stop the task, replace `rgt-vault.exe`, start the task |
 
 After a reboot the server needs a short while: in the test, the task started 11 s after boot and the server
-was listening about 50 s after boot (the first start, on a quiet machine, took a few seconds; the cause of the
-slower boot-time start was not investigated). A client that starts at boot should retry `/healthz`.
+was listening about 50 s after boot, while the first start on a running machine took a few seconds. The cause
+was not investigated and is not claimed. To see where the time goes, compare the task's `LastRunTime`
+(`Get-ScheduledTaskInfo`), the process's `CreationDate` (`Get-CimInstance Win32_Process -Filter
+"Name='rgt-vault.exe'"`) and the timestamp of the `Starting HTTP server` line in `serve.log`; `-StartDelaySeconds`
+delays the whole task. A client that starts at boot should retry `/healthz`. `serve.log` is appended to and never
+rotated: stop the task, move the file, start the task.
 
 **Back up** `vault.db`, `keychain.json` and `sealed.bin` together. The blob only opens on this machine; to be
 able to restore on another machine, seal a copy of the key yourself beforehand

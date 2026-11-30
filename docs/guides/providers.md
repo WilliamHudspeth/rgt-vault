@@ -252,8 +252,12 @@ product by hand there; "unverified" means neither. Dates are YYYY-MM-DD.
 | **macOS** | **unverified**: the live Keychain tests hang on hosted runners (RGT-507) | CI only (macos-latest runs the `secfile` and file-provider tests) | **unverified** (`provider seal macos` has never run on a Mac; there is none in the lab) |
 
 Secret-file permissions are checked per platform: on Unix a file other users could read is refused. On Windows
-the files that `init`, `token mint`, `enroll-2fa` and `provider seal dpapi` create get a protected owner + SYSTEM
-ACL, `serve` repairs a looser one, and the `secfile` reader refuses a key file whose ACL names anyone else. The
+the files that `init`, `token mint`, `enroll-2fa`, `export --out` and `provider seal dpapi` create get a protected
+ACL for the creating user and SYSTEM, nothing inherited. At start `serve` repairs a looser ACL on the token store
+(and, only with `--legacy-shared-token`, the legacy token files), and `init` does the same for an existing
+operator token; nothing repairs the DPAPI blob, the harness key or the TOTP secret later (RGT-551 tracks checking
+the blob when it is read). The `secfile` reader
+(key files) refuses a file whose ACL names anyone other than the current user, SYSTEM or Administrators. The
 Windows tests that assert this ran on windows-latest in CI and on the lab VM on 2026-11-30.
 
 ## When the keyring is unreachable

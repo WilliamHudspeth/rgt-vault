@@ -6,14 +6,29 @@
 
 .DESCRIPTION
   Prerequisite (once, before this script): the vault exists and the DPAPI blob
-  is sealed, see the guide, steps 2-4. This script only
-    1. locks the state folder to SYSTEM and Administrators (no inheritance),
-    2. registers the task: trigger "at startup", account SYSTEM, restart on
-       failure (3 tries, 1 minute apart), no time limit,
-    3. optionally starts it now.
+  is sealed, see the guide, steps 1-3. This script
+    1. REFUSES unless the program that SYSTEM will run at every boot cannot be
+       replaced by an ordinary user (see below),
+    2. REFUSES unless the state folder is one the guide created (it holds the
+       marker file .rgt-vault-state) and holds the vault,
+    3. locks the state folder to SYSTEM and Administrators (no inheritance),
+    4. registers the task: trigger "at startup", account SYSTEM, restart on
+       failure (60 tries, 1 minute apart), no time limit,
+    5. optionally starts it now.
+
+  Why the refusals: the task runs -Exe as SYSTEM. If a non-administrator can
+  write that file, its folder, or rename a folder above it, that user gets
+  SYSTEM at the next boot. So the exe's owner, its own ACL, its folder's ACL
+  and the delete/permission rights on every folder above it (below the drive
+  root) must belong to SYSTEM, Administrators or TrustedInstaller only. The
+  safe default is C:\Program Files\rgt-vault\rgt-vault.exe. And `icacls
+  /inheritance:r` must never be pointed at a folder such as Documents, so the
+  state folder needs the marker.
+
   `serve` is a console program, not a Windows service (it does not speak the
   service control protocol), so a scheduled task is the supported way. The
-  task appends stdout/stderr to <StateDir>\serve.log (tokens are never logged).
+  task appends stdout/stderr to <StateDir>\serve.log, which is not rotated
+  (stop the task and move it when it is large). Tokens are never logged.
 
   -Remove unregisters the task (the state folder and the vault are kept).
 
@@ -29,51 +44,113 @@ param(
     [string]$Blob     = '',                 # default: <StateDir>\sealed.bin
     [string]$TaskName = 'rgt-vault',
     [int]$Port        = 8765,
-    [string[]]$ExtraServeArgs = @(),        # e.g. '--require-approval','--totp-secret-file','C:\...\totp.secret'
+    [string[]]$ExtraServeArgs = @(),        # e.g. '--require-approval','--totp-secret-file','C:\Program Files\x\totp.secret'
+    [int]$StartDelaySeconds = 0,            # delay after boot before the task starts
     [switch]$Start,
-    [switch]$Remove
+    [switch]$Remove,
+    [switch]$SkipExeAclCheck                # DIAGNOSIS ONLY: tests on a throw-away machine
 )
 $ErrorActionPreference = 'Stop'
+$Marker = '.rgt-vault-state'
+
+function Fail($msg) { throw "install-rgt-vault-task: $msg" }
 
 if ($Remove) {
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        "Removed task '$TaskName'. $StateDir and the vault are untouched."
+        "Removed task '$TaskName'. The state folder and the vault are untouched."
     } else { "No task '$TaskName'." }
     return
 }
 
+# ---- 0. Arguments end up in a `cmd /c` line: no cmd metacharacters, every argument quoted. ----
+$bad = '[&|^%<>"\r\n]'
+foreach ($p in @($Exe, $StateDir, $Policy, $Blob) + $ExtraServeArgs) {
+    if ($p -match $bad) { Fail "'$p' contains one of & | ^ % < > or a quote or newline, which cannot be passed safely through cmd.exe" }
+}
+if ($TaskName -notmatch '^[A-Za-z0-9._-]+$') { Fail "-TaskName may only contain letters, digits, . _ -" }
+if ($Port -lt 1 -or $Port -gt 65535) { Fail "-Port must be 1-65535" }
+function Quote([string]$s) { '"' + $s + '"' }
+
 if (-not $Policy) { $Policy = Join-Path $StateDir 'policy.yaml' }
 if (-not $Blob)   { $Blob   = Join-Path $StateDir 'sealed.bin' }
+$Exe = [System.IO.Path]::GetFullPath($Exe); $StateDir = [System.IO.Path]::GetFullPath($StateDir).TrimEnd('\')
 foreach ($p in @($Exe, $Policy, $Blob, (Join-Path $StateDir 'vault.db'), (Join-Path $StateDir 'tokens.json'))) {
-    if (-not (Test-Path -LiteralPath $p)) { throw "missing: $p (run the guide's steps 1-4 first)" }
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Fail "missing: $p (run the guide's steps 1-3 first)" }
 }
 
-# 1. The folder: SYSTEM and Administrators only, inherited entries removed.
-#    (Each secret file also carries its own owner + SYSTEM DACL.)
-icacls $StateDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "icacls failed on $StateDir" }
+# ---- 1. The program SYSTEM will run must not be replaceable by a non-administrator. ----
+$trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')  # SYSTEM, Administrators, TrustedInstaller
+$FullWrite = [int](0x2 -bor 0x4 -bor 0x10 -bor 0x100 -bor 0x10000 -bor 0x40 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000)      # data, append, EA, attributes, delete, delete-child, DACL, owner, GenericAll, GenericWrite
+$StructWrite = [int](0x10000 -bor 0x40 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000)                                       # delete, delete-child, DACL, owner (rename/replace a folder)
+function Sid($identity) { try { $identity.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { "$identity" } }
+function Test-Untrusted([string]$path, [int]$mask) {
+    # Returns a description of the first ACE or owner that lets a non-trusted account modify $path, or $null.
+    $acl = Get-Acl -LiteralPath $path
+    $owner = Sid $acl.Owner
+    if ($owner -notin $trusted) { return "the owner is $($acl.Owner)" }
+    foreach ($ace in $acl.Access) {
+        if ($ace.AccessControlType -ne 'Allow') { continue }
+        if ($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) { continue }  # applies to children only
+        $sid = Sid $ace.IdentityReference
+        if ($sid -in $trusted -or $sid -eq 'S-1-3-0') { continue }                                                  # CREATOR OWNER on a folder is inherit-only in practice
+        if ([int]$ace.FileSystemRights -band $mask) { return "$($ace.IdentityReference) has $($ace.FileSystemRights)" }
+    }
+    return $null
+}
+if (-not $SkipExeAclCheck) {
+    $safe = "Put the program under C:\Program Files\rgt-vault\ (only SYSTEM, Administrators and TrustedInstaller can write there) and run this script again."
+    $why = Test-Untrusted $Exe $FullWrite
+    if ($why) { Fail "$Exe can be changed by a non-administrator ($why). Refusing to run it as SYSTEM at boot. $safe" }
+    $dir = Split-Path $Exe -Parent
+    $why = Test-Untrusted $dir $FullWrite
+    if ($why) { Fail "the folder $dir can be changed by a non-administrator ($why). Refusing to run its contents as SYSTEM at boot. $safe" }
+    $up = Split-Path $dir -Parent
+    while ($up -and (Split-Path $up -Parent)) {   # every folder above, below the drive root
+        $why = Test-Untrusted $up $StructWrite
+        if ($why) { Fail "the folder $up can be renamed or re-permissioned by a non-administrator ($why), which would let that user swap $dir. $safe" }
+        $up = Split-Path $up -Parent
+    }
+}
 
-# 2. The task. cmd /c sets VAULT_DPAPI_BLOB for this process only; no machine-wide variable.
-$serve = @('serve', '--provider', 'platform', '--db', "`"$StateDir\vault.db`"", '--policy', "`"$Policy`"",
-           '--token-store', "`"$StateDir\tokens.json`"", '--host', '127.0.0.1', '--port', $Port) + $ExtraServeArgs
-$cmdline = "/c set `"VAULT_DPAPI_BLOB=$Blob`"&& set APP_ENV=production&& `"$Exe`" $($serve -join ' ') >> `"$StateDir\serve.log`" 2>&1"
+# ---- 2. The state folder must be the one the guide made. ----
+if (-not (Test-Path -LiteralPath (Join-Path $StateDir $Marker) -PathType Leaf)) {
+    Fail "$StateDir has no $Marker file: this script locks the folder's ACL (icacls /inheritance:r) and will not do that to a folder it was not told is the vault's. If it is, create the marker: New-Item -ItemType File '$(Join-Path $StateDir $Marker)'"
+}
+$root = [System.IO.Path]::GetPathRoot($StateDir).TrimEnd('\')
+$userProfile = $env:USERPROFILE
+if ($StateDir -eq $root -or ($userProfile -and ($StateDir -eq $userProfile.TrimEnd('\') -or $userProfile.TrimEnd('\').StartsWith($StateDir + '\')))) {
+    Fail "$StateDir is a drive root or a parent of a user profile: choose a folder only for the vault, such as C:\ProgramData\rgt-vault"
+}
+
+# 3. The folder: SYSTEM and Administrators only, inherited entries removed.
+#    (Each secret file also carries its own DACL.)
+icacls $StateDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "icacls failed on $StateDir" }
+
+# 4. The task. cmd /c sets VAULT_DPAPI_BLOB for this process only; no machine-wide variable.
+$serve = @('serve', '--provider', 'platform', '--db', (Quote "$StateDir\vault.db"), '--policy', (Quote $Policy),
+           '--token-store', (Quote "$StateDir\tokens.json"), '--host', '127.0.0.1', '--port', "$Port") +
+         ($ExtraServeArgs | ForEach-Object { if ($_ -match '\s') { Quote $_ } else { $_ } })
+# (The line must not start with a quote: cmd /c would then strip the first and last quote of the whole line.)
+$cmdline = '/c set "VAULT_DPAPI_BLOB=' + $Blob + '"&& set APP_ENV=production&& ' + (Quote $Exe) + ' ' + ($serve -join ' ') + ' >> ' + (Quote "$StateDir\serve.log") + ' 2>&1'
 $action    = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument $cmdline -WorkingDirectory $StateDir
 $trigger   = New-ScheduledTaskTrigger -AtStartup
+if ($StartDelaySeconds -gt 0) { $trigger.Delay = 'PT' + $StartDelaySeconds + 'S' }
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-$settings  = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
+$settings  = New-ScheduledTaskSettingsSet -RestartCount 60 -RestartInterval (New-TimeSpan -Minutes 1) `
              -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
              -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
     -Description 'rgt-vault serve (DPAPI master key), RGT-541' -Force | Out-Null
 "Registered task '$TaskName' (at startup, as SYSTEM)."
 
-# 3. Optionally start it now.
+# 5. Optionally start it now.
 if ($Start) {
     Start-ScheduledTask -TaskName $TaskName
-    for ($i = 0; $i -lt 30; $i++) {
+    for ($i = 0; $i -lt 60; $i++) {
         try { $r = Invoke-RestMethod "http://127.0.0.1:$Port/healthz" -TimeoutSec 2; "healthz: $($r | ConvertTo-Json -Compress)"; return } catch { Start-Sleep 1 }
     }
-    throw "the server did not answer on port $Port in 30 s; read $StateDir\serve.log"
+    Fail "the server did not answer on port $Port in 60 s; read $StateDir\serve.log"
 }

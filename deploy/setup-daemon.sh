@@ -32,11 +32,18 @@
 # start it and wait for /healthz. It refuses to touch an existing vault, key or unit:
 # remove them yourself first (or run deploy/verify-linux-service.sh, which tears down after itself).
 #
-# The plain master key exists only as a 0600 file in the 0700 state dir between `provider seal
-# file` and `systemd-creds encrypt`; the script shreds it right after checking that the sealed
-# credential decrypts to the same bytes. Pass --keep-plain-key to keep it so that you can copy
-# it offline first (then YOU must shred it): without the key, or the machine's TPM / host key,
-# the vault cannot be opened.
+# The plain master key (file variant) exists only as a 0600 file in a 0700 directory on tmpfs
+# (/run/rgt-vault-setup.XXXXXX), never on the persistent disk. An EXIT trap shreds and removes it
+# on every path, success or failure, once `systemd-creds encrypt` has produced a credential that
+# decrypts to the same bytes. If anything fails BEFORE that point the script also rolls back what
+# it created (user, binary, policy, state dir, credential), so a re-run starts clean; a failure
+# AFTER it (the service does not start, say) leaves the provisioned vault in place and says so.
+# --keep-plain-key keeps the tmpfs copy after a successful seal so that you can copy it offline
+# (the path is printed; it is lost at reboot, and YOU must shred it). Without the key, or the
+# machine's TPM / host key, the vault cannot be opened.
+# `systemd-creds encrypt --with-key=host` may create /var/lib/systemd/credential.secret (the host
+# key). It is shared with every other host-key credential on the machine, so this script never
+# removes it; deploy/verify-linux-service.sh says so when it appears.
 #
 set -euo pipefail
 
@@ -47,11 +54,12 @@ POLICY_DST=/etc/rgt-vault/policy.yaml
 CRED_DIR=/etc/credstore.encrypted
 CRED=$CRED_DIR/rgt-vault-master
 UNIT_DST=/etc/systemd/system/rgt-vault-go.service
+HOST_SECRET=/var/lib/systemd/credential.secret
 PORT=8765
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 binary="" policy="" variant=file keyprot=auto start=1 keep_plain=0
-usage() { sed -n '3,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,50p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { echo "setup-daemon: $*" >&2; exit 1; }
 while (($#)); do
     case "$1" in
@@ -67,13 +75,14 @@ while (($#)); do
     esac
 done
 
+# ---- 1. Validate EVERYTHING before creating anything -------------------------------------
 [[ $EUID -eq 0 ]] || die "run as root (sudo)"
 [[ -x "$binary" && -f "$binary" ]] || die "--binary must be an executable file"
 [[ -f "$policy" ]] || die "--policy FILE is required (without a policy every request is denied)"
 case "$variant" in file|tpm) ;; *) die "--variant must be file or tpm" ;; esac
 case "$keyprot" in auto|tpm2|host|host+tpm2) ;; *) die "--key-protection must be auto, tpm2, host or host+tpm2" ;; esac
-command -v systemctl >/dev/null || die "systemd is required"
-command -v curl >/dev/null || die "curl is required"
+if ! [[ $PORT =~ ^[0-9]{1,5}$ ]] || ((PORT < 1 || PORT > 65535)); then die "--port must be a number from 1 to 65535"; fi
+for c in systemctl curl runuser ss useradd; do command -v "$c" >/dev/null || die "missing command: $c"; done
 sver=$(systemctl --version | awk 'NR==1 {print $2}')
 ((sver >= 250)) || die "systemd $sver is too old (the credential and sandbox directives need >= 250)"
 
@@ -81,63 +90,135 @@ unit_src="$HERE/rgt-vault-go-file.service"
 [[ $variant == tpm ]] && unit_src="$HERE/rgt-vault-go.service"
 [[ -f "$unit_src" ]] || die "missing $unit_src"
 
+if [[ $variant == file ]]; then
+    command -v systemd-creds >/dev/null || die "missing command: systemd-creds"
+    has_tpm2=$(systemd-creds has-tpm2 2>/dev/null | head -1 || true)
+    case "$keyprot" in
+        auto) if [[ $has_tpm2 == yes ]]; then keyprot=tpm2; else keyprot=host; fi
+              echo "--key-protection auto chose: $keyprot (systemd-creds has-tpm2: ${has_tpm2:-unknown})" ;;
+        tpm2|host+tpm2)
+            [[ $has_tpm2 == yes ]] || die "--key-protection $keyprot needs a TPM2 that systemd-creds can use, but 'systemd-creds has-tpm2' says '${has_tpm2:-unknown}'. Use --key-protection host (weaker) or --variant tpm, or fix the TPM." ;;
+    esac
+    run_mnt=$(stat -f -c %T /run 2>/dev/null || true)
+    [[ $run_mnt == tmpfs ]] || die "/run is not tmpfs ($run_mnt): the plain key would reach persistent storage"
+else
+    command -v tpm2_createprimary >/dev/null || die "--variant tpm needs tpm2-tools"
+    [[ -c /dev/tpmrm0 ]] || die "--variant tpm needs /dev/tpmrm0"
+fi
+
+# An account named rgtvault that we did not create must already be what we would create.
+if id "$VAULT_USER" &>/dev/null; then
+    entry=$(getent passwd "$VAULT_USER")
+    shell=$(cut -d: -f7 <<<"$entry"); home=$(cut -d: -f6 <<<"$entry")
+    case "$shell" in /usr/sbin/nologin|/sbin/nologin|/bin/false|/usr/bin/false) ;;
+        *) die "the account $VAULT_USER exists with the login shell $shell: refusing to reuse it (it must have no login shell)" ;; esac
+    [[ $home == "$STATE_DIR" ]] || die "the account $VAULT_USER exists with home $home, not $STATE_DIR: refusing to reuse it"
+    if [[ $variant == tpm ]] && ! id -nG "$VAULT_USER" | tr ' ' '\n' | grep -qx tss; then
+        die "the existing account $VAULT_USER is not in the tss group: usermod -aG tss $VAULT_USER"
+    fi
+fi
+
 # Refuse to overwrite anything that already exists.
-for p in "$STATE_DIR/vault.db" "$CRED" "$UNIT_DST" "$APP_BIN" "$POLICY_DST"; do
+if [[ -e "$STATE_DIR/key.txt" ]]; then
+    die "$STATE_DIR/key.txt exists: it is the PLAINTEXT master key of an earlier failed run of an older version of this script. If that vault matters, copy it offline, then 'shred -u $STATE_DIR/key.txt $STATE_DIR/key.txt.vault-id'; the vault in $STATE_DIR can then be removed."
+fi
+for p in "$CRED" "$UNIT_DST" "$APP_BIN" "$POLICY_DST" "$STATE_DIR/vault.db"; do
     [[ ! -e "$p" ]] || die "$p already exists: remove it (and the old install) first; this script never overwrites a vault, key or unit"
 done
+if [[ -d $STATE_DIR ]] && [[ -n "$(ls -A "$STATE_DIR")" ]]; then die "$STATE_DIR exists and is not empty: refusing to install into it"; fi
 if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then die "port $PORT is already in use"; fi
 
 as_vault() { runuser -u "$VAULT_USER" -- "$@"; }
 
+# ---- 2. Track what we create, and undo it on failure ---------------------------------------
+keydir="" provisioned=0 sealed_ok=0
+c_user=0 c_etc=0 c_bindir=0 c_state=0 c_credstore=0 c_cred=0 c_unit=0
+rollback() {
+    echo "setup-daemon: rolling back what this run created" >&2
+    if ((c_unit)); then systemctl disable --now rgt-vault-go.service 2>/dev/null; rm -f "$UNIT_DST"; systemctl daemon-reload; fi
+    ((c_cred)) && rm -f "$CRED"
+    ((c_credstore)) && rmdir "$CRED_DIR" 2>/dev/null
+    ((c_state)) && rm -rf "$STATE_DIR"
+    ((c_etc)) && rm -rf /etc/rgt-vault
+    ((c_bindir)) && rm -rf /opt/rgt-vault
+    if ((c_user)); then userdel "$VAULT_USER" 2>/dev/null; getent group "$VAULT_USER" >/dev/null && groupdel "$VAULT_USER" 2>/dev/null; fi
+    return 0
+}
+cleanup() {
+    local rc=$?
+    set +e
+    if [[ -n $keydir && -d $keydir ]]; then
+        if ((keep_plain && sealed_ok && rc == 0)); then
+            echo "setup-daemon: --keep-plain-key: the plaintext master key is in $keydir (tmpfs, gone at reboot)." \
+                "Copy it offline NOW, then: shred -u $keydir/* && rmdir $keydir"
+        else
+            find "$keydir" -type f -exec shred -u {} + 2>/dev/null
+            rm -rf "$keydir"
+        fi
+    fi
+    if ((rc != 0)); then
+        if ((provisioned)); then
+            echo "setup-daemon: FAILED after the vault and its sealed key were provisioned. They are left in place." \
+                "Look at: journalctl -u rgt-vault-go -n 50; fix; then 'systemctl restart rgt-vault-go'." >&2
+        else
+            rollback
+        fi
+    fi
+    exit $rc
+}
+trap cleanup EXIT
+
+# ---- 3. Install ------------------------------------------------------------------------------
 echo "==> Service account '$VAULT_USER' (no login shell)"
 if ! id "$VAULT_USER" &>/dev/null; then
     useradd --system --home-dir "$STATE_DIR" --shell /usr/sbin/nologin "$VAULT_USER"
+    c_user=1
+    if [[ $variant == tpm ]]; then usermod -aG tss "$VAULT_USER"; fi
 fi
-if [[ $variant == tpm ]]; then usermod -aG tss "$VAULT_USER" 2>/dev/null || true; fi
 
 echo "==> Installing the binary and the policy (root-owned, not writable by $VAULT_USER)"
+[[ -d /opt/rgt-vault ]] || c_bindir=1
 install -d -o root -g root -m 0755 "$(dirname "$APP_BIN")"
 install -o root -g root -m 0755 "$binary" "$APP_BIN"
+[[ -d /etc/rgt-vault ]] || c_etc=1
 install -d -o root -g "$VAULT_USER" -m 0750 /etc/rgt-vault
 install -o root -g "$VAULT_USER" -m 0640 "$policy" "$POLICY_DST"
 
 echo "==> State dir $STATE_DIR (0700, owned by $VAULT_USER)"
+[[ -d $STATE_DIR ]] || c_state=1
 install -d -o "$VAULT_USER" -g "$VAULT_USER" -m 0700 "$STATE_DIR"
 
 init_args=(--db "$STATE_DIR/vault.db" --token-store "$STATE_DIR/tokens.json"
            --operator-token-file "$STATE_DIR/operator.token")
+host_secret_before=0; [[ -e $HOST_SECRET ]] && host_secret_before=1
 
 if [[ $variant == file ]]; then
-    if [[ $keyprot == auto ]]; then
-        if [[ "$(systemd-creds has-tpm2 2>/dev/null || true)" == yes ]]; then keyprot=tpm2; else keyprot=host; fi
-        echo "==> --key-protection auto chose: $keyprot"
-    fi
     [[ $keyprot == host ]] && echo "    NOTE: the host key protects the credential file only against being copied without" \
-        "/var/lib/systemd/credential.secret (same disk). Use tpm2 where you can."
-    echo "==> Creating the vault with a fresh master key (as $VAULT_USER)"
-    key="$STATE_DIR/key.txt"
+        "$HOST_SECRET (same disk). Use tpm2 where you can."
+    echo "==> Creating the vault with a fresh master key (as $VAULT_USER; the plain key lives on tmpfs only)"
+    keydir=$(mktemp -d /run/rgt-vault-setup.XXXXXX)
+    chown "$VAULT_USER":"$VAULT_USER" "$keydir"; chmod 0700 "$keydir"
+    key="$keydir/key.txt"
     as_vault "$APP_BIN" provider seal file --generate --out "$key"
     as_vault "$APP_BIN" --provider file --master-key-file "$key" init "${init_args[@]}"
     echo "==> Sealing the key with systemd-creds (--with-key=$keyprot) into $CRED"
-    install -d -o root -g root -m 0700 "$CRED_DIR"
+    if [[ ! -d $CRED_DIR ]]; then install -d -o root -g root -m 0700 "$CRED_DIR"; c_credstore=1; fi
+    c_cred=1
     systemd-creds encrypt "--with-key=$keyprot" --name=rgt-vault-master "$key" "$CRED"
     chmod 0600 "$CRED"
     # Prove the credential decrypts to the same key before the plain copy goes.
-    if ! cmp -s <(systemd-creds decrypt --name=rgt-vault-master "$CRED" -) "$key"; then
-        die "the sealed credential does not decrypt to the key: not shredding $key"
-    fi
-    if ((keep_plain)); then
-        echo "    --keep-plain-key: $key is still there. Copy it offline, then: shred -u $key $key.vault-id"
-    else
-        shred -u "$key"
-        rm -f "$key.vault-id"
+    cmp -s <(systemd-creds decrypt --name=rgt-vault-master "$CRED" -) "$key" \
+        || die "the sealed credential does not decrypt to the key: nothing was kept; run again after fixing systemd-creds"
+    sealed_ok=1; provisioned=1
+    if ((! host_secret_before)) && [[ -e $HOST_SECRET ]]; then
+        echo "    NOTE: systemd created $HOST_SECRET (the host key). It is shared by every host-key credential on this machine, so it is not removed by this script or by a rollback."
     fi
 else
-    command -v tpm2_createprimary >/dev/null || die "--variant tpm needs tpm2-tools"
     echo "==> Sealing a fresh master key in the TPM and creating the vault (as $VAULT_USER)"
     as_vault "$APP_BIN" provider seal tpm --generate --out-dir "$STATE_DIR/sealed"
     as_vault env VAULT_TPM_PRIV="$STATE_DIR/sealed/master_secret.priv" VAULT_TPM_PUB="$STATE_DIR/sealed/master_secret.pub" \
         "$APP_BIN" init --provider platform "${init_args[@]}"
+    provisioned=1
 fi
 
 echo "==> First agent token ($STATE_DIR/agent.token)"
@@ -145,16 +226,17 @@ as_vault "$APP_BIN" token --store "$STATE_DIR/tokens.json" mint --agent agent1 -
 
 echo "==> Installing the unit (rgt-vault-go.service from $(basename "$unit_src"))"
 install -o root -g root -m 0644 "$unit_src" "$UNIT_DST"
-[[ $PORT =~ ^[0-9]+$ ]] || die "--port must be a number"
+c_unit=1
 if [[ $PORT != 8765 ]]; then sed -i "s/--port 8765/--port $PORT/" "$UNIT_DST"; fi
 systemctl daemon-reload
 if ((start)); then
     systemctl enable --now rgt-vault-go.service
+    ok=""
     for _ in $(seq 1 60); do
         if curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then ok=1; break; fi
         sleep 1
     done
-    if [[ -z "${ok:-}" ]]; then
+    if [[ -z "$ok" ]]; then
         journalctl -u rgt-vault-go -n 30 --no-pager >&2 || true
         die "the service did not answer on 127.0.0.1:$PORT within 60 s (journal above)"
     fi

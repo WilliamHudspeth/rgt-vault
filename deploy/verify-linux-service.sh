@@ -19,7 +19,8 @@
 #   5  `systemctl restart`, then the same `use` call again (the key comes back out of the credential)
 #   6  the credential directory is root-only on the host and visible to the service user only
 #   7  negative: with the sealed credential moved away the service must NOT start; restore it
-#   8  evidence: systemctl status, `systemd-analyze security`, a journalctl excerpt (no token is logged)
+#   8  evidence: systemctl status, `systemd-analyze security` (asserted <= 2.0), a journalctl excerpt,
+#      and a check that the test secret, both tokens and the master key are not in the journal
 #   9  teardown: stop, remove the unit, the user, /opt/rgt-vault, /etc/rgt-vault, the credential,
 #      /var/lib/rgt-vault. Always runs (also after a failure) unless you pass --keep.
 #
@@ -30,12 +31,15 @@
 # It REFUSES to run if /var/lib/rgt-vault, /opt/rgt-vault, /etc/rgt-vault, the user rgtvault or the
 # unit already exist, so it can never damage a real install; teardown removes only what this run
 # created. The test secret and policy are throw-away (an allow-all policy: do not leave it running).
+# One thing teardown does NOT remove: with --key-protection host, `systemd-creds` may create
+# /var/lib/systemd/credential.secret (the host key, shared by every host-key credential); the script
+# says so when it appears. Everything else is removed, and it says "teardown complete" only if so.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATE=/var/lib/rgt-vault APP=/opt/rgt-vault/bin/rgt-vault CRED=/etc/credstore.encrypted/rgt-vault-master
 UNIT=rgt-vault-go.service port=8765
-binary="" variant=file keyprot=auto keep=0 installed=0
+binary="" variant=file keyprot=auto keep=0 installed=0 host_secret_before=0
 while (($#)); do
     case "$1" in
         --binary) binary=${2:?}; shift 2 ;;
@@ -43,7 +47,7 @@ while (($#)); do
         --key-protection) keyprot=${2:?}; shift 2 ;;
         --port) port=${2:?}; shift 2 ;;
         --keep) keep=1; shift ;;
-        -h|--help) sed -n '3,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '3,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -65,12 +69,15 @@ teardown() {
         rm -f "/etc/systemd/system/$UNIT"
         systemctl daemon-reload
         systemctl reset-failed "$UNIT" 2>/dev/null
-        [[ -f $STATE/key.txt ]] && shred -u "$STATE/key.txt"
+        for d in /run/rgt-vault-setup.*; do [[ -d $d ]] && { find "$d" -type f -exec shred -u {} +; rm -rf "$d"; }; done
         rm -rf "$STATE" /opt/rgt-vault /etc/rgt-vault
         rm -f "$CRED" "$CRED.moved"
         rmdir /etc/credstore.encrypted 2>/dev/null   # only if empty: it may hold other credentials
         id rgtvault &>/dev/null && userdel rgtvault 2>/dev/null
         getent group rgtvault >/dev/null && groupdel rgtvault 2>/dev/null
+        if [[ $host_secret_before == 0 && -e /var/lib/systemd/credential.secret ]]; then
+            echo "note: systemd created /var/lib/systemd/credential.secret (the host key) during this run. It is shared by every host-key credential on the machine, so teardown does NOT remove it."
+        fi
         if id rgtvault &>/dev/null || [[ -e $STATE || -e /etc/systemd/system/$UNIT ]]; then
             echo "TEARDOWN INCOMPLETE: check $STATE, /etc/systemd/system/$UNIT and the rgtvault user" >&2
         else
@@ -82,6 +89,7 @@ teardown() {
 trap teardown EXIT
 
 say "1. preflight"
+[[ -e /var/lib/systemd/credential.secret ]] && host_secret_before=1
 [[ $EUID -eq 0 ]] || fail "run as root"
 [[ -x $binary && -f $binary ]] || fail "--binary PATH must be an executable file"
 for c in systemctl systemd-creds curl runuser ss journalctl; do command -v $c >/dev/null || fail "missing $c"; done
@@ -90,7 +98,7 @@ for p in $STATE /opt/rgt-vault /etc/rgt-vault "/etc/systemd/system/$UNIT" $CRED;
     [[ ! -e $p ]] || fail "$p exists: this host already has an install; this script will not touch it"
 done
 id rgtvault &>/dev/null && fail "user rgtvault exists"
-ss -ltn "sport = :$port" | grep -q LISTEN && fail "port $port is in use (pass --port N)"
+listen=$(ss -ltn "sport = :$port"); [[ $listen != *LISTEN* ]] || fail "port $port is in use (pass --port N)"
 URL=http://127.0.0.1:$port
 echo "host: $(hostname), $(grep -m1 ^PRETTY_NAME= /etc/os-release | cut -d= -f2- | tr -d \"), systemd $sver, kernel $(uname -r)"
 echo "systemd-creds has-tpm2: $(systemd-creds has-tpm2 2>&1 | head -1)"
@@ -154,7 +162,8 @@ if [[ $variant == file ]]; then
     # (Type=simple: the unit may read "active" for an instant between fork and the failing exec, so
     # judge by the server not answering and by the exit status systemd recorded, not by is-active.)
     if curl -fsS "$URL/healthz" >/dev/null 2>&1; then fail "the service answers without its credential"; fi
-    journalctl -u "$UNIT" -n 20 --no-pager | grep -q '243/CREDENTIALS' || fail "no 243/CREDENTIALS failure in the journal"
+    recent=$(journalctl -u "$UNIT" -n 20 --no-pager)   # captured first: `grep -q` on a pipe can end it with SIGPIPE (141) under pipefail
+    [[ $recent == *243/CREDENTIALS* ]] || fail "no 243/CREDENTIALS failure in the journal"
     systemctl stop "$UNIT" 2>/dev/null || true
     mv "$CRED.moved" "$CRED"
     systemctl reset-failed "$UNIT" 2>/dev/null || true
@@ -166,9 +175,23 @@ fi
 
 say "8. evidence"
 systemctl status "$UNIT" --no-pager -l | head -14 || true
-echo; systemd-analyze security "$UNIT" --no-pager 2>/dev/null | tail -2 || true
-echo; echo "journal excerpt:"; journalctl -u "$UNIT" -n 25 --no-pager | sed 's/^/    /'
-if journalctl -u "$UNIT" --no-pager | grep -E -q 'a-throwaway-verification-secret'; then fail "the test secret is in the journal"; fi
-pass "no secret in the journal"
+echo
+score_text=$(systemd-analyze security "$UNIT" --no-pager 2>&1 || true)
+printf '%s\n' "$score_text" | tail -2
+score=$(sed -n 's/.*Overall exposure level for [^:]*: \([0-9][0-9.]*\).*/\1/p' <<<"$score_text" | head -1)
+[[ -n $score ]] || fail "could not read the exposure score from systemd-analyze security"
+awk -v s="$score" 'BEGIN { exit !(s + 0 <= 2.0) }' || fail "exposure score $score is above 2.0 (the units score 1.2-1.3)"
+echo "exposure score $score (limit 2.0)"
+journal=$(journalctl -u "$UNIT" --no-pager)
+echo; echo "journal excerpt:"; tail -25 <<<"$journal" | sed 's/^/    /'
+# Nothing secret may be in the journal: the test secret, the agent and operator tokens, the master key.
+needles=(a-throwaway-verification-secret)
+for f in "$STATE/agent.token" "$STATE/operator.token"; do needles+=("$(tr -d '\n' <"$f")"); done
+if [[ $variant == file ]]; then needles+=("$(systemd-creds decrypt --name=rgt-vault-master "$CRED" - | tr -d '\n')"); fi
+for needle in "${needles[@]}"; do
+    [[ -n $needle ]] || fail "an empty search string for the journal check (token or key unreadable)"
+    if grep -F -q -- "$needle" <<<"$journal"; then fail "a secret (${#needle} characters) is in the journal"; fi
+done
+pass "exposure score $score; no test secret, agent token, operator token or master key in the journal"
 
 say "ALL $n CHECKS PASSED on $(hostname) ($variant variant)"
