@@ -1,0 +1,3 @@
+# RGT-524: a sample `WARNING: TOKEN_MINTED token=tok_...` line (a token ID, not a token) in an
+# earlier commit of the quickstart page; the current file shows `tok_<id>`.
+e1e8a0e4a744326ad5ec19c0ad072b0d0c241d9c:docs/getting-started/quickstart.md:generic-api-key:130

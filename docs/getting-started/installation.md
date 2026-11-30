@@ -4,6 +4,9 @@ Here are several ways to get the `rgt-vault` CLI.
 
 ## From a release tarball (Linux/macOS)
 
+> **Release downloads:** see the v0.4.0 release notes for the current download links. Until that
+> release is published, build from source (below).
+
 Download the latest release tarball and its checksums:
 
 ```bash
@@ -50,7 +53,7 @@ brew install rgt-vault
 
 ## From source
 
-Requires Go 1.25+.
+Requires Go 1.26+.
 
 ```bash
 git clone https://github.com/WilliamHudspeth/rgt-vault.git
@@ -60,56 +63,23 @@ sudo mv rgt-vault /usr/local/bin/
 rgt-vault --version
 ```
 
-## 5-minute quickstart
+## First run
 
-1. Create the vault, the per-agent token store (`~/.config/rgt-vault/tokens.json`, hashes only) and an operator token (`~/.config/rgt-vault/operator.token`, mode 0600; later commands read it automatically). Give each agent its own token with `rgt-vault token mint --agent NAME` (see `docs/guides/agent-identity-migration.md`). The master secret goes into the OS keyring. Safe to repeat: nothing existing is overwritten:
-   ```bash
-   rgt-vault init
-   ```
+The step-by-step first run (create the vault, mint an agent token, store a secret, use it, approvals,
+audit, backup, honeytokens, MCP) is the [Go quickstart](quickstart.md). Its commands run in CI on
+every pull request, so they match the binary you just built.
 
-2. Write a policy. With no policy every request is denied, so for this quickstart allow everything (use real rules for anything else, see the policies guide):
-   ```bash
-   cat > policy.yaml <<'YAML'
-   rules:
-     - effect: allow
-       agent: "*"
-       namespace: "*"
-       purpose: "*"
-       action: "*"
-   YAML
-   ```
+In short: `rgt-vault init` creates the vault, the per-agent token store and an operator token
+(`~/.config/rgt-vault/operator.token`, mode 0600, scopes `agent`, `operator`, `audit`); give each
+agent its own token with `rgt-vault token mint --agent NAME --out FILE`. Commands an operator runs
+(`requests`, `audit`, `verify-audit`) read the operator token automatically. Agent commands
+(`set`, `list`, `use`, `actions`, `get`, ...) do **not**: pass a token with `RGT_VAULT_TOKEN_FILE`,
+`RGT_VAULT_TOKEN` or `--token`, or add `--as-operator` to use the operator token. `get` also needs a
+token with the `lease` scope (`token mint --scope agent,lease`), or `get --offline` as the operator.
 
-3. Start the vault server in the background (127.0.0.1:8765; data persists in `~/.secure-vault/` across restarts):
-   ```bash
-   rgt-vault serve --policy policy.yaml &
-   ```
-
-4. Check the server health:
-   ```bash
-   rgt-vault status
-   ```
-
-5. Store a secret under the `prod` namespace:
-   ```bash
-   echo "my-secret-value" | rgt-vault set api-key --namespace prod
-   ```
-
-6. List secrets in `prod`:
-   ```bash
-   rgt-vault list --namespace prod
-   ```
-
-7. Retrieve the secret:
-   ```bash
-   rgt-vault get api-key --namespace prod
-   ```
-
-8. Verify the audit log integrity:
-   ```bash
-   rgt-vault verify-audit
-   ```
-
-> **Remote hosts:** when connecting to a remote rgt-vault server, pass `--token <token>` or set `RGT_VAULT_TOKEN` in your environment. After `rgt-vault init` the operator token is read from `~/.config/rgt-vault/operator.token` automatically (`RGT_VAULT_TOKEN_FILE` selects another file).
+> **Remote hosts:** when connecting to a remote rgt-vault server, pass `--token <token>` or set
+> `RGT_VAULT_TOKEN` / `RGT_VAULT_TOKEN_FILE` in your environment, and use an `https://` `--host`
+> (plain `http://` is accepted only for loopback).
 
 ## Verifying the download
 
