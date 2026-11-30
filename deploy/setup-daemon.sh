@@ -50,6 +50,13 @@
 # key). It is shared with every other host-key credential on the machine, so this script never
 # removes it; deploy/verify-linux-service.sh says so when it appears.
 #
+# Kill switch (RGT-540): the script does not enable it. To add it, create a persistent root-owned
+# directory (`install -d -o root -g root -m 0755 /etc/rgt-vault/freeze`), append
+# `--freeze-file /etc/rgt-vault/freeze/frozen` to ExecStart in the installed unit, and
+# `systemctl daemon-reload && systemctl restart <unit>`. `touch` that file to freeze every vault
+# operation, `rm` it to unfreeze. Never use a RuntimeDirectory= (/run): systemd deletes it on
+# every restart. See docs/concepts/security-model.md#kill-switch-freeze.
+#
 set -euo pipefail
 
 VAULT_USER=rgtvault
