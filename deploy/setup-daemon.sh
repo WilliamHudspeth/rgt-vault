@@ -137,7 +137,7 @@ as_vault() { runuser -u "$VAULT_USER" -- "$@"; }
 
 # ---- 2. Track what we create, and undo it on failure ---------------------------------------
 keydir="" provisioned=0 sealed_ok=0
-c_user=0 c_etc=0 c_bindir=0 c_bin=0 c_policy=0 c_state=0 c_statefiles=0 c_credstore=0 c_cred=0 c_unit=0
+c_user=0 c_etc=0 c_bindir=0 c_binsub=0 c_bin=0 c_policy=0 c_state=0 c_statefiles=0 c_credstore=0 c_cred=0 c_unit=0
 rollback() {
     echo "setup-daemon: rolling back what this run created" >&2
     if ((c_unit)); then systemctl disable --now rgt-vault-go.service 2>/dev/null; rm -f "$UNIT_DST"; systemctl daemon-reload; fi
@@ -147,6 +147,7 @@ rollback() {
     if ((c_policy)); then rm -f "$POLICY_DST"; fi
     if ((c_etc)); then rm -rf /etc/rgt-vault; fi
     if ((c_bin)); then rm -f "$APP_BIN"; fi
+    if ((c_binsub)); then rmdir "$(dirname "$APP_BIN")" 2>/dev/null; fi
     if ((c_bindir)); then rm -rf /opt/rgt-vault; fi
     if ((c_user)); then userdel "$VAULT_USER" 2>/dev/null; getent group "$VAULT_USER" >/dev/null && groupdel "$VAULT_USER" 2>/dev/null; fi
     return 0
@@ -189,6 +190,7 @@ fi
 
 echo "==> Installing the binary and the policy (root-owned, not writable by $VAULT_USER)"
 [[ -d /opt/rgt-vault ]] || c_bindir=1
+[[ -d "$(dirname "$APP_BIN")" ]] || c_binsub=1
 install -d -o root -g root -m 0755 "$(dirname "$APP_BIN")"
 c_bin=1
 install -o root -g root -m 0755 "$binary" "$APP_BIN"
