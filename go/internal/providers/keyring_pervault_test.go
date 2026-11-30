@@ -671,3 +671,17 @@ func TestKeyringMigrateNeverOverwritesOwnEntry(t *testing.T) {
 		t.Fatalf("migrate over an existing own entry: %v", err)
 	}
 }
+
+func TestKeyringRestoreNeedsLock(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(bytes.Repeat([]byte{9}, 32))
+	f.own[prevKey()] = pyVector
+	p, _ := quietProvider(t)
+	_ = p.BindVault(testVaultID)
+	if err := p.RestorePreviousSecret(func() error { return nil }); err == nil || !strings.Contains(err.Error(), "needs its keyring lock") {
+		t.Fatalf("restore without the lock: %v", err)
+	}
+	if f.own[ownKey()] == pyVector {
+		t.Fatal("restored without the lock")
+	}
+}

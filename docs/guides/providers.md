@@ -49,6 +49,24 @@ From v0.4.0 (RGT-535):
   `rgt-vault --db PATH provider keyring restore-previous`: it checks that the current secret does not open the
   vault and the previous one does, then writes the previous secret back. A second rotation is refused while
   an unconfirmed `:prev` entry exists.
+* **One lock per vault.** Everything that writes or removes a vault's keyring entries takes `keyring.lock`, which
+  sits next to `keychain.json` (an OS file lock, freed if the process dies; the file stays):
+  * a master rotation takes it before it changes anything (it waits at most 5 s and then fails with "being changed
+    by another rgt-vault process") and holds it until the rotation has finished;
+  * an ordinary open removes a leftover `:prev` only while it holds the lock (it waits at most 0.5 s; otherwise it
+    keeps `:prev` and prints a warning);
+  * `migrate` and `restore-previous` hold it for their whole run; `restore-previous` checks its conditions again
+    while it holds the lock.
+
+  So an open, a migrate or a restore that runs while another process rotates the same vault can never remove or
+  overwrite the only secret that opens it. Keep the vault directory writable (the vault needs that anyway).
+* **Own-entry marker.** A vault with its own entry records that in `keyring.own-entry` next to `keychain.json`. If
+  its own keyring entry is deleted, it refuses to open and names that entry. It never quietly falls back to the shared
+  entry.
+* **Vault ids and copies.** Entry names use the lower-case vault id (Windows Credential Manager names are
+  case-insensitive; vault ids are lower-case UUIDs). A vault directory copied with `cp -r` keeps its vault id, so
+  the copy uses the **same** own entry as the original: rotating one locks the other out. Treat a copy as a
+  backup, not as a second vault (a new vault gets a new id from `init`).
 * **Windows.** The shared entry keeps Python keyring's WinVault layout (target `rgt_vault`). A per-vault entry
   is its own generic credential, target `rgt_vault:master_key:<vault-id>` (57 characters for a UUID; the
   Credential Manager allows 32767), so creating one never moves the shared credential. On Linux and macOS
