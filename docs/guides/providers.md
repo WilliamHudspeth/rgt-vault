@@ -204,18 +204,22 @@ Under systemd there is no session D-Bus, so `keyring` cannot work. Use `file` wi
 (`deploy/rgt-vault-go-file.service`) or `platform` (the TPM, `deploy/rgt-vault-go.service`). `sudo bash
 deploy/setup-daemon.sh --binary PATH --policy FILE [--variant file|tpm]` does everything below and installs the
 unit; `deploy/verify-linux-service.sh` runs it on a spare host, calls the service and removes it again.
-The manual steps for the `file` variant:
+The script keeps the plain key on tmpfs only, checks that the sealed credential decrypts to it before shredding it,
+and rolls back if anything fails first. The manual fallback, step by step (the plain key goes to a 0700 directory
+on tmpfs, never to the persistent state directory):
 
 ```bash
-sudo -u rgtvault rgt-vault provider seal file --generate --out /var/lib/rgt-vault/key.txt
-sudo -u rgtvault rgt-vault --provider file --master-key-file /var/lib/rgt-vault/key.txt init \
+KD=$(sudo mktemp -d /run/rgt-vault-setup.XXXXXX); sudo chown rgtvault:rgtvault "$KD"; sudo chmod 700 "$KD"
+sudo -u rgtvault rgt-vault provider seal file --generate --out "$KD/key.txt"
+sudo -u rgtvault rgt-vault --provider file --master-key-file "$KD/key.txt" init \
      --db /var/lib/rgt-vault/vault.db --token-store /var/lib/rgt-vault/tokens.json \
      --operator-token-file /var/lib/rgt-vault/operator.token
-sudo mkdir -p /etc/credstore.encrypted
+sudo install -d -m 0700 /etc/credstore.encrypted
 sudo systemd-creds encrypt --with-key=tpm2 --name=rgt-vault-master \
-     /var/lib/rgt-vault/key.txt /etc/credstore.encrypted/rgt-vault-master
-# keep an offline backup of key.txt, then:
-sudo shred -u /var/lib/rgt-vault/key.txt; sudo rm -f /var/lib/rgt-vault/key.txt.vault-id
+     "$KD/key.txt" /etc/credstore.encrypted/rgt-vault-master
+# check the round trip, keep an offline backup of the key if you need one, then shred it:
+sudo systemd-creds decrypt --name=rgt-vault-master /etc/credstore.encrypted/rgt-vault-master - | cmp - "$KD/key.txt" \
+     && sudo shred -u "$KD/key.txt" "$KD/key.txt.vault-id" && sudo rmdir "$KD"
 ```
 
 In the unit:

@@ -32,17 +32,23 @@ UMask=0077
 # the TPM2 and/or the host key). At start systemd decrypts it into a
 # non-swappable ramfs that only the service user can read
 # ($CREDENTIALS_DIRECTORY/rgt-vault-master) and `--provider file` reads it from
-# there. deploy/setup-daemon.sh does the provisioning below for you:
-#   sudo -u rgtvault rgt-vault provider seal file --generate --out /var/lib/rgt-vault/key.txt
-#   sudo -u rgtvault rgt-vault --provider file --master-key-file /var/lib/rgt-vault/key.txt init \
+# there. PREFER `deploy/setup-daemon.sh`: it does the provisioning for you, keeps
+# the plain key on tmpfs only, verifies the credential before shredding the key
+# and rolls back on failure. The manual fallback, the same steps (the plain key
+# goes to a 0700 directory on tmpfs, never to the persistent state dir):
+#   KD=$(sudo mktemp -d /run/rgt-vault-setup.XXXXXX); sudo chown rgtvault:rgtvault $KD; sudo chmod 700 $KD
+#   sudo -u rgtvault rgt-vault provider seal file --generate --out $KD/key.txt
+#   sudo -u rgtvault rgt-vault --provider file --master-key-file $KD/key.txt init \
 #        --db /var/lib/rgt-vault/vault.db --token-store /var/lib/rgt-vault/tokens.json \
 #        --operator-token-file /var/lib/rgt-vault/operator.token
 #   sudo install -d -m 0700 /etc/credstore.encrypted
 #   sudo systemd-creds encrypt --with-key=tpm2 --name=rgt-vault-master \
-#        /var/lib/rgt-vault/key.txt /etc/credstore.encrypted/rgt-vault-master     # or --with-key=host
-#   sudo shred -u /var/lib/rgt-vault/key.txt; sudo rm -f /var/lib/rgt-vault/key.txt.vault-id
-# (keep an offline backup of key.txt first). `rotate --target master` is refused
-# for a credential: re-seal a new key the same way and restart.
+#        $KD/key.txt /etc/credstore.encrypted/rgt-vault-master                  # or --with-key=host
+#   sudo systemd-creds decrypt --name=rgt-vault-master /etc/credstore.encrypted/rgt-vault-master - | cmp - $KD/key.txt \
+#        && sudo shred -u $KD/key.txt $KD/key.txt.vault-id && sudo rmdir $KD
+# (keep an offline backup of key.txt before the shred if you need one). `rotate
+# --target master` is refused for a credential: re-seal a new key the same way
+# and restart.
 # Then one token per agent (batch H1, per-agent identity):
 #   sudo -u rgtvault rgt-vault token mint --store /var/lib/rgt-vault/tokens.json --agent NAME --out FILE
 #

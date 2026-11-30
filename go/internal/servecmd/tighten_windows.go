@@ -10,20 +10,23 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// tightenFile makes the DACL of path a protected one that names only accounts
-// that secfile (the reader of key files) also trusts: the account running
-// serve, SYSTEM and BUILTIN\Administrators, plus the file's own owner. It
+// tightenFile makes the DACL of path a protected one that names only the
+// accounts secfile (the reader of key files) trusts as the file's owner and
+// trustees: the account running serve, SYSTEM and BUILTIN\Administrators. It
 // works on a file that another process has open.
 //
 // A file whose DACL is already protected, with no inherited entry and only
-// allow entries for those SIDs, is left alone. Anything else (an inherited
-// entry, Users, Everyone, Authenticated Users, Guests, any other account, a
-// deny entry) is replaced by:
+// allow entries for those SIDs, owned by one of them, is left alone. Anything
+// else (an inherited entry, Users, Everyone, Authenticated Users, Guests, any
+// other account, a deny entry, an unprotected DACL) is replaced by:
 //   - the account running serve and SYSTEM, for a normal account, so
 //     `icacls` lists exactly two entries; or
 //   - SYSTEM and BUILTIN\Administrators when serve itself runs as SYSTEM (a
 //     scheduled task or service), so that the administrator who ran `init`
 //     keeps access through Administrators, from an elevated prompt.
+//
+// The owner cannot be changed here. A file owned by anyone else is an error
+// (as secfile refuses it): the owner can always rewrite the DACL.
 func tightenFile(path string, _ os.FileInfo) error {
 	me, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -37,7 +40,8 @@ func tightenFile(path string, _ os.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	if ok, err := daclIsTrusted(path, me.User.Sid, system, admins); err == nil && ok {
+	trusted, owner, err := daclIsTrusted(path, me.User.Sid, system, admins)
+	if err == nil && trusted {
 		return nil
 	}
 	sddl := desiredSDDL(me.User.Sid, system, admins)
@@ -53,6 +57,9 @@ func tightenFile(path string, _ os.FileInfo) error {
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
 		return fmt.Errorf("restricting the ACL of %s: %w", path, err)
 	}
+	if owner != nil && !sidIn(owner, []*windows.SID{me.User.Sid, system, admins}) {
+		return fmt.Errorf("%s is owned by %s, not by you, SYSTEM or Administrators: take ownership (takeown /f \"%s\")", path, owner, path)
+	}
 	return nil
 }
 
@@ -65,43 +72,51 @@ func desiredSDDL(me, system, admins *windows.SID) string {
 	return sddl + "(A;;FA;;;" + me.String() + ")"
 }
 
-// daclIsTrusted reports whether path has a protected DACL made only of
-// allow entries, none inherited, for me, SYSTEM, Administrators or the file's
-// owner.
-func daclIsTrusted(path string, me, system, admins *windows.SID) (bool, error) {
+// daclIsTrusted reads path's security descriptor and applies [aclTrusted].
+// It also returns the owner, for the caller's error message.
+func daclIsTrusted(path string, me, system, admins *windows.SID) (bool, *windows.SID, error) {
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	ctl, _, err := sd.Control()
-	if err != nil || ctl&windows.SE_DACL_PROTECTED == 0 {
-		return false, err
+	if err != nil {
+		return false, nil, err
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil {
-		return false, err
+		return false, nil, err
 	}
 	owner, _, err := sd.Owner()
 	if err != nil || owner == nil {
-		return false, err
+		return false, nil, err
 	}
-	trusted := []*windows.SID{me, system, admins, owner}
 	aces, ok := sddlACEs(sd.String())
-	if !ok || len(aces) == 0 {
-		return false, nil
+	if !ok {
+		return false, owner, nil
+	}
+	return aclTrusted(ctl&windows.SE_DACL_PROTECTED != 0, owner, aces, []*windows.SID{me, system, admins}), owner, nil
+}
+
+// aclTrusted: the DACL is protected, the owner is one of trusted, and every
+// ACE is an allow entry, not inherited, for one of trusted (and there is at
+// least one).
+func aclTrusted(protected bool, owner *windows.SID, aces []string, trusted []*windows.SID) bool {
+	if !protected || owner == nil || !sidIn(owner, trusted) || len(aces) == 0 {
+		return false
 	}
 	for _, ace := range aces {
 		f := strings.Split(ace, ";")
 		if len(f) < 6 || f[0] != "A" || strings.Contains(f[1], "ID") {
-			return false, nil
+			return false
 		}
 		sid, err := windows.StringToSid(f[5])
 		if err != nil || !sidIn(sid, trusted) {
-			return false, nil
+			return false
 		}
 	}
-	return true, nil
+	return true
 }
 
 func sidIn(sid *windows.SID, set []*windows.SID) bool {

@@ -148,3 +148,63 @@ func TestSDDLACEs(t *testing.T) {
 		}
 	}
 }
+
+// An explicit but UNPROTECTED DACL naming only trusted accounts is still
+// rewritten: it would pick up inherited entries again.
+func TestTightenFileProtectsAnUnprotectedDACL(t *testing.T) {
+	me := meSID(t)
+	p := newFile(t)
+	sd, err := windows.SecurityDescriptorFromString("D:(A;;FA;;;" + me + ")(A;;FA;;;SY)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _, _ := sd.DACL()
+	if err := windows.SetNamedSecurityInfo(p, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, d, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := TightenFile(p); err != nil {
+		t.Fatal(err)
+	}
+	winacltest.AssertOwnerOnly(t, p) // asserts "protected" too
+}
+
+// aclTrusted is the decision, tested on its own so that every leg is pinned:
+// protection, owner, allow-only, no inherited entry, trusted trustees.
+func TestACLTrusted(t *testing.T) {
+	sid := func(s string) *windows.SID {
+		x, err := windows.StringToSid(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return x
+	}
+	me, system, admins := sid("S-1-5-21-1-2-3-1001"), sid("S-1-5-18"), sid("S-1-5-32-544")
+	foreign := sid("S-1-5-21-1-2-3-4242")
+	trusted := []*windows.SID{me, system, admins}
+	good := []string{"A;;FA;;;S-1-5-21-1-2-3-1001", "A;;FA;;;SY"}
+	for _, c := range []struct {
+		name      string
+		protected bool
+		owner     *windows.SID
+		aces      []string
+		want      bool
+	}{
+		{"user + SYSTEM", true, me, good, true},
+		{"owned by Administrators", true, admins, good, true},
+		{"not protected", false, me, good, false},
+		{"foreign owner", true, foreign, good, false},
+		{"no owner", true, nil, good, false},
+		{"no ACEs", true, me, nil, false},
+		{"deny of a trusted SID", true, me, append([]string{"D;;FA;;;SY"}, good...), false},
+		{"inherited entry of a trusted SID", true, me, []string{"A;ID;FA;;;SY"}, false},
+		{"foreign trustee (also the owner)", true, foreign, []string{"A;;FA;;;S-1-5-21-1-2-3-4242"}, false},
+		{"foreign trustee, trusted owner", true, me, append([]string{"A;;FR;;;S-1-5-21-1-2-3-4242"}, good...), false},
+		{"unparseable ACE", true, me, []string{"A;;FA"}, false},
+		{"unknown SID", true, me, []string{"A;;FA;;;ZZ"}, false},
+	} {
+		if got := aclTrusted(c.protected, c.owner, c.aces, trusted); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}

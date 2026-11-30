@@ -36,8 +36,13 @@
 # (/run/rgt-vault-setup.XXXXXX), never on the persistent disk. An EXIT trap shreds and removes it
 # on every path, success or failure, once `systemd-creds encrypt` has produced a credential that
 # decrypts to the same bytes. If anything fails BEFORE that point the script also rolls back what
-# it created (user, binary, policy, state dir, credential), so a re-run starts clean; a failure
-# AFTER it (the service does not start, say) leaves the provisioned vault in place and says so.
+# it created (user, binary, policy, the vault and token files, credential, unit: each file or
+# directory this run made, nothing that was there before), so a re-run finds what it found the
+# first time; a failure AFTER it (the service does not start, say) leaves the provisioned vault in
+# place and says so. INT, TERM and HUP take the same path. SIGKILL or a power loss cannot: the key
+# directory then stays in /run (tmpfs, 0700, rgtvault) until the reboot or until you shred it, and
+# a half-made install stays on disk. tmpfs can also be swapped out if the host has swap without
+# encrypted swap; on such a host use --variant tpm.
 # --keep-plain-key keeps the tmpfs copy after a successful seal so that you can copy it offline
 # (the path is printed; it is lost at reboot, and YOU must shred it). Without the key, or the
 # machine's TPM / host key, the vault cannot be opened.
@@ -59,7 +64,7 @@ PORT=8765
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 binary="" policy="" variant=file keyprot=auto start=1 keep_plain=0
-usage() { sed -n '3,50p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR > 2 { if ($0 ~ /^#/) { sub(/^# ?/, ""); print } else exit }' "${BASH_SOURCE[0]}"; }
 die() { echo "setup-daemon: $*" >&2; exit 1; }
 while (($#)); do
     case "$1" in
@@ -81,7 +86,7 @@ done
 [[ -f "$policy" ]] || die "--policy FILE is required (without a policy every request is denied)"
 case "$variant" in file|tpm) ;; *) die "--variant must be file or tpm" ;; esac
 case "$keyprot" in auto|tpm2|host|host+tpm2) ;; *) die "--key-protection must be auto, tpm2, host or host+tpm2" ;; esac
-if ! [[ $PORT =~ ^[0-9]{1,5}$ ]] || ((PORT < 1 || PORT > 65535)); then die "--port must be a number from 1 to 65535"; fi
+if ! [[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] || ((PORT > 65535)); then die "--port must be a number from 1 to 65535"; fi
 for c in systemctl curl runuser ss useradd; do command -v "$c" >/dev/null || die "missing command: $c"; done
 sver=$(systemctl --version | awk 'NR==1 {print $2}')
 ((sver >= 250)) || die "systemd $sver is too old (the credential and sandbox directives need >= 250)"
@@ -132,15 +137,17 @@ as_vault() { runuser -u "$VAULT_USER" -- "$@"; }
 
 # ---- 2. Track what we create, and undo it on failure ---------------------------------------
 keydir="" provisioned=0 sealed_ok=0
-c_user=0 c_etc=0 c_bindir=0 c_state=0 c_credstore=0 c_cred=0 c_unit=0
+c_user=0 c_etc=0 c_bindir=0 c_bin=0 c_policy=0 c_state=0 c_statefiles=0 c_credstore=0 c_cred=0 c_unit=0
 rollback() {
     echo "setup-daemon: rolling back what this run created" >&2
     if ((c_unit)); then systemctl disable --now rgt-vault-go.service 2>/dev/null; rm -f "$UNIT_DST"; systemctl daemon-reload; fi
-    ((c_cred)) && rm -f "$CRED"
-    ((c_credstore)) && rmdir "$CRED_DIR" 2>/dev/null
-    ((c_state)) && rm -rf "$STATE_DIR"
-    ((c_etc)) && rm -rf /etc/rgt-vault
-    ((c_bindir)) && rm -rf /opt/rgt-vault
+    if ((c_cred)); then rm -f "$CRED"; fi
+    if ((c_credstore)); then rmdir "$CRED_DIR" 2>/dev/null; fi
+    if ((c_state)); then rm -rf "$STATE_DIR"; elif ((c_statefiles)); then find "$STATE_DIR" -mindepth 1 -delete 2>/dev/null; fi
+    if ((c_policy)); then rm -f "$POLICY_DST"; fi
+    if ((c_etc)); then rm -rf /etc/rgt-vault; fi
+    if ((c_bin)); then rm -f "$APP_BIN"; fi
+    if ((c_bindir)); then rm -rf /opt/rgt-vault; fi
     if ((c_user)); then userdel "$VAULT_USER" 2>/dev/null; getent group "$VAULT_USER" >/dev/null && groupdel "$VAULT_USER" 2>/dev/null; fi
     return 0
 }
@@ -167,6 +174,10 @@ cleanup() {
     exit $rc
 }
 trap cleanup EXIT
+# A signal must end in a non-zero status, or cleanup would see $?=0 and skip the rollback.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # ---- 3. Install ------------------------------------------------------------------------------
 echo "==> Service account '$VAULT_USER' (no login shell)"
@@ -179,14 +190,17 @@ fi
 echo "==> Installing the binary and the policy (root-owned, not writable by $VAULT_USER)"
 [[ -d /opt/rgt-vault ]] || c_bindir=1
 install -d -o root -g root -m 0755 "$(dirname "$APP_BIN")"
+c_bin=1
 install -o root -g root -m 0755 "$binary" "$APP_BIN"
 [[ -d /etc/rgt-vault ]] || c_etc=1
 install -d -o root -g "$VAULT_USER" -m 0750 /etc/rgt-vault
+c_policy=1
 install -o root -g "$VAULT_USER" -m 0640 "$policy" "$POLICY_DST"
 
 echo "==> State dir $STATE_DIR (0700, owned by $VAULT_USER)"
 [[ -d $STATE_DIR ]] || c_state=1
 install -d -o "$VAULT_USER" -g "$VAULT_USER" -m 0700 "$STATE_DIR"
+c_statefiles=1
 
 init_args=(--db "$STATE_DIR/vault.db" --token-store "$STATE_DIR/tokens.json"
            --operator-token-file "$STATE_DIR/operator.token")

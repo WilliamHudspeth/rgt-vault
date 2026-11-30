@@ -39,7 +39,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATE=/var/lib/rgt-vault APP=/opt/rgt-vault/bin/rgt-vault CRED=/etc/credstore.encrypted/rgt-vault-master
 UNIT=rgt-vault-go.service port=8765
-binary="" variant=file keyprot=auto keep=0 installed=0 host_secret_before=0
+binary="" variant=file keyprot=auto keep=0 installed=0 host_secret_before=0 credstore_before=0
 while (($#)); do
     case "$1" in
         --binary) binary=${2:?}; shift 2 ;;
@@ -47,7 +47,7 @@ while (($#)); do
         --key-protection) keyprot=${2:?}; shift 2 ;;
         --port) port=${2:?}; shift 2 ;;
         --keep) keep=1; shift ;;
-        -h|--help) sed -n '3,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) awk 'NR > 2 { if ($0 ~ /^#/) { sub(/^# ?/, ""); print } else exit }' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -90,6 +90,7 @@ trap teardown EXIT
 
 say "1. preflight"
 [[ -e /var/lib/systemd/credential.secret ]] && host_secret_before=1
+[[ -d /etc/credstore.encrypted ]] && credstore_before=1
 [[ $EUID -eq 0 ]] || fail "run as root"
 [[ -x $binary && -f $binary ]] || fail "--binary PATH must be an executable file"
 for c in systemctl systemd-creds curl runuser ss journalctl; do command -v $c >/dev/null || fail "missing $c"; done
@@ -140,7 +141,9 @@ pass "the master key came back after a restart"
 say "6. permissions"
 if [[ $variant == file ]]; then
     ls -ld /etc/credstore.encrypted "$CRED"
-    [[ "$(stat -c %a /etc/credstore.encrypted)" == 700 && "$(stat -c %a "$CRED")" == 600 ]] || fail "credential store modes"
+    # The directory's mode is ours to judge only if this run created it; a pre-existing one is left as it was.
+    if ((! credstore_before)); then [[ "$(stat -c %a /etc/credstore.encrypted)" == 700 ]] || fail "credential store mode"; fi
+    [[ "$(stat -c %a "$CRED")" == 600 ]] || fail "credential file mode"
     ! as_vault cat "$CRED" 2>/dev/null || fail "the service user can read the sealed credential file"
     ! [[ -e $STATE/key.txt ]] || fail "plain key.txt left behind"
 fi
