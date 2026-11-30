@@ -24,7 +24,7 @@ def _examples_on_path():
             sys.path.remove(str(EXAMPLES))
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def _generous_demo_approval_window(monkeypatch):
     # CI runners can be slow enough that the agent thread takes a while to
     # reach the pending request; give the demo operator a wide window so the
@@ -33,6 +33,7 @@ def _generous_demo_approval_window(monkeypatch):
     monkeypatch.setenv("RGT_VAULT_DEMO_APPROVAL_TIMEOUT", "60")
 
 
+@pytest.mark.usefixtures("_generous_demo_approval_window")
 @pytest.mark.parametrize("module", ["github_issue_demo", "openai_demo", "slack_demo"])
 def test_scenario_demo_runs_and_keeps_secret(module, capsys):
     mod = importlib.import_module(module)

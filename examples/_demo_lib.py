@@ -16,6 +16,7 @@ demo notes exactly where the real API call would go for a live run.
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 import threading
@@ -34,7 +35,7 @@ NS = "prod"
 # runners) poll until the pending request appears, so a slow machine only
 # needs a longer window, not a faster operator. Tests may raise it via
 # RGT_VAULT_DEMO_APPROVAL_TIMEOUT to keep them stable on loaded runners.
-DEFAULT_APPROVAL_TIMEOUT_S = 10
+DEFAULT_APPROVAL_TIMEOUT_S = 10.0
 APPROVAL_TIMEOUT_ENV = "RGT_VAULT_DEMO_APPROVAL_TIMEOUT"
 
 
@@ -44,7 +45,11 @@ def _approval_timeout() -> float:
         value = float(raw)
     except ValueError:
         return DEFAULT_APPROVAL_TIMEOUT_S
-    return value if value > 0 else DEFAULT_APPROVAL_TIMEOUT_S
+    # Reject inf/nan (an infinite operator loop or an OverflowError in the broker)
+    # and non-positive values; fall back to the default.
+    if not math.isfinite(value) or value <= 0:
+        return DEFAULT_APPROVAL_TIMEOUT_S
+    return value
 
 
 class _InMemoryProvider(MasterSecretProvider):
@@ -123,9 +128,11 @@ def run(scn: Scenario) -> int:
         _print_card(scn)
 
         def operator():
-            # Wait for the pending request to appear, up to the same window
-            # the broker gives the request, instead of a fixed sleep budget:
-            # a slow or loaded runner must not outlive the operator.
+            # Poll for the pending request for up to the approval window instead
+            # of a fixed sleep budget. This clock starts when the operator thread
+            # starts, a little before the broker starts timing the request, so the
+            # operator's window is shorter by that gap (negligible at the 60 s
+            # the tests use).
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
                 pending = broker.list_pending()
