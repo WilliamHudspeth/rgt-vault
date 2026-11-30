@@ -127,8 +127,8 @@ agent() { RGT_VAULT_TOKEN_FILE="$HOME/coder.token" rgt-vault "$@"; }
 ```
 
 ```text expect
-WARNING: TOKEN_MINTED token=tok_b2b6e484f0ead68d agent=coder scopes=agent expires=never by=you
-minted id tok_b2b6e484f0ead68d  agent coder  scopes agent  expires never
+WARNING: TOKEN_MINTED token=tok_0000000000000000 agent=coder scopes=agent expires=never by=you
+minted id tok_0000000000000000  agent coder  scopes agent  expires never
 token written to /home/you/coder.token (0600)
 ```
 
@@ -226,8 +226,8 @@ RGT_VAULT_TOKEN_FILE="$HOME/reader.token" rgt-vault get GITHUB_TOKEN --namespace
 ```
 
 ```text expect
-WARNING: TOKEN_MINTED token=tok_9bb3b385534411b5 agent=reader scopes=agent,lease expires=never by=you
-minted id tok_9bb3b385534411b5  agent reader  scopes agent,lease  expires never
+WARNING: TOKEN_MINTED token=tok_0000000000000000 agent=reader scopes=agent,lease expires=never by=you
+minted id tok_0000000000000000  agent reader  scopes agent,lease  expires never
 token written to /home/you/reader.token (0600)
 ghp_EXAMPLE_not_a_real_token
 ```
