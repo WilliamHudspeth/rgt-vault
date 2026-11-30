@@ -45,9 +45,9 @@ func (f *fakeKR) LockVault() (func(), error) {
 	f.st.locks++
 	return func() { f.st.locks-- }, nil
 }
-func (f *fakeKR) ShareLock(any) {}
-func (f *fakeKR) Mode() string       { return f.st.mode }
-func (f *fakeKR) Location() string   { return "fake keyring" }
+func (f *fakeKR) ShareLock(any)    {}
+func (f *fakeKR) Mode() string     { return f.st.mode }
+func (f *fakeKR) Location() string { return "fake keyring" }
 func (f *fakeKR) MigrateToOwnEntry(verify func() error) error {
 	if f.st.locks != 1 {
 		return errors.New("migrate without the lock")
