@@ -63,8 +63,8 @@ type FreezeController struct {
 	logf     func(format string, args ...any)
 	interval time.Duration
 
-	mu     sync.Mutex // serialises transitions (check)
-	last   bool
+	mu   sync.Mutex // serialises transitions (check)
+	last bool
 	stop chan struct{}
 	done chan struct{}
 
