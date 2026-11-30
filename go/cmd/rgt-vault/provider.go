@@ -15,6 +15,7 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/servecmd"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
@@ -129,7 +130,7 @@ func newSealFileCmd(stdout io.Writer) *cobra.Command {
 	return cmd
 }
 
-func newProviderCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
+func newProviderCmd(vf *servecmd.VaultFlags, stdin io.Reader, stdout io.Writer) *cobra.Command {
 	prov := &cobra.Command{
 		Use:   "provider",
 		Short: "Provision a master-secret provider for `--provider platform` or `--provider file`",
@@ -139,7 +140,7 @@ func newProviderCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 		Short: "Seal the master secret into the Windows DPAPI, macOS Keychain or Linux TPM backend, or a key file",
 	}
 	seal.AddCommand(newSealDPAPICmd(stdout), newSealMacOSCmd(stdout), newSealTPMCmd(stdout), newSealFileCmd(stdout))
-	prov.AddCommand(seal)
+	prov.AddCommand(seal, newKeyringEntryCmd(vf, stdout))
 	return prov
 }
 
@@ -149,12 +150,16 @@ type masterSource struct {
 	generate    bool
 	masterFile  string
 	fromKeyring bool
+	vaultID     string
 }
 
 func (m *masterSource) register(cmd *cobra.Command) {
 	cmd.Flags().BoolVar(&m.generate, "generate", false, "seal a fresh random 32-byte master secret (for a NEW vault)")
 	cmd.Flags().StringVar(&m.masterFile, "master-file", "", "seal the exact bytes of this file (use it to move an existing vault's secret)")
-	cmd.Flags().BoolVar(&m.fromKeyring, "from-keyring", false, "seal the master secret currently in the OS keyring (rgt_vault/master_key)")
+	cmd.Flags().BoolVar(&m.fromKeyring, "from-keyring", false, "seal the master secret currently in the OS keyring (rgt_vault/master_key, "+
+		"or with --vault-id the entry that vault uses)")
+	cmd.Flags().StringVar(&m.vaultID, "vault-id", "", "with --from-keyring: read the keyring entry of this vault (its own entry "+
+		"rgt_vault/master_key:<vault-id> if it has one, else the shared one); `rgt-vault status` shows the id")
 }
 
 // secret returns the bytes to seal. text asks for printable ASCII (the macOS
@@ -168,6 +173,9 @@ func (m *masterSource) secret(text bool) ([]byte, error) {
 	}
 	if n != 1 {
 		return nil, errors.New("choose exactly one of --generate, --master-file, --from-keyring")
+	}
+	if m.vaultID != "" && !m.fromKeyring {
+		return nil, errors.New("--vault-id goes with --from-keyring")
 	}
 	switch {
 	case m.generate:
@@ -198,7 +206,17 @@ func (m *masterSource) secret(text bool) ([]byte, error) {
 		}
 		return b, nil
 	default:
-		b, err := keyringProvider().GetMasterSecret()
+		p := keyringProvider()
+		if m.vaultID != "" {
+			b, ok := p.(vault.VaultBinder)
+			if !ok {
+				return nil, errors.New("this keyring provider has no per-vault entries")
+			}
+			if err := b.BindVault(m.vaultID); err != nil {
+				return nil, err
+			}
+		}
+		b, err := p.GetMasterSecret()
 		if err != nil {
 			return nil, fmt.Errorf("reading the keyring master secret: %w", err)
 		}

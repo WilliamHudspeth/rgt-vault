@@ -1,6 +1,7 @@
 package compat
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -9,6 +10,8 @@ import (
 	"reflect"
 	"sort"
 	"testing"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
 
 type pyExpect struct {
@@ -73,6 +76,14 @@ func TestPythonOpensGoModifiedVault(t *testing.T) {
 			e.rotate("dek")
 			e.rotate("master")
 			e.set("go", "after-rotation", "post")
+			// RGT-527: the additive audit rows of an executed action and of a
+			// refused destination, in the shape the server writes them (agent
+			// in agent_id; no path or query), are part of the chain Python
+			// verifies below.
+			e.auditExecuted(t, "coder", "go", "after-rotation",
+				"namespace=go agent=coder action=http_get_with_auth destination=api.example.com:443 status=2xx")
+			e.auditExecuted(t, "coder", "go", "after-rotation",
+				"namespace=go agent=coder action=http_post_with_auth destination=[2001:db8::1]:8443 status=error")
 			expect = append(expect,
 				pyExpect{"go", "written-by-go", 1}, pyExpect{"go", "written-by-go", 2},
 				pyExpect{"go", "written-by-go", 0}, pyExpect{"go", "revoked", 1},
@@ -166,5 +177,17 @@ func TestPythonOpensGoModifiedVault(t *testing.T) {
 				t.Error("Python's write lost by the import of Python's own export")
 			}
 		})
+	}
+}
+
+// auditExecuted appends an ACTION_EXECUTED row through the vault's own audit
+// writer (the one the server's executed-action hook uses).
+func (e *env) auditExecuted(t *testing.T, agent, ns, name, details string) {
+	t.Helper()
+	_ = ns
+	err := e.V().Audit(t.Context(), vault.ActionExecutedEvent,
+		sql.NullString{String: name, Valid: true}, details, sql.NullString{String: agent, Valid: true})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

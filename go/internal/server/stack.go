@@ -406,7 +406,16 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 	if err != nil {
 		return nil, err
 	}
-	acfg := actions.Config{AllowPrivateNetwork: o.AllowPrivateNetwork, Destinations: dest}
+	acfg := actions.Config{AllowPrivateNetwork: o.AllowPrivateNetwork, Destinations: dest,
+		// RGT-527: one ACTION_EXECUTED row per HTTP action that was sent.
+		OnExecuted: func(ctx context.Context, e actions.Executed) error {
+			if opened == nil {
+				return errors.New("vault is not open")
+			}
+			return opened.Audit(ctx, vault.ActionExecutedEvent,
+				sql.NullString{String: e.Use.Name, Valid: e.Use.Name != ""}, e.AuditDetails(),
+				sql.NullString{String: e.Use.Agent, Valid: e.Use.Agent != ""})
+		}}
 	if o.actionsOverride != nil {
 		o.actionsOverride(&acfg)
 	}

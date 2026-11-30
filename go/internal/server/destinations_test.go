@@ -70,7 +70,7 @@ destinations:
   github/GITHUB_TOKEN: ["a.test:PORTA"]
 `
 
-func newDestStackEnv(t *testing.T, mode actions.DestinationMode) *destStackEnv {
+func newDestStackEnv(t *testing.T, mode actions.DestinationMode, extra ...func(*actions.Config)) *destStackEnv {
 	t.Helper()
 	ca := tlstest.NewCA(t)
 	files := ca.Issue(t, "", tlstest.Leaf{Name: "dest", DNSNames: []string{"a.test", "b.test"}})
@@ -127,6 +127,9 @@ func newDestStackEnv(t *testing.T, mode actions.DestinationMode) *destStackEnv {
 		actionsOverride: func(c *actions.Config) {
 			c.RootCAs = ca.Pool()
 			c.Resolver = staticResolver{}
+			for _, f := range extra {
+				f(c)
+			}
 		},
 	}
 	stack, err := OpenStack(context.Background(), so)

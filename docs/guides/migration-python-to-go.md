@@ -95,10 +95,18 @@ export RGT_VAULT_PROVIDER=keyring                   # or: platform
 
 | `--provider` | Backing store | Environment (same names as Python) |
 |---|---|---|
-| `keyring` (default) | OS keyring, service `rgt_vault`, user `master_key` (Linux Secret Service, macOS Keychain, Windows Credential Manager) | none |
+| `keyring` (default) | OS keyring, service `rgt_vault`, user `master_key` (Linux Secret Service, macOS Keychain, Windows Credential Manager); vaults created by Go v0.4.0+ use `master_key:<vault-id>` instead | none |
 | `platform` on Windows | DPAPI blob file | `VAULT_DPAPI_BLOB` |
 | `platform` on macOS | Keychain item | `VAULT_KEYCHAIN_SERVICE`, `VAULT_KEYCHAIN_ACCOUNT` |
 | `platform` on Linux | TPM 2.0 sealed blobs (plus the `<priv>.pcrs` file) | `VAULT_TPM_PRIV`, `VAULT_TPM_PUB` |
+
+**Keyring entries (v0.4.0, RGT-535).** A vault created by the Python line keeps using the shared keyring entry
+`rgt_vault`/`master_key` in Go, including for master rotations, so it still opens in Python afterwards (rollback
+keeps working). Go prints a warning on every open of such a vault, because all vaults on that entry share one
+secret. A vault **created** by Go v0.4.0 or later, or moved with `rgt-vault provider keyring migrate`, uses its own
+entry `rgt_vault`/`master_key:<vault-id>`. The Python line reads only `master_key`, so it **cannot open** a
+Go-created vault, nor a migrated vault after its first Go master rotation. Migrate a vault only once you no longer
+need to roll it back to Python. Details: [providers.md](providers.md#the-keyring-provider-one-entry-per-vault).
 
 Do **not** re-run provisioning for an existing vault: a fresh master secret cannot unwrap the existing data key.
 (`rgt-vault provider seal ...` exists for *new* vaults, and for moving an existing secret with `--master-file` or

@@ -47,6 +47,10 @@ type Config struct {
 	// exists for library users and tests that need the old behaviour, and it
 	// must be asked for explicitly.
 	UnrestrictedDestinations bool
+	// OnExecuted receives one record per HTTP action that was sent (RGT-527),
+	// after the response status is known. The server writes the
+	// ACTION_EXECUTED audit row from it. An error withholds the result.
+	OnExecuted func(ctx context.Context, e Executed) error
 	// HeaderAllowlist, when non-empty, limits which caller headers are accepted
 	// (case-insensitive names).
 	HeaderAllowlist []string
@@ -144,6 +148,9 @@ func NewBuiltinRegistry(cfg Config) (*Registry, error) {
 	r := NewRegistry(cfg.Logger)
 	if err := RegisterBuiltins(r, cfg); err != nil {
 		return nil, err
+	}
+	if cfg.OnExecuted != nil {
+		r.SetExecutedHook(cfg.OnExecuted)
 	}
 	return r, nil
 }

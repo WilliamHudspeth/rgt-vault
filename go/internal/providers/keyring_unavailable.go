@@ -78,5 +78,5 @@ func (p *KeyringProvider) Probe() error {
 
 // Location names the keyring entry (never the secret).
 func (p *KeyringProvider) Location() string {
-	return fmt.Sprintf("%s, service %q account %q", KeyringBackendName(), p.Service, p.User)
+	return fmt.Sprintf("%s, service %q account %q", KeyringBackendName(), p.Service, p.account())
 }

@@ -57,3 +57,34 @@ func TestKeyringProviderEndToEndOnMock(t *testing.T) {
 		t.Fatal("rotated secret not stored")
 	}
 }
+
+// The per-vault entries are Secret Service items of the same service with
+// the account "<user>:<vault-id>": distinct from the shared item.
+func TestGoKeyringOwnEntryWiring(t *testing.T) {
+	keyring.MockInit()
+	if err := platformKeyringSet("rgt_vault", "master_key", "shared"); err != nil {
+		t.Fatal(err)
+	}
+	acct := OwnAccount("master_key", "vault-1")
+	if _, err := platformOwnGet("rgt_vault", acct); !errors.Is(err, errKeyNotFound) {
+		t.Fatalf("missing own entry: %v", err)
+	}
+	if err := platformOwnSet("rgt_vault", acct, "own"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := platformOwnGet("rgt_vault", acct); v != "own" {
+		t.Fatal(v)
+	}
+	if v, _ := platformKeyringGet("rgt_vault", "master_key"); v != "shared" {
+		t.Fatal("the shared entry changed")
+	}
+	if err := platformOwnDelete("rgt_vault", acct); err != nil {
+		t.Fatal(err)
+	}
+	if err := platformOwnDelete("rgt_vault", acct); err != nil {
+		t.Fatalf("deleting a missing entry: %v", err)
+	}
+	if _, err := platformOwnGet("rgt_vault", acct); !errors.Is(err, errKeyNotFound) {
+		t.Fatal("not deleted")
+	}
+}

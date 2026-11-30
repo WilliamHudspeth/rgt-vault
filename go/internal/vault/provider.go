@@ -32,6 +32,14 @@ type VaultBinder interface {
 	BindVault(vaultID string) error
 }
 
+// VaultPathBinder is implemented by providers that record where the vault
+// lives (RGT-535: the keyring provider's advisory registry of the vaults
+// sharing one keyring entry). Open calls it just before BindVault with the
+// absolute path of keychain.json.
+type VaultPathBinder interface {
+	BindVaultPath(keychainPath string)
+}
+
 // MasterRecovery is implemented by providers that keep the previous master
 // secret across a rotation until the vault has proven the new one (RGT-522:
 // the file provider's <key>.prev). It closes the window in which a crash

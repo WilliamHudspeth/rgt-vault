@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -324,16 +323,4 @@ func (c *cli) runVerifyAudit() error {
 	}
 	fmt.Fprintln(c.stdout, "TAMPERED")
 	return &exitError{code: 2, msg: "audit chain verification failed"}
-}
-
-func (c *cli) runAudit(limit int) error {
-	body, status, err := c.do(http.MethodGet, c.host+"/v1/audit?limit="+strconv.Itoa(limit), nil)
-	if err != nil {
-		return err
-	}
-	if status != http.StatusOK {
-		return c.apiErr("audit", status, body)
-	}
-	fmt.Fprintln(c.stdout, strings.TrimSpace(string(body)))
-	return nil
 }

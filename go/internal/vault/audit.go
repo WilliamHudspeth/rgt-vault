@@ -12,6 +12,12 @@ import (
 // that has no entry. Additive: no existing row or hash input changes.
 const DestinationRefusedEvent = "DESTINATION_REFUSED"
 
+// ActionExecutedEvent is the audit action written when an HTTP action was
+// sent (RGT-527): agent in agent_id, secret name in secret_name, details
+// "namespace=… action=… destination=host:port status=2xx". No path, query or
+// header. Additive: no existing row or hash input changes.
+const ActionExecutedEvent = "ACTION_EXECUTED"
+
 // AuditLog returns the newest limit audit rows, newest first (python
 // get_audit_log). A negative limit means no limit.
 func (v *Vault) AuditLog(ctx context.Context, limit int) ([]store.AuditRow, error) {

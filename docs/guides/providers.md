@@ -6,11 +6,80 @@ HKDF) from a 32-byte **master secret**, and a **provider** holds that master sec
 
 | Provider | Where the master secret is | Use it for |
 |---|---|---|
-| `keyring` (default) | the OS keyring: Secret Service (Linux), login Keychain (macOS), Credential Manager (Windows) | a desktop session; Python-compatible |
+| `keyring` (default) | the OS keyring: Secret Service (Linux), login Keychain (macOS), Credential Manager (Windows); one entry per vault for vaults created by v0.4.0+ | a desktop session; existing (Python-created) vaults stay Python-compatible |
 | `file` | a 32-byte key file, or a systemd credential | servers, containers, headless hosts, systemd units |
 | `platform` | Windows DPAPI, the macOS Keychain or the Linux TPM 2.0 | hardened installs with that hardware |
 
 The provider only delivers 32 bytes. Changing provider does not change `keychain.json`, the KDF or the wrap.
+
+## The `keyring` provider: one entry per vault
+
+Up to v0.3, every vault kept its master secret in the same keyring entry, service `rgt_vault`, account
+`master_key` (the Python line's entry). All vaults of one OS user therefore shared one secret, and
+`rotate --target master` on one vault replaced it and locked every other vault out (`unable to unwrap DEK`).
+From v0.4.0 (RGT-535):
+
+| Vault | Keyring entry | Master rotation writes | Python line can open it |
+|---|---|---|---|
+| **new** (created by Go v0.4.0+) | its own: account `master_key:<vault-id>` | its own entry only | no |
+| **existing** (created by Python, or by Go before v0.4.0) | the shared `master_key` | the shared entry, as before | yes |
+| existing, after `rgt-vault provider keyring migrate` | its own (a copy of the shared secret) | its own entry only | until its next master rotation |
+
+* **New vaults never touch the shared entry.** `init` says so in one line when a shared entry already exists.
+* **Existing vaults keep today's behaviour**, so a vault created by the Python line still opens in Go and
+  Python can still open it after Go rotated its master key (`TestKeyringInPlaceMigration`). Every open of such
+  a vault prints a WARNING on standard error: the vault shares its entry with every other such vault of the OS
+  user, and rotating one master key locks the others out.
+* **Rotation guard.** Go records the vaults it has opened on the shared entry in
+  `~/.config/rgt-vault/keyring-entries.json` (vault id → keychain.json path, 0600, written atomically). A
+  master rotation of a shared-entry vault is **refused** while that file lists another vault on the same
+  entry whose keychain.json still exists and which has no own entry. The record is advisory: it never blocks
+  an open (a write failure is a warning), it only knows vaults Go has opened on this host (not ones only the
+  Python line used), and a vault whose keychain.json is gone is dropped. An unreadable record (bad JSON,
+  unsafe permissions) refuses the rotation until you fix or delete it.
+* **`rgt-vault --db PATH provider keyring migrate`** gives a shared-entry vault its own entry. It copies
+  the shared secret unchanged to `master_key:<vault-id>`, checks that the vault opens with it (if not, it
+  removes the copy again) and never changes or removes the shared entry, which other vaults may need. A
+  crash at any point leaves a vault that opens. Stop every process that uses the vault first: a process
+  that still has it open on the shared entry refuses to rotate it afterwards.
+* **Crash safety of a master rotation.** Before the entry in use is replaced, its current secret is copied to
+  `master_key:<vault-id>:prev`, and that copy is removed only once the vault has opened with the new secret.
+  If a rotation is interrupted after the switch but before the new `keychain.json` is on disk, the vault
+  reports that the previous secret still opens it. Run
+  `rgt-vault --db PATH provider keyring restore-previous`: it checks that the current secret does not open the
+  vault and the previous one does, then writes the previous secret back. A second rotation is refused while
+  an unconfirmed `:prev` entry exists.
+* **One lock per vault.** Everything that writes or removes a vault's keyring entries takes `keyring.lock`, which
+  sits next to `keychain.json` (an OS file lock, freed if the process dies; the file stays):
+  * a master rotation takes it before it changes anything (it waits at most 5 s and then fails with "being changed
+    by another rgt-vault process") and holds it until the rotation has finished;
+  * an ordinary open removes a leftover `:prev` only while it holds the lock (it waits at most 0.5 s; otherwise it
+    keeps `:prev` and prints a warning);
+  * `migrate` and `restore-previous` hold it for their whole run; `restore-previous` checks its conditions again
+    while it holds the lock.
+
+  So an open, a migrate or a restore that runs while another process rotates the same vault can never remove or
+  overwrite the only secret that opens it. Keep the vault directory writable (the vault needs that anyway).
+* **Own-entry marker.** A vault with its own entry records that in `keyring.own-entry` next to `keychain.json`. If
+  its own keyring entry is deleted, it refuses to open and names that entry. It never quietly falls back to the shared
+  entry.
+* **Vault ids and copies.** Entry names use the lower-case vault id (Windows Credential Manager names are
+  case-insensitive; vault ids are lower-case UUIDs). A vault directory copied with `cp -r` keeps its vault id, so
+  the copy uses the **same** own entry as the original: rotating one locks the other out. Treat a copy as a
+  backup, not as a second vault (a new vault gets a new id from `init`).
+* **Windows.** The shared entry keeps Python keyring's WinVault layout (target `rgt_vault`). A per-vault entry
+  is its own generic credential, target `rgt_vault:master_key:<vault-id>` (57 characters for a UUID; the
+  Credential Manager allows 32767), so creating one never moves the shared credential. On Linux and macOS
+  the per-vault entry is an item of the same service with the account `master_key:<vault-id>`.
+* **Re-homing to a key file.** `rgt-vault provider seal file --from-keyring --vault-id <id> --out FILE`
+  reads the entry that vault uses (its own one if it has one); without `--vault-id` it reads the shared entry.
+
+Manual steps without the `migrate` command, for example on a host where only the Python tools are
+installed: copy the value of `rgt_vault`/`master_key` into a new entry `rgt_vault`/`master_key:<vault-id>`
+(Linux: `secret-tool lookup service rgt_vault username master_key | secret-tool store --label=rgt-vault
+service rgt_vault username master_key:<vault-id>`; Windows: a generic credential with target
+`rgt_vault:master_key:<vault-id>` and the same base64 text as a UTF-8 blob). Then open the vault once with
+rgt-vault and check that `get` works. Do not delete the shared entry while any vault still uses it.
 
 ## The `file` provider
 

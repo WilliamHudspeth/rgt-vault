@@ -1227,6 +1227,9 @@ func executeError(capability string, err error) error {
 	if errors.As(err, &dr) && errors.Is(dr, actions.ErrDestinationRefused) {
 		return newAppError(http.StatusForbidden, "DestinationRefusedError", dr.Error())
 	}
+	if errors.As(err, &dr) && errors.Is(dr, actions.ErrAuditAfterSend) {
+		return newAppError(http.StatusInternalServerError, "AuditFailureAfterSendError", dr.Error())
+	}
 	if errors.Is(err, vault.ErrCapabilityFailed) {
 		// The handler's own error: never echoed.
 		log.Printf("ERROR: capability %s failed; details suppressed from response: %s", LogSafe(capability), LogSafe(err.Error()))
