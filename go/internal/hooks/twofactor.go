@@ -21,7 +21,8 @@ const DefaultReplayCacheSize = 4096
 // TwoFactorHook verifies HMAC-signed tokens minted by the harness (python
 // TwoFactorHook). The format is chosen by peeking at the payload: v2
 // capability tokens ({"v":2,...}) on the capability path, v1 namespace
-// tokens otherwise. Every failure is a deny (fail closed); an accepted
+// tokens otherwise. v3 (Ed25519) tokens are refused with an explicit
+// reason (RGT-519): the hook is HMAC-only by design. Every failure is a deny (fail closed); an accepted
 // token id is remembered until the cache fills, so a token is accepted at
 // most once per process (replay protection).
 type TwoFactorHook struct {
@@ -110,6 +111,18 @@ func (h *TwoFactorHook) Verifier() captoken.TokenVerifier { return h.v2 }
 func (h *TwoFactorHook) Consult(_ context.Context, req vault.HookRequest) (vault.HookResponse, error) {
 	if req.CapabilityToken == "" {
 		return deny("no capability_token presented"), nil
+	}
+	// RGT-519: v3 (Ed25519) tokens are not supported here and are refused
+	// explicitly. The hook holds only the shared HMAC secret, so it could
+	// verify a v3 token only by also being given the issuer's public keys,
+	// and the vault's verifier (serve --harness-pubkey-file) already does
+	// that with its own replay guard; this hook and that guard must not
+	// both consume the same token (see captoken.ReplayGuard). Without this
+	// check a v3 token would fall through to the v1 parser and be refused
+	// as a bad v1 signature, which is correct but misleading.
+	if v, verr := captoken.PayloadVersion(req.CapabilityToken); verr == nil && v == captoken.TokenFormatVersionEd25519 {
+		return deny("v3 (Ed25519) capability tokens are not supported by the 2FA hook; " +
+			"the vault verifies them (serve --harness-pubkey-file)"), nil
 	}
 	format, err := captoken.TokenFormat(req.CapabilityToken)
 	if err != nil {

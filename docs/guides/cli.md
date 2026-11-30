@@ -298,3 +298,38 @@ ci/GITHUB_TOKEN: add it under "destinations:" in the policy file`). `echo` needs
 `serve --destinations=warn` (env `RGT_VAULT_DESTINATIONS`) sends requests for secrets without an entry while
 logging and auditing them. It is temporary, and a secret that has an entry is always enforced. Details:
 [Destinations](policies.md#destinations-where-a-secret-may-be-sent-go-server-v040).
+
+## Capability tokens (RGT-519)
+
+`POST /v1/capabilities/execute` needs a capability token minted by the harness (the issuer). Two formats:
+
+| Format | Server flag | Issuer holds | Server holds |
+|---|---|---|---|
+| v3, Ed25519 (recommended) | `--harness-pubkey-file PUB` (repeatable; env `RGT_VAULT_HARNESS_PUBKEY_FILE`, a path list) | the private key | public keys only: it **cannot mint** |
+| v2, HMAC-SHA256 | `--harness-key-file KEY` (env `RGT_VAULT_HARNESS_KEY_FILE`) | the shared key | the same shared key: anyone who can read it can mint |
+
+```bash
+rgt-vault captoken keygen --out-private ~/.config/rgt-harness/harness.key --out-public harness.pub
+rgt-vault serve --policy policy.yaml --harness-pubkey-file harness.pub
+TOKEN=$(rgt-vault captoken mint --key ~/.config/rgt-harness/harness.key --agent bot --capability secrets.echo)
+curl -s -H "Authorization: Bearer $BOT_TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"capability\":\"secrets.echo\",\"capability_token\":\"$TOKEN\",\"payload\":{\"message\":\"hi\"}}" \
+  http://127.0.0.1:8765/v1/capabilities/execute
+```
+
+- `captoken keygen` writes the private key as PKCS #8 PEM with mode 0600 (Windows: owner and SYSTEM only)
+  in a directory nobody else can write to, and the public key as PKIX PEM (0644). It never overwrites a file.
+- `captoken mint --key FILE` mints a v3 token; `--hmac-key-file FILE` mints a v2 token with the key given to
+  `serve --harness-key-file` (they are mutually exclusive). Other flags: `--agent`, `--capability`,
+  `--capability-version` (default 1), `--ttl` (default 5m, whole seconds, at most 24h), and `--params-json FILE`
+  (`-` = stdin), a JSON object of context bindings the request's `payload` must match (duplicate keys refused).
+- The token goes to stdout and nowhere else. A summary with the token id (a hash prefix, safe to log) goes to
+  stderr.
+- A key file that other users could read is refused: the private key must be 0600 or stricter and owned by you
+  or root; the HMAC key file gets the same checks as a master key file (mode, owner, links, directories).
+- Tokens are single-use: the server remembers each token id until it expires, so mint one per call. A restart
+  forgets the ids, which is one more reason to keep `--ttl` short.
+- With both `--harness-key-file` and `--harness-pubkey-file`, each token goes to exactly one verifier by its
+  `"v"` field: 2 to HMAC, 3 to Ed25519, anything else is refused. A v3 token is never checked with the HMAC key
+  and the reverse. Details: [Capability tokens](capabilities.md).
+- Several `--harness-pubkey-file` flags trust several issuers, or the old and the new key during a rotation.
