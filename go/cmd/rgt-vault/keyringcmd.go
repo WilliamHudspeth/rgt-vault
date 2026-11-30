@@ -22,6 +22,8 @@ type keyringEntryTool interface {
 	MigrateToOwnEntry(verify func() error) error
 	RestorePreviousSecret(verify func() error) error
 	UsePreviousSecret()
+	LockVault() (func(), error)
+	ShareLock(other any)
 	Mode() string
 	Location() string
 }
@@ -125,11 +127,19 @@ func runKeyringMigrate(ctx context.Context, vf *servecmd.VaultFlags, stdout io.W
 		fmt.Fprintf(stdout, "Vault %s already has its own keyring entry (%s); nothing to do.\n", res.DB, p.Location())
 		return nil
 	}
+	// Hold the vault's keyring lock for the whole migration: no rotation of
+	// the shared entry, restore-previous or :prev removal runs meanwhile.
+	unlock, err := p.LockVault()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	err = p.MigrateToOwnEntry(func() error {
 		q, err := mk()
 		if err != nil {
 			return err
 		}
+		p.ShareLock(q)
 		if err := openClose(ctx, res, q); err != nil {
 			return err
 		}
@@ -164,21 +174,36 @@ func runKeyringRestore(ctx context.Context, vf *servecmd.VaultFlags, stdout io.W
 	case !errors.Is(err, keychain.ErrUnwrapFailed):
 		return fmt.Errorf("opening vault %s: %w", res.DB, servecmd.WithKeyringRemedy(err))
 	}
-	prev, err := mk()
+	// From here on hold the vault's keyring lock, and check both
+	// preconditions again under it: a rotation that was running a moment
+	// ago may have finished (or still hold the lock: then fail fast).
+	unlock, err := p.LockVault()
 	if err != nil {
 		return err
 	}
-	prev.UsePreviousSecret()
-	if err := openClose(ctx, res, prev); err != nil {
-		return fmt.Errorf("the previous master secret does not open vault %s either; nothing was changed: %w", res.DB, err)
-	}
-	if err := p.RestorePreviousSecret(func() error {
+	defer unlock()
+	open := func(prev bool) error {
 		q, err := mk()
 		if err != nil {
 			return err
 		}
+		if prev {
+			q.UsePreviousSecret()
+		}
+		p.ShareLock(q)
 		return openClose(ctx, res, q)
-	}); err != nil {
+	}
+	switch err := open(false); {
+	case err == nil:
+		fmt.Fprintf(stdout, "The current master secret (%s) opens vault %s now: nothing to restore.\n", p.Location(), res.DB)
+		return nil
+	case !errors.Is(err, keychain.ErrUnwrapFailed):
+		return fmt.Errorf("opening vault %s: %w", res.DB, servecmd.WithKeyringRemedy(err))
+	}
+	if err := open(true); err != nil {
+		return fmt.Errorf("the previous master secret does not open vault %s either; nothing was changed: %w", res.DB, err)
+	}
+	if err := p.RestorePreviousSecret(func() error { return open(false) }); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "Restored the previous master secret of vault %s into %s; the vault opens again.\n", res.DB, p.Location())

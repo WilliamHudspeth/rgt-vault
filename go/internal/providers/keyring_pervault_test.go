@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -20,13 +21,38 @@ func prevKey() string   { return "rgt_vault\x00" + PrevAccount("master_key", tes
 
 func enc(b []byte) string { return base64.URLEncoding.EncodeToString(b) }
 
+var testVaultDirs sync.Map // *testing.T -> the test's vault directory
+
+// testVaultDir is one vault directory per test (where keychain.json, the
+// keyring lock and the own-entry marker live).
+func testVaultDir(t *testing.T) string {
+	if d, ok := testVaultDirs.Load(t); ok {
+		return d.(string)
+	}
+	d := secureDir(t)
+	testVaultDirs.Store(t, d)
+	t.Cleanup(func() { testVaultDirs.Delete(t) })
+	return d
+}
+
 func quietProvider(t *testing.T) (*KeyringProvider, *[]string) {
 	t.Helper()
 	var w []string
 	p := NewKeyringProvider("", "")
 	p.RegistryPath = "-"
 	p.Warn = func(s string) { w = append(w, s) }
+	p.BindVaultPath(filepath.Join(testVaultDir(t), "keychain.json"))
 	return p, &w
+}
+
+// lockT takes p's vault lock for the rest of the test.
+func lockT(t *testing.T, p *KeyringProvider) {
+	t.Helper()
+	unlock, err := p.LockVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(unlock)
 }
 
 func TestKeyringAccountNames(t *testing.T) {
@@ -122,20 +148,38 @@ func TestKeyringBootstrapCreatesOwnEntryOnly(t *testing.T) {
 	if err := p.BootstrapMasterSecret(); err != nil || f.own[ownKey()] != first {
 		t.Fatal("bootstrap replaced the own entry")
 	}
-	// No shared entry: no notice.
-	g := useFakeKeyring(t)
-	q, w2 := quietProvider(t)
-	_ = q.BindVault(testVaultID)
-	if err := q.BootstrapMasterSecret(); err != nil || len(*w2) != 0 || g.own[ownKey()] == "" {
-		t.Fatalf("%v %q", err, *w2)
+	// The vault is now recorded as an own-entry vault: if its own entry
+	// disappears, it fails closed and names its own entry, never the shared one.
+	if b, err := os.ReadFile(filepath.Join(testVaultDir(t), KeyringOwnMarkerFile)); err != nil || strings.TrimSpace(string(b)) != testVaultID {
+		t.Fatalf("own-entry marker: %q %v", b, err)
 	}
-	g.ownSetErr = errors.New("locked")
-	delete(g.own, ownKey())
-	r, _ := quietProvider(t)
-	_ = r.BindVault(testVaultID)
-	if err := r.BootstrapMasterSecret(); err == nil {
-		t.Fatal("set failure must surface")
+	delete(f.own, ownKey())
+	lost, _ := quietProvider(t)
+	err := lost.BindVault(testVaultID)
+	if !errors.Is(err, ErrMasterSecretUnavailable) || !strings.Contains(err.Error(), "master_key:"+testVaultID) ||
+		!strings.Contains(err.Error(), "Refusing to fall back to the shared entry") {
+		t.Fatalf("own entry deleted: %v", err)
 	}
+	t.Run("no shared entry", func(t *testing.T) {
+		g := useFakeKeyring(t)
+		q, w2 := quietProvider(t)
+		_ = q.BindVault(testVaultID)
+		if err := q.BootstrapMasterSecret(); err != nil || len(*w2) != 0 || g.own[ownKey()] == "" {
+			t.Fatalf("%v %q", err, *w2)
+		}
+	})
+	t.Run("set failure", func(t *testing.T) {
+		g := useFakeKeyring(t)
+		g.ownSetErr = errors.New("locked")
+		r, _ := quietProvider(t)
+		_ = r.BindVault(testVaultID)
+		if err := r.BootstrapMasterSecret(); err == nil {
+			t.Fatal("set failure must surface")
+		}
+		if _, err := os.Stat(filepath.Join(testVaultDir(t), KeyringOwnMarkerFile)); err == nil {
+			t.Fatal("marker written although the own entry was not")
+		}
+	})
 }
 
 func boundOwn(t *testing.T) (*fakeKeyring, *KeyringProvider, *[]string) {
@@ -146,6 +190,7 @@ func boundOwn(t *testing.T) (*fakeKeyring, *KeyringProvider, *[]string) {
 	if err := p.BindVault(testVaultID); err != nil {
 		t.Fatal(err)
 	}
+	lockT(t, p)
 	return f, p, w
 }
 
@@ -260,7 +305,7 @@ func TestKeyringRotateSharedWritesSharedAndKeepsPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unlock()
+	defer unlock()
 	raw, err := p.RotateMasterSecret()
 	if err != nil {
 		t.Fatal(err)
@@ -283,6 +328,7 @@ func TestKeyringSharedRotationRefusedAfterConcurrentMigrate(t *testing.T) {
 	f.store[sharedKey()] = pyVector
 	p, _ := quietProvider(t)
 	_ = p.BindVault(testVaultID)
+	lockT(t, p)
 	f.own[ownKey()] = pyVector // `provider keyring migrate` elsewhere
 	if _, err := p.RotateMasterSecret(); err == nil || !strings.Contains(err.Error(), "its own keyring entry by another process") {
 		t.Fatalf("rotate: %v", err)
@@ -355,6 +401,10 @@ func TestKeyringMigrateUndoAndErrors(t *testing.T) {
 		t.Fatal("unbound migrate")
 	}
 	_ = p.BindVault(testVaultID)
+	if err := p.MigrateToOwnEntry(nil); err == nil || !strings.Contains(err.Error(), "needs its keyring lock") {
+		t.Fatalf("migrate without the lock: %v", err)
+	}
+	lockT(t, p)
 	if err := p.MigrateToOwnEntry(nil); !errors.Is(err, ErrMasterSecretUnavailable) {
 		t.Fatalf("no shared entry: %v", err)
 	}
@@ -415,8 +465,11 @@ func TestKeyringRegistryRecordsAndRefuses(t *testing.T) {
 	f.store[sharedKey()] = pyVector
 	dir := secureDir(t)
 	reg := filepath.Join(dir, "cfg", KeyringRegistryFile)
-	kcA, kcB := filepath.Join(dir, "a.json"), filepath.Join(dir, "b.json")
+	kcA, kcB := filepath.Join(dir, "a", "keychain.json"), filepath.Join(dir, "b", "keychain.json")
 	for _, k := range []string{kcA, kcB} {
+		if err := os.MkdirAll(filepath.Dir(k), 0o700); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(k, []byte("{}"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -442,8 +495,10 @@ func TestKeyringRegistryRecordsAndRefuses(t *testing.T) {
 	}
 	// B migrated (own entry): no longer counts.
 	f.own["rgt_vault\x00"+OwnAccount("master_key", "vault-b")] = pyVector
-	if _, err := a.LockForRotation(); err != nil {
+	if unlock, err := a.LockForRotation(); err != nil {
 		t.Fatalf("migrated vault still blocks: %v", err)
+	} else {
+		unlock()
 	}
 	// An own-entry vault's open removes it from the shared list.
 	b2 := mk("vault-b", kcB)
@@ -461,12 +516,16 @@ func TestKeyringRegistryRecordsAndRefuses(t *testing.T) {
 		t.Fatal("vault-a missing")
 	}
 	// Own-entry providers never consult the registry; "-" disables it.
-	if _, err := b2.LockForRotation(); err != nil {
+	if unlock, err := b2.LockForRotation(); err != nil {
 		t.Fatal(err)
+	} else {
+		unlock()
 	}
 	a.RegistryPath = "-"
-	if _, err := a.LockForRotation(); err != nil {
+	if unlock, err := a.LockForRotation(); err != nil {
 		t.Fatal(err)
+	} else {
+		unlock()
 	}
 }
 
@@ -495,5 +554,120 @@ func TestSecurityDelete(t *testing.T) {
 	r = &fakeRunner{handle: func(call) ([]byte, error) { return nil, &ExitError{Code: 1} }}
 	if err := securityDelete(context.Background(), r.Run, "svc", "acct"); err == nil {
 		t.Fatal("failure must surface")
+	}
+}
+
+// Review M3: a :prev that does not read back aborts the rotation before the
+// entry in use changes.
+func TestKeyringRotatePrevReadBackFails(t *testing.T) {
+	f, p, _ := boundOwn(t)
+	cur := f.own[ownKey()]
+	SetPrevReadBackHook(t, func() bool { return true })
+	if _, err := p.RotateMasterSecret(); err == nil || !strings.Contains(err.Error(), "did not read back") {
+		t.Fatalf("rotate: %v", err)
+	}
+	if f.own[ownKey()] != cur {
+		t.Fatal("the entry in use changed although :prev did not read back")
+	}
+}
+
+// Review M11: at rotation time, a registry record whose keychain.json is
+// gone does not block (without an open having pruned it first).
+func TestKeyringRotationIgnoresVanishedVault(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.store[sharedKey()] = pyVector
+	dir := secureDir(t)
+	reg := filepath.Join(dir, "cfg", KeyringRegistryFile)
+	gone := filepath.Join(dir, "gone", "keychain.json")
+	alive := filepath.Join(dir, "alive", "keychain.json")
+	for _, k := range []string{alive} {
+		_ = os.MkdirAll(filepath.Dir(k), 0o700)
+		_ = os.WriteFile(k, []byte("{}"), 0o600)
+	}
+	if err := updateRegistry(reg, func(r *keyringRegistry) {
+		r.Shared["rgt_vault/master_key"] = map[string]registryBinding{"vault-gone": {Keychain: gone}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p := NewKeyringProvider("", "")
+	p.RegistryPath, p.Warn = reg, func(string) {}
+	p.BindVaultPath(filepath.Join(testVaultDir(t), "keychain.json"))
+	if err := p.BindVault(testVaultID); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := p.LockForRotation()
+	if err != nil {
+		t.Fatalf("a vanished vault blocks the rotation: %v", err)
+	}
+	unlock()
+	// The same record with a live keychain.json does block.
+	if err := updateRegistry(reg, func(r *keyringRegistry) {
+		r.Shared["rgt_vault/master_key"] = map[string]registryBinding{"vault-alive": {Keychain: alive}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.LockForRotation(); err == nil || !strings.Contains(err.Error(), "vault-alive") {
+		t.Fatalf("live vault: %v", err)
+	}
+	// ... and the refused rotation released the lock.
+	if unlock, err := p.LockVault(); err != nil {
+		t.Fatalf("lock not released after a refusal: %v", err)
+	} else {
+		unlock()
+	}
+}
+
+// Windows Credential Manager targets are case-insensitive: entries are
+// named with the lower-cased vault id on every platform, so all platforms
+// behave the same (vault ids are lower-case UUIDs; see the guide).
+func TestKeyringAccountsAreLowerCase(t *testing.T) {
+	if OwnAccount("master_key", "AbC-1") != "master_key:abc-1" || PrevAccount("master_key", "AbC-1") != "master_key:abc-1:prev" {
+		t.Fatal(OwnAccount("master_key", "AbC-1"))
+	}
+	f := useFakeKeyring(t)
+	f.own["rgt_vault\x00master_key:abc-1"] = pyVector
+	p, _ := quietProvider(t)
+	if err := p.BindVault("AbC-1"); err != nil || p.Mode() != "own" {
+		t.Fatalf("%v %s", err, p.Mode())
+	}
+}
+
+// Without the vault's location, nothing can take its lock: the rotation is
+// refused and an open keeps :prev.
+func TestKeyringNoLocationNoLock(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = pyVector
+	f.own[prevKey()] = "old"
+	p := NewKeyringProvider("", "")
+	p.RegistryPath, p.Warn = "-", func(string) {}
+	if err := p.BindVault(testVaultID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.LockForRotation(); err == nil {
+		t.Fatal("rotation lock without a location")
+	}
+	if _, err := p.RotateMasterSecret(); err == nil {
+		t.Fatal("rotation without the lock")
+	}
+	if err := p.ConfirmMasterSecret(testVaultID, seq32()); err != nil || f.own[prevKey()] != "old" {
+		t.Fatal(":prev removed without the lock")
+	}
+	if _, err := (&KeyringProvider{}).LockVault(); err == nil {
+		t.Fatal("unbound lock")
+	}
+}
+
+// Another migrate (whose own entry may since have been rotated) finished
+// after this provider was bound: migrate never overwrites an own entry.
+func TestKeyringMigrateNeverOverwritesOwnEntry(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.store[sharedKey()] = pyVector
+	p, _ := quietProvider(t)
+	_ = p.BindVault(testVaultID)
+	lockT(t, p)
+	f.own[ownKey()] = enc(bytes.Repeat([]byte{5}, 32)) // migrated and rotated elsewhere
+	err := p.MigrateToOwnEntry(func() error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "already has its own") || f.own[ownKey()] != enc(bytes.Repeat([]byte{5}, 32)) {
+		t.Fatalf("migrate over an existing own entry: %v", err)
 	}
 }

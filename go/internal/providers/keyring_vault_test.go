@@ -322,17 +322,7 @@ func TestKeyringSharedRotationRefusedThenMigrate(t *testing.T) {
 	// Migrate A.
 	p := e.provider()
 	_ = e.open(a, p).Close()
-	if err := p.MigrateToOwnEntry(func() error {
-		q := e.provider()
-		v, err := openWith(a, q)
-		if err != nil {
-			return err
-		}
-		if q.Mode() != "own" {
-			return fmt.Errorf("mode %s", q.Mode())
-		}
-		return v.Close()
-	}); err != nil {
+	if err := migrateVault(p, a, e.provider); err != nil {
 		t.Fatal(err)
 	}
 	if e.fake.Entries()[e.ownKey(idA)] != shared {
@@ -357,7 +347,7 @@ func TestKeyringSharedRotationRefusedThenMigrate(t *testing.T) {
 	// Migrating twice says so.
 	q := e.provider()
 	_ = e.open(a, q).Close()
-	if err := q.MigrateToOwnEntry(func() error { return nil }); err == nil || !strings.Contains(err.Error(), "already has its own") {
+	if err := migrateVault(q, a, e.provider); err == nil || !strings.Contains(err.Error(), "already has its own") {
 		t.Fatalf("second migrate: %v", err)
 	}
 }
@@ -396,9 +386,34 @@ func TestKeyringRegistryStaleAndCorrupt(t *testing.T) {
 	}
 }
 
+// migrateVault is `rgt-vault provider keyring migrate` on a provider that
+// has opened the vault at d: under the vault's keyring lock, verified by an
+// open with a fresh provider from mk.
+func migrateVault(p *providers.KeyringProvider, d string, mk func() *providers.KeyringProvider) error {
+	unlock, err := p.LockVault()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return p.MigrateToOwnEntry(func() error {
+		q := mk()
+		p.ShareLock(q)
+		v, err := openWith(d, q)
+		if err != nil {
+			return err
+		}
+		if q.Mode() != "own" {
+			return fmt.Errorf("mode %s", q.Mode())
+		}
+		return v.Close()
+	})
+}
+
 // restorePrevious is `rgt-vault provider keyring restore-previous`.
-func (e *krEnv) restorePrevious(d string) error {
-	p := e.provider()
+func (e *krEnv) restorePrevious(d string) error { return restorePreviousWith(d, e.provider) }
+
+func restorePreviousWith(d string, mk func() *providers.KeyringProvider) error {
+	p := mk()
 	v, err := openWith(d, p)
 	if err == nil {
 		return v.Close()
@@ -406,20 +421,32 @@ func (e *krEnv) restorePrevious(d string) error {
 	if !errors.Is(err, keychain.ErrUnwrapFailed) {
 		return err
 	}
-	prev := e.provider()
-	prev.UsePreviousSecret()
-	pv, err := openWith(d, prev)
+	unlock, err := p.LockVault()
 	if err != nil {
-		return fmt.Errorf("previous secret does not open: %w", err)
+		return err
 	}
-	_ = pv.Close()
-	return p.RestorePreviousSecret(func() error {
-		v, err := openWith(d, e.provider())
+	defer unlock()
+	open := func(prev bool) error {
+		q := mk()
+		if prev {
+			q.UsePreviousSecret()
+		}
+		p.ShareLock(q)
+		v, err := openWith(d, q)
 		if err != nil {
 			return err
 		}
 		return v.Close()
-	})
+	}
+	if err := open(false); err == nil {
+		return nil
+	} else if !errors.Is(err, keychain.ErrUnwrapFailed) {
+		return err
+	}
+	if err := open(true); err != nil {
+		return fmt.Errorf("previous secret does not open: %w", err)
+	}
+	return p.RestorePreviousSecret(func() error { return open(false) })
 }
 
 const (
@@ -483,7 +510,7 @@ func TestKeyringCrashHelper(t *testing.T) {
 			os.Exit(3)
 		}
 		_ = v.Close()
-		_ = p.MigrateToOwnEntry(func() error { return nil })
+		_ = migrateVault(p, d, func() *providers.KeyringProvider { return p })
 	case sc == "bootstrap-after-own":
 		_, _ = openWith(d, p)
 	}
@@ -663,13 +690,7 @@ func TestLiveKeyringTwoVaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = v.Close()
-	if err := p.MigrateToOwnEntry(func() error {
-		v, err := openWith(c, mk())
-		if err != nil {
-			return err
-		}
-		return v.Close()
-	}); err != nil {
+	if err := migrateVault(p, c, mk); err != nil {
 		t.Fatal(err)
 	}
 	if err := rotate(c); err != nil {

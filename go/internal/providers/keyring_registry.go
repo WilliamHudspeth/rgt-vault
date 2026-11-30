@@ -187,17 +187,30 @@ func (p *KeyringProvider) otherSharedVaults() ([]string, string, error) {
 // the registry knows another vault on the same entry. Own-entry vaults
 // never share their entry, so nothing is checked for them.
 func (p *KeyringProvider) LockForRotation() (func(), error) {
-	if p.mode != modeShared {
+	if p.mode == modeUnbound {
 		return func() {}, nil
+	}
+	// Every bound vault: the per-vault lock, held until the rotation has
+	// returned (RotateMaster defers the release after its own confirm), so
+	// no open, migrate or restore-previous touches :prev or the entry in use
+	// meanwhile. A crash frees it.
+	unlock, err := p.LockVault()
+	if err != nil {
+		return nil, err
+	}
+	if p.mode != modeShared {
+		return unlock, nil
 	}
 	others, path, err := p.otherSharedVaults()
 	if err != nil {
+		unlock()
 		return nil, fmt.Errorf("refusing to rotate the master key of vault %s, which uses the shared OS keyring entry "+
 			"(service %q, account %q): the record of the vaults sharing it could not be read (%w). Fix or remove %s, "+
 			"or give this vault its own entry first: `rgt-vault --db <this vault's vault.db> provider keyring migrate`",
 			p.vaultID, p.Service, p.User, err, path)
 	}
 	if len(others) > 0 {
+		unlock()
 		return nil, fmt.Errorf("refusing to rotate the master key of vault %s: its OS keyring entry (service %q, account %q) "+
 			"is shared with %d other vault(s) known on this host: %s. Rotating would replace the secret they need and lock "+
 			"them out. Give this vault its own entry first: stop every process using it and run `rgt-vault --db <this "+
@@ -205,5 +218,5 @@ func (p *KeyringProvider) LockForRotation() (func(), error) {
 			"exists is ignored; the list is kept in %s.)",
 			p.vaultID, p.Service, p.User, len(others), strings.Join(others, "; "), path)
 	}
-	return func() {}, nil
+	return unlock, nil
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+	"time"
 )
 
 // FakeKeyringFile is a keyring backend kept in a JSON file, so a child
@@ -110,4 +111,18 @@ func DeleteRealEntryForTest(service, account string, shared bool) {
 		return
 	}
 	_ = platformOwnDelete(service, account)
+}
+
+// SetKeyringLockTimeouts shortens the lock waits for the test.
+func SetKeyringLockTimeouts(t testing.TB, rotate, confirm time.Duration) {
+	a, b := keyringLockTimeout, keyringConfirmLockTimeout
+	keyringLockTimeout, keyringConfirmLockTimeout = rotate, confirm
+	t.Cleanup(func() { keyringLockTimeout, keyringConfirmLockTimeout = a, b })
+}
+
+// SetPrevReadBackHook installs prevReadBackHook for the test.
+func SetPrevReadBackHook(t testing.TB, h func() bool) {
+	old := prevReadBackHook
+	prevReadBackHook = h
+	t.Cleanup(func() { prevReadBackHook = old })
 }

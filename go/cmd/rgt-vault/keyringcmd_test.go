@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,10 @@ type krState struct {
 	mode      string
 	migrated  int
 	restored  int
+	locks     int
+	lockErr   error
+	// stuckShared: the vault still resolves to the shared entry after migrate.
+	stuckShared bool
 }
 
 type fakeKR struct {
@@ -33,10 +38,23 @@ func (f *fakeKR) GetMasterSecret() ([]byte, error) {
 	return bytes.Clone(f.st.cur), nil
 }
 func (f *fakeKR) UsePreviousSecret() { f.usePrev = true }
+func (f *fakeKR) LockVault() (func(), error) {
+	if f.st.lockErr != nil {
+		return nil, f.st.lockErr
+	}
+	f.st.locks++
+	return func() { f.st.locks-- }, nil
+}
+func (f *fakeKR) ShareLock(any) {}
 func (f *fakeKR) Mode() string       { return f.st.mode }
 func (f *fakeKR) Location() string   { return "fake keyring" }
 func (f *fakeKR) MigrateToOwnEntry(verify func() error) error {
-	f.st.mode = "own"
+	if f.st.locks != 1 {
+		return errors.New("migrate without the lock")
+	}
+	if !f.st.stuckShared {
+		f.st.mode = "own"
+	}
 	if err := verify(); err != nil {
 		f.st.mode = "shared"
 		return err
@@ -45,6 +63,9 @@ func (f *fakeKR) MigrateToOwnEntry(verify func() error) error {
 	return nil
 }
 func (f *fakeKR) RestorePreviousSecret(verify func() error) error {
+	if f.st.locks != 1 {
+		return errors.New("restore without the lock")
+	}
 	f.st.cur = f.st.prev
 	f.st.restored++
 	return verify()
@@ -79,6 +100,19 @@ func TestProviderKeyringMigrate(t *testing.T) {
 	if code != 0 || st.migrated != 1 || !strings.Contains(out, "already has its own") {
 		t.Fatalf("second migrate: exit %d %q", code, out)
 	}
+	// The lock is held by a rotation: fail fast, nothing migrated.
+	st.mode = "shared"
+	st.lockErr = errors.New("keyring busy")
+	if code, _, errOut := e.cli("", "provider", "keyring", "migrate"); code == 0 || st.migrated != 1 || !strings.Contains(errOut, "keyring busy") {
+		t.Fatalf("busy: %d %q", code, errOut)
+	}
+	st.lockErr = nil
+	// The vault still resolves to the shared entry after the copy: refused.
+	st.stuckShared = true
+	if code, _, errOut := e.cli("", "provider", "keyring", "migrate"); code == 0 || st.migrated != 1 || !strings.Contains(errOut, "still resolves to the shared entry") {
+		t.Fatalf("stuck shared: %d %q", code, errOut)
+	}
+	st.stuckShared = false
 	// A current secret that does not open the vault: nothing is migrated.
 	st.mode, st.cur = "shared", bytes.Repeat([]byte{2}, 32)
 	if code, _, _ := e.cli("", "provider", "keyring", "migrate"); code == 0 || st.migrated != 1 {
@@ -99,6 +133,11 @@ func TestProviderKeyringRestorePrevious(t *testing.T) {
 		t.Fatalf("neither secret opens: exit %d %q", code, errOut)
 	}
 	st.prev = good
+	st.lockErr = errors.New("keyring busy")
+	if code, _, errOut := e.cli("", "provider", "keyring", "restore-previous"); code == 0 || st.restored != 0 || !strings.Contains(errOut, "keyring busy") {
+		t.Fatalf("busy: %d %q", code, errOut)
+	}
+	st.lockErr = nil
 	code, out, errOut = e.cli("", "provider", "keyring", "restore-previous")
 	if code != 0 || st.restored != 1 || !bytes.Equal(st.cur, good) || !strings.Contains(out, "Restored the previous master secret") {
 		t.Fatalf("restore: exit %d %q %q", code, out, errOut)
