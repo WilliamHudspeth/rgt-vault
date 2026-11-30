@@ -106,6 +106,7 @@ func (e *endpoint) send(ctx context.Context, cfg *Config, log *slog.Logger, r *o
 			// host was sent and answered, so the credential did reach it.
 			// The refusal itself has its DESTINATION_REFUSED row.
 			markSent(ctx, u, statusClass(resp.StatusCode))
+			_ = resp.Body.Close() // net/http closes it already; closing twice is safe
 		case !errors.Is(mapped, ErrDestinationRefused):
 			// A transport failure after dispatch (a dial refused by the
 			// backstop sent nothing and is not an executed action).

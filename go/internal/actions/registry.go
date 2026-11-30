@@ -147,7 +147,7 @@ func (r *Registry) Execute(ctx context.Context, name string, secret []byte, para
 			actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), execAuditTimeout)
 			defer cancel()
 			if aerr := hook(actx, Executed{Use: use, Action: name, Destination: dest, Status: stat}); aerr != nil {
-				r.log.Error("action audit row could not be written; result withheld", "action", name)
+				r.log.Error("action audit row could not be written; result withheld", "action", spec.Name)
 				out, err = nil, auditAfterSendErr(name)
 			}
 		}()

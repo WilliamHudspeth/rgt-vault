@@ -24,6 +24,9 @@ type Executed struct {
 
 // AuditDetails is the details text of the ACTION_EXECUTED row.
 func (e Executed) AuditDetails() string {
+	// The agent id is validated to [A-Za-z0-9_.@-] before it reaches here (no
+	// whitespace), so the space-separated key=value parse in the CLI and TUI
+	// is exact.
 	// agent= is repeated here, inside the hashed details, because the
 	// agent_id column is not part of the audit hash input: an UPDATE of the
 	// column alone would otherwise go unnoticed by verify-audit.
