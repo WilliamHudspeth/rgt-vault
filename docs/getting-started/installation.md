@@ -50,7 +50,7 @@ brew install rgt-vault
 
 ## From source
 
-Requires Go 1.25+.
+Requires Go 1.26+.
 
 ```bash
 git clone https://github.com/WilliamHudspeth/rgt-vault.git

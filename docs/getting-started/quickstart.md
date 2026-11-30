@@ -1,5 +1,7 @@
 # Quick Start
 
+> **Python line (end-of-life)**: this page documents the Python implementation, which is end-of-life. Prefer the Go binary documented in installation.md.
+
 This guide covers the fastest way to get started with RGT Vault.
 
 ## Quick Start (Python)
