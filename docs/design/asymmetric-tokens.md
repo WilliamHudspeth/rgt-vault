@@ -1,7 +1,8 @@
 # Asymmetric (Ed25519) capability tokens: format v3
 
 Status: implemented in Go (`go/internal/captoken`, RGT-46). Design issue: RGT-35.
-Not wired into the CLI yet (see "Out of scope").
+Wired into `serve --harness-pubkey-file` and `rgt-vault captoken keygen|mint` by RGT-519
+(see [the capability token guide](../guides/capabilities.md)).
 
 ## Why
 
@@ -172,12 +173,12 @@ v3 failures use the existing error kinds, so the vault's audit reasons
 
 ## Out of scope / follow-ups
 
-- **CLI/server wiring.** A new flag (for example `--harness-pubkey-file`, one
-  or more) on `serve`, and an issuer-side `mint` command. They would touch
-  `go/internal/server/stack.go` and `servecmd`, which other open work is
-  changing. Tracked as RGT-519.
+- **CLI/server wiring:** done in RGT-519. `serve --harness-pubkey-file` (repeatable) builds an
+  `Ed25519Verifier` from public keys only, behind the replay guard. With `--harness-key-file` too, a
+  `VersionDispatcher` sends `"v": 2` to HMAC and `"v": 3` to Ed25519 and refuses everything else, with
+  no fallback between them. `rgt-vault captoken keygen` and `captoken mint` are the issuer side.
 - `TwoFactorHook` accepts only v1/v2 tokens. A v3 token there is refused
-  (fail closed).
+  with an explicit reason (RGT-519).
 - Python is end-of-life and gets no v3 support. A Python HMAC verifier
   rejects a v3 token as `TokenSignatureError`, because the signature is not
   an HMAC under its key.
