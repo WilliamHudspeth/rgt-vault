@@ -60,6 +60,10 @@ func NewRouter(h *handlers.Handlers, mw *Middleware) chi.Router {
 	r.Use(mw.PathMiddleware)
 	r.Use(mw.AuthMiddleware)
 	r.Use(h.AuditHTTP)
+	// RGT-540: while the operator's kill switch is on, every vault
+	// operation and agent call is refused (503 VaultFrozen) after it is
+	// authenticated and audited.
+	r.Use(h.FreezeGate)
 	r.Use(mw.BodyLimitMiddleware)
 
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {

@@ -360,3 +360,23 @@ curl -s -H "Authorization: Bearer $BOT_TOKEN" -H 'Content-Type: application/json
   `"v"` field: 2 to HMAC, 3 to Ed25519, anything else is refused. A v3 token is never checked with the HMAC key
   and the reverse. Details: [Capability tokens](capabilities.md).
 - Several `--harness-pubkey-file` flags trust several issuers, or the old and the new key during a rotation.
+
+## Kill switch: freeze the vault (RGT-540)
+
+```bash
+rgt-vault serve --freeze-file /run/rgt-vault/freeze    # env RGT_VAULT_FREEZE_FILE
+touch /run/rgt-vault/freeze                            # freeze: every vault operation and agent call -> 503 VaultFrozen
+rm /run/rgt-vault/freeze                               # unfreeze
+kill -USR1 "$(pidof rgt-vault)"                        # freeze by signal (Unix)
+kill -USR2 "$(pidof rgt-vault)"                        # lift the signal freeze; never lifts the file's freeze
+rgt-vault status                                       # with an operator token: "Frozen: true|false"
+```
+
+- The freeze applies on the next request. Requests waiting for approval are denied when it starts. Each
+  transition is audited (`VAULT_FROZEN`, `VAULT_UNFROZEN`, `VAULT_UNFREEZE_REFUSED`) and sent as a security event.
+- While frozen the operator can still read and verify the audit log and deny requests.
+- In `rgt-vault tui`, `P` then `y` creates the server's freeze file (the TUI must run on the server's host);
+  "clear screen & quit" moved to `X`.
+- `--hook off|log` (env `RGT_VAULT_HOOK`, default `off`) picks the vault hook: `log` allows everything and keeps an
+  in-memory record of each consultation; the `HOOK_*` audit rows then name `log`.
+- Details and precedence: [Security model](../concepts/security-model.md#kill-switch-freeze).

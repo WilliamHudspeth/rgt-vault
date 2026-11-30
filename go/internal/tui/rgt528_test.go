@@ -86,6 +86,7 @@ func TestTOTPPrompt_PasteRespectsExistingLength(t *testing.T) {
 	}
 }
 
+// RGT-540 moved "clear screen & quit" from P (now the freeze) to X.
 func TestPanicKeyIsClearScreenQuit(t *testing.T) {
 	m := New(&fakeClient{}, "default")
 	m, _ = step(m, loadedMsg{serverOK: true, auditValid: true})
@@ -94,7 +95,7 @@ func TestPanicKeyIsClearScreenQuit(t *testing.T) {
 	if strings.Contains(strings.ToLower(footer), "lock") {
 		t.Errorf("footer still claims a lock:\n%s", footer)
 	}
-	if !strings.Contains(footer, "[P] clear screen & quit") {
+	if !strings.Contains(footer, "[X] clear screen & quit") {
 		t.Errorf("footer lacks the renamed P key:\n%s", footer)
 	}
 
@@ -107,12 +108,12 @@ func TestPanicKeyIsClearScreenQuit(t *testing.T) {
 		t.Errorf("help lacks the renamed P key:\n%s", help)
 	}
 
-	// P still quits, but the status no longer claims the vault is locked.
+	// X quits, and the status does not claim the vault is locked.
 	d := New(&fakeClient{}, "default")
 	d, _ = step(d, loadedMsg{serverOK: true, auditValid: true})
-	d, cmd := step(d, key("P"))
+	d, cmd := step(d, key("X"))
 	if cmd == nil {
-		t.Fatal("P did not quit")
+		t.Fatal("X did not quit")
 	}
 	if strings.Contains(strings.ToLower(d.status), "lock") {
 		t.Errorf("status = %q, still claims a lock", d.status)

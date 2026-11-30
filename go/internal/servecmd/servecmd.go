@@ -55,6 +55,13 @@
 //	                                      version (2 = HMAC, 3 = Ed25519)
 //	--allow-private-network               built-in HTTP actions may reach private
 //	                                      addresses (SSRF risk)
+//	--freeze-file / RGT_VAULT_FREEZE_FILE kill switch (RGT-540): while this file exists
+//	                                      every vault operation and agent call is
+//	                                      refused (503 VaultFrozen) and pending
+//	                                      approvals are denied. SIGUSR1 also freezes,
+//	                                      SIGUSR2 unfreezes (Unix), but never while the
+//	                                      file still exists
+//	--hook / RGT_VAULT_HOOK               vault hook: off (default) or log
 //	CORS_ALLOWED_ORIGINS                  comma-separated exact origins; unset = no CORS
 //	RGT_VAULT_MAX_BODY_BYTES              request body limit, default 1 MiB
 //
@@ -147,6 +154,9 @@ type Env struct {
 	// Ready, if set, is called with the bound address once the listener is
 	// up (tests).
 	Ready func(addr string)
+	// FreezePoll overrides how often the freeze file is polled for a
+	// transition (tests; zero = server.DefaultFreezePoll).
+	FreezePoll time.Duration
 }
 
 func (e Env) getenv(k string) string {
@@ -273,6 +283,10 @@ type Flags struct {
 	// Destinations is the destination allow-list mode (RGT-523): enforce
 	// (default) or warn (temporary migration switch).
 	Destinations string
+	// FreezeFile is the kill switch file (RGT-540).
+	FreezeFile string
+	// Hook is the vault hook mode: off (default) or log (RGT-540).
+	Hook string
 
 	// RequireApprovalFor lists mutating operations (set, rotate, revoke,
 	// all) that also wait for operator approval (batch H2; default none).
@@ -311,6 +325,8 @@ type config struct {
 	harnessPubKeyFiles  []string
 	allowPrivateNetwork bool
 	destinations        actions.DestinationMode
+	freezeFile          string
+	hookMode            string
 
 	gatedOps           []approval.GatedOp
 	securityWebhook    string
@@ -385,6 +401,11 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 		return config{}, err
 	}
 	cfg.gatedOps = gated
+	cfg.freezeFile = firstNonEmpty(f.FreezeFile, getenv("RGT_VAULT_FREEZE_FILE"))
+	cfg.hookMode = firstNonEmpty(f.Hook, getenv("RGT_VAULT_HOOK"), "off")
+	if cfg.hookMode != "off" && cfg.hookMode != "log" {
+		return config{}, fmt.Errorf("invalid --hook %q: use 'off' or 'log'", cfg.hookMode)
+	}
 	if cfg.destinations, err = actions.ParseDestinationMode(firstNonEmpty(f.Destinations, getenv("RGT_VAULT_DESTINATIONS"))); err != nil {
 		return config{}, err
 	}
@@ -528,6 +549,8 @@ func NewCommand(env Env, vf *VaultFlags) *cobra.Command {
 	fs.StringVar(&f.HarnessKeyFile, "harness-key-file", "", "HMAC key for v2 capability tokens (env RGT_VAULT_HARNESS_KEY_FILE)")
 	fs.StringArrayVar(&f.HarnessPubKeyFiles, "harness-pubkey-file", nil, "Ed25519 public key (PEM PUBLIC KEY) trusted for v3 capability tokens; repeat for several issuers or a rotation (env RGT_VAULT_HARNESS_PUBKEY_FILE, paths separated by the OS path-list separator). The server never holds the private key")
 	fs.BoolVar(&f.AllowPrivateNetwork, "allow-private-network", false, "let built-in HTTP actions reach loopback/private addresses (SSRF risk)")
+	fs.StringVar(&f.FreezeFile, "freeze-file", "", "kill switch: while this file exists every vault operation and agent call is refused (503 VaultFrozen) and pending approvals are denied; SIGUSR1 also freezes and SIGUSR2 unfreezes (Unix), but never while the file exists (env RGT_VAULT_FREEZE_FILE)")
+	fs.StringVar(&f.Hook, "hook", "", "vault hook consulted before every sensitive operation: off (default) or log (records each consultation in memory, allows) (env RGT_VAULT_HOOK)")
 	fs.StringVar(&f.Destinations, "destinations", "enforce", "destination allow-list mode: enforce, or warn (TEMPORARY, removed in the next release: secrets with no destinations: entry are sent to any host, logged and audited; secrets with an entry stay enforced) (env RGT_VAULT_DESTINATIONS)")
 	return cmd
 }
@@ -779,6 +802,10 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		AllowPrivateNetwork: cfg.allowPrivateNetwork,
 		Destinations:        cfg.destinations,
 		KDFParams:           env.KDFParams,
+		HookMode:            cfg.hookMode,
+		FreezeFile:          cfg.freezeFile,
+		FreezePoll:          env.FreezePoll,
+		Logf:                logger.Printf,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to open vault: %w", WithKeyringRemedy(err))
@@ -802,6 +829,19 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	for _, w := range stack.DestinationWarnings {
 		logger.Printf("WARNING: %s", handlers.LogSafe(w))
 	}
+	for _, w := range stack.PolicyWarnings {
+		logger.Printf("WARNING: %s", handlers.LogSafe(w))
+	}
+	// RGT-540: SIGUSR1 freezes, SIGUSR2 unfreezes (no-op without POSIX
+	// signals). The freeze file always wins over SIGUSR2.
+	stopFreezeSig := hooks.InstallFreezeSignalHandler(stack.Freeze)
+	defer stopFreezeSig()
+	logger.Printf("Hook: %s", stack.Hook.ID())
+	if ff := stack.Freeze.FreezeFile(); ff != "" {
+		logger.Printf("Kill switch: create %s to freeze the vault (SIGUSR1/SIGUSR2 on Unix too)", handlers.LogSafe(ff))
+	} else {
+		logger.Printf("Kill switch: no --freeze-file; SIGUSR1 freezes and SIGUSR2 unfreezes (Unix only)")
+	}
 	if stack.TokenFormats == "" {
 		logger.Printf("No --harness-key-file or --harness-pubkey-file: /v1/capabilities/execute fails closed")
 	} else {
@@ -821,6 +861,7 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		Capabilities:           stack.Capabilities,
 		AllowedOrigins:         cfg.origins,
 		MaxBodyBytes:           cfg.maxBody,
+		Freeze:                 stack.Freeze,
 	})
 	if err != nil {
 		return err

@@ -18,6 +18,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/capabilities"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/honeycap"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
@@ -119,7 +120,24 @@ type StackOptions struct {
 
 	// KDFParams for a NEW keychain (tests only; zero = Python's defaults).
 	KDFParams kdf.Params
+
+	// HookMode is the vault hook consulted before every sensitive
+	// operation: "off" (the default, "") or "log" (serve --hook, RGT-540).
+	HookMode string
+	// FreezeFile is the kill switch file (serve --freeze-file, RGT-540):
+	// while it exists every vault operation and agent call is refused.
+	// Empty means no file (the SIGUSR1 freeze still works).
+	FreezeFile string
+	// FreezePoll is how often the freeze file is checked for a transition
+	// (audit row, security event, pending approvals denied); zero means
+	// DefaultFreezePoll. Requests check the file themselves.
+	FreezePoll time.Duration
+	// Logf receives the freeze transitions and refusals (nil = log.Printf).
+	Logf func(format string, args ...any)
 }
+
+// HookModes are the values StackOptions.HookMode accepts.
+var HookModes = []string{"off", "log"}
 
 // Stack is an open vault and everything the server needs around it.
 type Stack struct {
@@ -141,10 +159,20 @@ type Stack struct {
 	// allow-list (mode, gaps per namespace, entries naming no stored
 	// secret). They name namespaces only. serve logs each as a WARNING.
 	DestinationWarnings []string
+	// PolicyWarnings are start-up lines about policy keys the Go server
+	// ignores (the per-rule "ttl"). serve logs each as a WARNING.
+	PolicyWarnings []string
+	// Hook is the vault hook (StackOptions.HookMode).
+	Hook hooks.Hook
+	// Freeze is the kill switch (never nil): HTTP gate, signals, status.
+	Freeze *FreezeController
 }
 
-// Close closes the vault.
-func (s *Stack) Close() error { return s.Vault.Close() }
+// Close stops the freeze controller and closes the vault.
+func (s *Stack) Close() error {
+	s.Freeze.Close()
+	return s.Vault.Close()
+}
 
 // ExpandHome expands a leading "~/" (or a bare "~") to the home directory.
 func ExpandHome(p string) (string, error) {
@@ -340,6 +368,13 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 		return nil, err
 	}
 
+	// RGT-540: the hook carries the kill switch (freeze file + in-memory
+	// freeze); the vault denies every hooked operation while it is frozen.
+	hook, err := newHook(o)
+	if err != nil {
+		return nil, err
+	}
+
 	// RGT-523: the destination allow-list, built from the SAME policy text
 	// the vault gets. With no policy or no "destinations:" section it is
 	// empty and every HTTP action is refused (NO_LIST). The audit callback
@@ -397,9 +432,13 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 		HoneyCapabilities: honey,
 		RateLimit:         o.RateLimit,
 		RateWindow:        o.RateWindow,
+		Hook:              hook,
 	}
 	if broker != nil && o.RequireApproval {
-		cfg.Approval = broker // reads; --require-approval-for alone gates only the listed operations
+		// Reads; --require-approval-for alone gates only the listed
+		// operations. Wrapped so a frozen vault never parks a request and
+		// an approval that races the freeze is overridden (RGT-540).
+		cfg.Approval = frozenGate{inner: broker, frozen: hook.Frozen}
 	}
 	v, err := vault.Open(ctx, cfg)
 	if err != nil {
@@ -415,9 +454,52 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 	for _, s := range stored {
 		refs = append(refs, actions.SecretRef{Namespace: s.Namespace, Name: s.Name})
 	}
+	freeze := newFreezeController(hook, v, broker, alerts, o.FreezePoll)
+	if o.Logf != nil {
+		freeze.logf = o.Logf
+	}
+	freeze.start(ctx)
 	return &Stack{Vault: v, Broker: broker, GatedOps: o.RequireApprovalFor, Notifier: o.Notifier,
 		Actions: acts, Capabilities: caps, DBPath: dbPath,
-		DestinationMode: dest.Mode(), DestinationWarnings: dest.StartupWarnings(refs), TokenFormats: tokenFormats}, nil
+		DestinationMode: dest.Mode(), DestinationWarnings: dest.StartupWarnings(refs), TokenFormats: tokenFormats,
+		PolicyWarnings: policyWarnings(v), Hook: hook, Freeze: freeze}, nil
+}
+
+// newHook builds the vault hook of o (off or log) with the freeze file.
+func newHook(o StackOptions) (hooks.Hook, error) {
+	switch o.HookMode {
+	case "", "off", "log":
+	default:
+		return nil, fmt.Errorf("unknown hook mode %q: use 'off' or 'log'", o.HookMode)
+	}
+	freezeFile := ""
+	if o.FreezeFile != "" {
+		p, err := ExpandHome(o.FreezeFile)
+		if err != nil {
+			return nil, err
+		}
+		if freezeFile, err = filepath.Abs(p); err != nil {
+			return nil, fmt.Errorf("freeze file: %w", err)
+		}
+	}
+	return hooks.FromConfig(hooks.Config{Mode: o.HookMode, FreezeFile: freezeFile})
+}
+
+// policyWarnings names policy keys the Go server parses but does not apply.
+// A per-rule "ttl" (Python's lease lifetime) is one: Go leases are handed
+// out per request and never cached, so there is nothing for it to bound.
+func policyWarnings(v *vault.Vault) []string {
+	n := 0
+	for _, r := range v.Policy().Rules() {
+		if _, ok := r.Get("ttl"); ok {
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("the policy sets \"ttl\" on %d rule(s): ttl is ignored by the Go server "+
+		"(there are no time-bound leases; each lease is one request). Remove the key", n)}
 }
 
 // maxTOTPSecretFile bounds what is read from the TOTP secret file.

@@ -381,7 +381,8 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runStatus(base, tr, stdout)
+			// The operator token (if any) also shows the kill switch state.
+			return runStatusToken(base, tr, stdout, resolveToken(token, operatorCmd))
 		},
 	}
 	statusCmd.Flags().BoolVar(&statusOffline, "offline", false, "summarise the database file directly (read-only)")

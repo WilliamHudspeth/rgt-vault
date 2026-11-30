@@ -186,8 +186,12 @@ KDF chain and its un-prepended nonce, the audit hash input (including Python's `
   vault first. The TPM provider is verified against a software TPM in CI, not on real hardware.
 * The audit chain does not cover `agent_id` (same as Python), and rows imported from other tools that stored NULL
   `details` verify only the way Python verifies them.
-* Python features that were library-only (hooks configuration, webhook/2FA hooks, the freeze watcher) are not wired
-  into the Go CLI by this migration.
+* Of Python's library-only hook features, the Go `serve` wires the freeze (kill switch: `--freeze-file`, SIGUSR1 /
+  SIGUSR2) and the `off` / `log` hooks (`--hook`); see [Security model](../concepts/security-model.md#kill-switch-freeze).
+  The webhook and 2FA hooks are not wired into the Go CLI.
+* A policy rule's `ttl` key (Python's lease lifetime) is still parsed, so Python policy files keep loading, but the Go
+  server ignores it: there are no time-bound leases (each lease serves one request). `serve` logs a warning when the
+  policy sets `ttl`; remove the key.
 
 ## What is verified
 
