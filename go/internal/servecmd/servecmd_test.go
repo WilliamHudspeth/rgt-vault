@@ -684,3 +684,34 @@ func hasArg(args []string, a string) bool {
 	}
 	return false
 }
+
+// RGT-519: --harness-pubkey-file is repeatable; the environment variable is
+// a path list; flags win over the environment.
+func TestHarnessPubKeyFiles(t *testing.T) {
+	sep := string(os.PathListSeparator)
+	if got := pubKeyFiles(nil, "/a.pub"+sep+sep+"/b.pub"); strings.Join(got, ",") != "/a.pub,/b.pub" {
+		t.Errorf("env list = %v", got)
+	}
+	if got := pubKeyFiles([]string{"/f.pub", ""}, "/a.pub"); strings.Join(got, ",") != "/f.pub" {
+		t.Errorf("flag over env = %v", got)
+	}
+	if got := pubKeyFiles(nil, ""); got != nil {
+		t.Errorf("none = %v", got)
+	}
+	cmd := NewCommand(Env{}, nil)
+	if err := cmd.ParseFlags([]string{"--harness-pubkey-file", "/x,y.pub", "--harness-pubkey-file", "/z.pub"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := cmd.Flags().GetStringArray("harness-pubkey-file")
+	if strings.Join(got, "|") != "/x,y.pub|/z.pub" {
+		t.Errorf("repeated flag (commas kept) = %v", got)
+	}
+	cfg, err := parse(flagsOf(func(f *Flags) { f.HarnessPubKeyFiles = []string{"/f.pub"} }), env(map[string]string{"RGT_VAULT_HARNESS_PUBKEY_FILE": "/e.pub"}))
+	if err != nil || strings.Join(cfg.harnessPubKeyFiles, ",") != "/f.pub" {
+		t.Fatalf("parse: %v %v", cfg.harnessPubKeyFiles, err)
+	}
+	cfg, err = parse(flagsOf(func(*Flags) {}), env(map[string]string{"RGT_VAULT_HARNESS_PUBKEY_FILE": "/e.pub"}))
+	if err != nil || strings.Join(cfg.harnessPubKeyFiles, ",") != "/e.pub" {
+		t.Fatalf("parse env: %v %v", cfg.harnessPubKeyFiles, err)
+	}
+}
