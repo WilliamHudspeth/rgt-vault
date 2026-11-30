@@ -216,3 +216,106 @@ func TestServe_QuickCallAnsweredAfterEOF(t *testing.T) {
 		t.Fatalf("out = %q", out.String())
 	}
 }
+
+const quickCall = `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_secrets","arguments":{"namespace":"n"}}}`
+
+func quickServer(t *testing.T) *Server {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"namespace":"n","secrets":[]}`)
+	}))
+	t.Cleanup(ts.Close)
+	s := NewServer(ts.URL, "tok")
+	s.SetLogger(log.New(io.Discard, "", 0))
+	return s
+}
+
+// A finished call releases its slot and its id: more than maxInFlightCalls
+// sequential calls work and an id can be reused once its call is done.
+func TestServe_SlotsAndIDsAreReleased(t *testing.T) {
+	c := startServe(t, quickServer(t))
+	for i := 0; i < 3*maxInFlightCalls; i++ {
+		id := i%2 + 1 // ids 1 and 2 are reused over and over
+		c.send(t, quickCall, id)
+		l := c.next(t, 3*time.Second)
+		if !strings.Contains(l, fmt.Sprintf(`"id":%d,`, id)) || !strings.Contains(l, `"isError":false`) {
+			t.Fatalf("call %d: %s", i, l)
+		}
+	}
+}
+
+// Many callers write responses at once: every line arrives whole.
+func TestSession_WritesAreSerialised(t *testing.T) {
+	var buf lockFreeBuf
+	ss := &session{s: NewServer("http://x", "t"), out: &buf, failed: make(chan struct{})}
+	const writers, each = 32, 50
+	done := make(chan struct{})
+	for w := 0; w < writers; w++ {
+		go func(w int) {
+			for i := 0; i < each; i++ {
+				ss.write(callResult(json.RawMessage(fmt.Sprint(w*1000+i)), strings.Repeat("x", 200), false))
+			}
+			done <- struct{}{}
+		}(w)
+	}
+	for w := 0; w < writers; w++ {
+		<-done
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != writers*each {
+		t.Fatalf("%d lines, want %d", len(lines), writers*each)
+	}
+	for _, l := range lines {
+		var v map[string]any
+		if json.Unmarshal([]byte(l), &v) != nil {
+			t.Fatalf("interleaved line: %q", l)
+		}
+	}
+}
+
+// lockFreeBuf is a strings.Builder: it is NOT safe for concurrent use, so
+// the test passes only when session.write really serialises.
+type lockFreeBuf struct{ strings.Builder }
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// A broken stdout with stdin still open must end Serve at once.
+func TestServe_BrokenOutputReturnsWithoutInput(t *testing.T) {
+	pb := newPendingBackend(t)
+	inR, inW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close() })
+	done := make(chan error, 1)
+	go func() { done <- pendingServer(pb).Serve(inR, brokenWriter{}) }()
+	fmt.Fprintln(inW, `{"jsonrpc":"2.0","id":1,"method":"ping"}`) // the answer cannot be written
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Serve returned nil after a write error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve hangs on a broken stdout while stdin is open")
+	}
+}
+
+type panicTransport struct{}
+
+func (panicTransport) RoundTrip(*http.Request) (*http.Response, error) { panic("boom") }
+
+// A panic in a tool call gives an internal error, keeps the process and frees the slot.
+func TestServe_PanicInACallIsContained(t *testing.T) {
+	s := quickServer(t)
+	s.SetTransport(panicTransport{})
+	c := startServe(t, s)
+	for i := 1; i <= 2*maxInFlightCalls; i++ { // would exhaust the slots if they leaked
+		c.send(t, quickCall, i)
+		l := c.next(t, 3*time.Second)
+		if !strings.Contains(l, `"code":-32603`) || strings.Contains(l, "boom") {
+			t.Fatalf("call %d: %s", i, l)
+		}
+	}
+	c.send(t, `{"jsonrpc":"2.0","id":99,"method":"ping"}`)
+	if l := c.next(t, 2*time.Second); !strings.Contains(l, `"id":99`) {
+		t.Fatalf("ping = %s", l)
+	}
+}

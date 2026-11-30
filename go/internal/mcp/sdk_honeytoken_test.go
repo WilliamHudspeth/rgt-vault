@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -21,15 +22,16 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 )
 
+// Only "bot" in "prod" is allowed: "secret-ns" is a denied namespace.
 const honeyPolicy = `rules:
   - effect: allow
-    agent: "*"
-    namespace: "*"
+    agent: bot
+    namespace: prod
     purpose: "*"
     action: "*"
 `
 
-func TestSDKClient_HoneytokenLooksLikeAnOrdinaryDenial(t *testing.T) {
+func TestSDKClient_HoneytokenIsIndistinguishableFromADenial(t *testing.T) {
 	dir := t.TempDir()
 	policy := filepath.Join(dir, "policy.yaml")
 	if err := os.WriteFile(policy, []byte(honeyPolicy), 0o600); err != nil {
@@ -49,8 +51,10 @@ func TestSDKClient_HoneytokenLooksLikeAnOrdinaryDenial(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	if err := st.AddHoneytoken(context.Background(), "prod", "AWS_ROOT_KEY"); err != nil {
-		t.Fatal(err)
+	for _, h := range [][2]string{{"prod", "AWS_ROOT_KEY"}, {"secret-ns", "HONEY2"}} {
+		if err := st.AddHoneytoken(context.Background(), h[0], h[1]); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	tokens := auth.OpenStore(filepath.Join(dir, "tokens.json"))
@@ -69,23 +73,42 @@ func TestSDKClient_HoneytokenLooksLikeAnOrdinaryDenial(t *testing.T) {
 	s := rgtmcp.NewServer(srv.URL, tok)
 	s.SetLogger(log.New(io.MultiWriter(logs), "", 0))
 	cs, ctx := sdkSession(t, s)
-	key := map[string]any{"namespace": "prod", "name": "AWS_ROOT_KEY"}
-	exec := map[string]any{"namespace": "prod", "name": "AWS_ROOT_KEY", "action": "echo"}
-
-	for tool, args := range map[string]map[string]any{"lease_secret": key, "execute_secret": exec} {
-		txt, isErr := callTool(t, cs, ctx, tool, args)
-		if !isErr {
-			t.Fatalf("%s on a honeytoken succeeded: %q", tool, txt)
-		}
-		if strings.Contains(txt, "AWS_ROOT_KEY") || strings.Contains(strings.ToLower(txt), "honeytoken") {
-			t.Errorf("%s: the honeytoken is identifiable: %q", tool, txt)
-		}
-		if !strings.HasPrefix(txt, "PolicyDeniedError: access denied (HTTP 403, incident ") {
-			t.Errorf("%s: not shaped like an ordinary denial: %q", tool, txt)
+	incident := regexp.MustCompile(`incident [0-9a-f]+`)
+	// (honeytoken in an allowed namespace), (honeytoken in a denied
+	// namespace) and (a real policy denial) must read the same, byte for
+	// byte except the incident id, for both tools.
+	targets := []struct{ label, ns, name string }{
+		{"decoy, allowed namespace", "prod", "AWS_ROOT_KEY"},
+		{"decoy, denied namespace", "secret-ns", "HONEY2"},
+		{"real denial", "secret-ns", "REAL"},
+	}
+	for _, tool := range []string{"lease_secret", "execute_secret"} {
+		var first string
+		for _, tg := range targets {
+			args := map[string]any{"namespace": tg.ns, "name": tg.name}
+			if tool == "execute_secret" {
+				args["action"] = "echo"
+			}
+			txt, isErr := callTool(t, cs, ctx, tool, args)
+			if !isErr {
+				t.Fatalf("%s/%s succeeded: %q", tool, tg.label, txt)
+			}
+			if strings.Contains(txt, tg.name) || strings.Contains(strings.ToLower(txt), "honeytoken") {
+				t.Errorf("%s/%s: identifiable: %q", tool, tg.label, txt)
+			}
+			norm := incident.ReplaceAllString(txt, "incident X")
+			if norm != "PolicyDeniedError: access denied (HTTP 403, incident X)" {
+				t.Errorf("%s/%s: unexpected text %q", tool, tg.label, txt)
+			}
+			if first == "" {
+				first = norm
+			} else if norm != first {
+				t.Errorf("%s/%s differs from the first target: %q vs %q", tool, tg.label, norm, first)
+			}
 		}
 	}
 	// The operator's log keeps the real reason.
-	if !strings.Contains(logs.String(), "Honeytoken access detected") {
+	if !strings.Contains(logs.String(), "Honeytoken access detected") || !strings.Contains(logs.String(), "denied read access") {
 		t.Errorf("operator log lacks the real detail: %q", logs.String())
 	}
 }

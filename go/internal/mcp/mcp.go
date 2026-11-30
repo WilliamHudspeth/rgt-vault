@@ -156,8 +156,9 @@ type session struct {
 	ctx context.Context
 	wg  sync.WaitGroup
 
-	wmu  sync.Mutex // serialises writes to out
-	werr error      // first write error
+	wmu    sync.Mutex    // serialises writes to out
+	werr   error         // first write error
+	failed chan struct{} // closed on the first write error
 
 	mu       sync.Mutex
 	inflight map[string]*inflightCall
@@ -174,7 +175,9 @@ func (ss *session) write(resp *rpcResponse) {
 	if ss.werr != nil {
 		return
 	}
-	ss.werr = ss.s.writeResponse(ss.out, resp)
+	if ss.werr = ss.s.writeResponse(ss.out, resp); ss.werr != nil {
+		close(ss.failed)
+	}
 }
 
 func (ss *session) writeErr() error {
@@ -224,7 +227,18 @@ func (ss *session) startCall(req rpcRequest) {
 	go func() {
 		defer ss.wg.Done()
 		defer cancel()
-		resp := ss.s.handleCtx(ctx, req)
+		var resp *rpcResponse
+		func() {
+			// A panic in a handler must neither kill the process nor leak
+			// the slot: the caller gets an internal error.
+			defer func() {
+				if r := recover(); r != nil {
+					ss.s.logf("%s: panic in tools/call: %v", key, r)
+					resp = &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32603, Message: "internal error"}}
+				}
+			}()
+			resp = ss.s.handleCtx(ctx, req)
+		}()
 		ss.mu.Lock()
 		delete(ss.inflight, key)
 		skip := c.cancelled || ss.ctx.Err() != nil && ctx.Err() != nil
@@ -244,13 +258,41 @@ func (ss *session) startCall(req rpcRequest) {
 func (s *Server) Serve(in io.Reader, out io.Writer) error {
 	ctx, cancelAll := context.WithCancel(context.Background())
 	defer cancelAll()
-	ss := &session{s: s, out: out, ctx: ctx, inflight: map[string]*inflightCall{}}
+	ss := &session{s: s, out: out, ctx: ctx, inflight: map[string]*inflightCall{}, failed: make(chan struct{})}
 
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
-	for scanner.Scan() && ss.writeErr() == nil {
-		line := scanner.Text()
+	// The reader runs on its own goroutine so that a broken output (the
+	// client is gone but stdin is still open) is noticed without waiting for
+	// the next input line. It ends when in does.
+	lines := make(chan string)
+	var scanErr error
+	go func() {
+		defer close(lines)
+		for scanner.Scan() {
+			select {
+			case lines <- scanner.Text():
+			case <-ss.failed:
+				return
+			}
+		}
+		scanErr = scanner.Err()
+	}()
+
+serve:
+	for {
+		var line string
+		select {
+		case l, ok := <-lines:
+			if !ok {
+				break serve
+			}
+			line = l
+		case <-ss.failed:
+			cancelAll()
+			break serve
+		}
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -278,7 +320,6 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 			ss.write(resp)
 		}
 	}
-	scanErr := scanner.Err()
 
 	// The client is gone (or the pipe broke): finish what is quick, cancel the rest.
 	done := make(chan struct{})
@@ -292,7 +333,12 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 	if err := ss.writeErr(); err != nil {
 		return err
 	}
-	return scanErr
+	select {
+	case <-lines: // drained: the reader has finished, scanErr is final
+		return scanErr
+	default:
+		return nil
+	}
 }
 
 // toolSpec is the single source of truth for a tool: tools/list publishes it
@@ -742,6 +788,18 @@ func (s *Server) backendError(tool string, resp *http.Response, body []byte, ext
 	return s.errorText(resp, body, extra...), true
 }
 
+// isAccessRefusal reports whether a backend answer refuses access to a secret
+// name: a 403 PermissionError (the vault's honeytoken refusal; its only other
+// source, rate limiting, is a 429, whatever the wording) or a 403 policy
+// denial of a read/write.
+func isAccessRefusal(status int, b apierr.Body) bool {
+	if status != http.StatusForbidden {
+		return false
+	}
+	return b.Error == "PermissionError" ||
+		(b.Error == "PolicyDeniedError" && policyDenialDetail.MatchString(b.Detail))
+}
+
 // errorText renders the model-facing text of a refused call:
 //
 //	<error class>: <detail> (HTTP <code>, incident <id>)
@@ -765,10 +823,12 @@ func (s *Server) errorText(resp *http.Response, body []byte, extra ...string) st
 	}
 	detail := b.Detail
 	switch {
-	case resp.StatusCode == http.StatusForbidden && b.Error == "PermissionError" && honeytokenDetail.MatchString(detail):
-		// A decoy name must look like any other refusal: the model must not
-		// learn which names are honeytokens (the operator's log keeps the
-		// real body).
+	case isAccessRefusal(resp.StatusCode, b):
+		// Every refusal of a name looks the same to the model: a policy
+		// denial, a denied namespace and a honeytoken (a decoy) must not be
+		// told apart, and none may name the secret (the operator's log keeps
+		// the real body). A name that does not exist stays "not found": the
+		// server's existing behaviour.
 		class, detail = "PolicyDeniedError", "access denied"
 	case resp.StatusCode == http.StatusForbidden && b.Error == "PolicyDeniedError" && approvalTimeoutDetail.MatchString(detail):
 		class = "approval timed out"
@@ -790,7 +850,7 @@ func (s *Server) errorText(resp *http.Response, body []byte, extra ...string) st
 }
 
 var (
-	honeytokenDetail      = regexp.MustCompile(`^Honeytoken access detected\b`)
+	policyDenialDetail    = regexp.MustCompile(`^Agent '.*' denied (read|write) access to `)
 	approvalTimeoutDetail = regexp.MustCompile(`approval denied for [^\n]*: approval timed out after \d+s$`)
 	registeredList        = regexp.MustCompile(`\.?\s*Registered:.*$`)
 )

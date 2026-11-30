@@ -79,7 +79,7 @@ func TestSDKClient_RefusalsCarryTheReason(t *testing.T) {
 
 	t.Run("policy denial", func(t *testing.T) {
 		txt, isErr := callTool(t, cs, ctx, "execute_secret", map[string]any{"namespace": "other-ns", "name": "k", "action": "echo"})
-		if !isErr || !strings.HasPrefix(txt, "PolicyDeniedError: ") || !strings.Contains(txt, "bot") || !strings.Contains(txt, "(HTTP 403, incident ") {
+		if !isErr || !strings.HasPrefix(txt, "PolicyDeniedError: access denied (HTTP 403, incident ") {
 			t.Fatalf("got (%q, %v)", txt, isErr)
 		}
 		if strings.Contains(txt, "backend error") {

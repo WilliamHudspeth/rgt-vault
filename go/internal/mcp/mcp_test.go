@@ -874,7 +874,18 @@ func TestErrorText_Rules(t *testing.T) {
 		// MED-1: a honeytoken refusal looks like an ordinary denial and never names the secret.
 		{"honeytoken", text(403, "403 Forbidden", `{"error":"PermissionError","detail":"Honeytoken access detected: prod/AWS_ROOT_KEY","incident_id":"i9"}`),
 			"PolicyDeniedError: access denied (HTTP 403, incident i9)"},
-		// ...but only for that class and status (a 500 or another class is relayed as is).
+		{"honeytoken, reworded", text(403, "403 Forbidden", `{"error":"PermissionError","detail":"something else entirely about prod/X","incident_id":"i9"}`),
+			"PolicyDeniedError: access denied (HTTP 403, incident i9)"},
+		{"real policy denial", text(403, "403 Forbidden", `{"error":"PolicyDeniedError","detail":"Agent 'bot' denied read access to 'REAL' (secret-ns/cli get)","incident_id":"i9"}`),
+			"PolicyDeniedError: access denied (HTTP 403, incident i9)"},
+		{"real policy denial (write)", text(403, "403 Forbidden", `{"error":"PolicyDeniedError","detail":"Agent 'b' denied write access to 'R' (n/p)","incident_id":"i9"}`),
+			"PolicyDeniedError: access denied (HTTP 403, incident i9)"},
+		// Boundaries: only a 403 is masked; a rate limit (429) and a 500 keep their text.
+		{"rate limit", text(429, "429 Too Many Requests", `{"error":"PermissionError","detail":"Rate limit exceeded for agent 'bot'"}`),
+			"PermissionError: Rate limit exceeded for agent 'bot' (HTTP 429)"},
+		{"500 PermissionError", text(500, "500 Internal Server Error", `{"error":"PermissionError","detail":"Honeytoken access detected: a/b"}`),
+			"PermissionError: Honeytoken access detected: a/b (HTTP 500)"},
+		// ...and only that class (another class is relayed as is).
 		{"honeytoken-looking other class", text(403, "403 Forbidden", `{"error":"Other","detail":"Honeytoken access detected: a/b"}`),
 			"Other: Honeytoken access detected: a/b (HTTP 403)"},
 		// LOW-1
