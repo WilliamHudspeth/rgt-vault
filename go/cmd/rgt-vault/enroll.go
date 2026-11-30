@@ -205,7 +205,9 @@ func runEnroll2FA(ctx context.Context, vf *servecmd.VaultFlags, out, account str
 		fmt.Fprintln(stdout, "The provisioning URI and secret were not printed because stdout is not a terminal;")
 		fmt.Fprintln(stdout, "re-run with --show-secret (and --force to replace this one), or read the file yourself.")
 	}
-	fmt.Fprintf(stdout, "\nStart the daemon with:  rgt-vault serve --require-approval --operator-token-file <operator token> --totp-secret-file %s\n", path)
+	// The default (per-agent token) server needs no operator token file: the
+	// operator approves with the operator token that init wrote.
+	fmt.Fprintf(stdout, "\nStart the daemon with:  %s\n", serveHint(vf, path))
 	return nil
 }
 
@@ -250,4 +252,44 @@ func auditTOTPReplace(ctx context.Context, vf *servecmd.VaultFlags, path, oldFin
 		return fmt.Errorf("refusing to replace %s: cannot record it in the audit log: %w", path, err)
 	}
 	return nil
+}
+
+// serveHint is a complete `serve` command line for a vault with approval 2FA:
+// the vault settings this command was given (provider, db), the policy (every
+// request is denied without one) and the quoted secret path.
+func serveHint(vf *servecmd.VaultFlags, totpPath string) string {
+	parts := []string{"rgt-vault", "serve"}
+	policy := "policy.yaml"
+	if r, err := vf.Resolve(os.Getenv); err == nil {
+		if r.Provider != "" && r.Provider != "keyring" {
+			parts = append(parts, "--provider", shellQuote(r.Provider))
+		}
+		if r.MasterKeyFile != "" {
+			parts = append(parts, "--master-key-file", shellQuote(r.MasterKeyFile))
+		}
+		if r.Policy != "" {
+			policy = r.Policy
+		}
+	}
+	if vf.DB != "" {
+		parts = append(parts, "--db", shellQuote(vf.DB))
+	}
+	parts = append(parts, "--policy", shellQuote(policy), "--require-approval", "--totp-secret-file", shellQuote(totpPath))
+	return strings.Join(parts, " ")
+}
+
+// shellQuote quotes s for a POSIX shell when it contains anything but plain
+// path characters.
+func shellQuote(s string) string {
+	safe := s != ""
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._-+:=@%,~", r) || (r == '\\' && os.PathSeparator == '\\')) {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

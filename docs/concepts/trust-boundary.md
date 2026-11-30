@@ -40,11 +40,22 @@ Run the vault as its own locked-down account. Then you can honestly say:
 
 The repo ships the pieces to do this on Linux:
 
-- `deploy/rgt-vault.service` — a hardened systemd unit that runs the daemon
-  as a dedicated `rgtvault` user with `ProtectSystem=strict`,
-  `NoNewPrivileges`, a private `/tmp`, and a single writable state dir.
+- `deploy/rgt-vault-go-file.service` (master key from an encrypted systemd
+  credential) and `deploy/rgt-vault-go.service` (master key sealed in the TPM)
+  — hardened systemd units that run the Go daemon as a dedicated `rgtvault`
+  user with `ProtectSystem=strict`, `NoNewPrivileges`, a private `/tmp`, and a
+  single writable state dir. (`deploy/rgt-vault.service` is the end-of-life
+  Python unit.)
 - `deploy/setup-daemon.sh` — creates the `rgtvault` account, locks the state
-  dir to `0700`, installs the app, and mints **two** tokens.
+  dir to `0700`, installs the binary and the policy, creates the vault with a
+  sealed master key, mints an **operator** and a first **agent** token and
+  installs the unit. `deploy/verify-linux-service.sh` runs it on a spare host
+  and checks the result.
+
+On Windows the equivalent is `rgt-vault serve` as a SYSTEM scheduled task with
+DPAPI, see [windows-service.md](../guides/windows-service.md); there the
+boundary holds only if the agent runs as a different account from the one that
+ran `init`.
 
 The agent's user account has no read access to `/var/lib/rgt-vault`. It holds
 only the **agent token** and talks to `http://127.0.0.1:8765`. The **operator

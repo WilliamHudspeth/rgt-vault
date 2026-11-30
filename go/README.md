@@ -25,25 +25,76 @@ approval with TOTP, capability tokens and the built-in actions. Data persists ac
 
 ## Quick start
 
+Build the binary, then paste these blocks, in order, into one bash or zsh session. They create a
+vault (the master key in a `0600` file, so this works headless), write a policy, start the server
+on `127.0.0.1:8765`, mint a token for an agent, store a secret and let the agent use it without ever
+seeing it. CI runs exactly these blocks (`scripts/quickstart-check.sh`), and requires them to be a
+verbatim part of the full [quickstart](../docs/getting-started/quickstart.md), which continues with
+HTTP actions and `destinations:`, `get`, approvals with TOTP, the audit log, backup, honeytokens and
+MCP. (A fuller rewrite of this README is tracked separately; the quickstart page is the reference.)
+
 ```bash
 cd go/
 go build -o rgt-vault ./cmd/rgt-vault
+export PATH="$PWD:$PATH"
+```
 
-./rgt-vault init                          # vault (+ master secret in the OS keyring), token store + operator token (0600)
+```bash quickstart
+export RGT_VAULT_PROVIDER=file
+mkdir -p ~/rgt-quickstart && cd ~/rgt-quickstart
+rgt-vault init
+```
+
+```bash quickstart
 cat > policy.yaml <<'YAML'
 rules:
   - effect: allow
     agent: "*"
-    namespace: "*"
+    namespace: demo
     purpose: "*"
     action: "*"
+destinations:
+  demo/GITHUB_TOKEN: [api.github.com]
 YAML
-./rgt-vault serve --policy policy.yaml &   # 127.0.0.1:8765; no --policy = every request denied
-
-echo "my-secret" | ./rgt-vault set api-key --namespace prod
-./rgt-vault get api-key --namespace prod
-./rgt-vault verify-audit
 ```
+
+```bash quickstart
+start_server() {
+  if rgt-vault status >/dev/null 2>&1; then
+    echo "something already answers on 127.0.0.1:8765: stop it, or see Troubleshooting" >&2
+    return 1
+  fi
+  rgt-vault serve --policy policy.yaml "$@" > serve.log 2>&1 &
+  SERVER_PID=$!
+  for _ in $(seq 50); do
+    kill -0 "$SERVER_PID" 2>/dev/null || { cat serve.log; echo "serve exited: see above" >&2; return 1; }
+    grep -q "Starting HTTP server" serve.log && return 0
+    sleep 0.2
+  done
+  echo "serve did not start within 10 s: see serve.log" >&2
+  return 1
+}
+start_server
+rgt-vault status
+```
+
+```bash quickstart
+rgt-vault token mint --agent coder --out "$HOME/coder.token"
+agent() { RGT_VAULT_TOKEN_FILE="$HOME/coder.token" rgt-vault "$@"; }
+```
+
+```bash quickstart
+printf '%s' 'ghp_EXAMPLE_not_a_real_token' | agent set GITHUB_TOKEN --namespace demo
+agent use GITHUB_TOKEN --namespace demo --action echo --purpose quickstart --param message=hello
+```
+
+```bash quickstart
+kill "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null || true
+```
+
+Agent commands (`set`, `list`, `use`, `get`, ...) need a token (`RGT_VAULT_TOKEN_FILE`, `--token`, or
+`--as-operator`); nothing picks one up silently, and `get` needs the `lease` scope as well. If something goes wrong (port 8765 taken, `init` refusing a group-writable home directory, ...) see the
+[Troubleshooting](../docs/getting-started/quickstart.md#troubleshooting) section of the quickstart.
 
 Every token belongs to one agent and carries scopes; mint one per agent with `rgt-vault token mint --agent NAME`
 (breaking change in batch H1: [`docs/guides/agent-identity-migration.md`](../docs/guides/agent-identity-migration.md)).

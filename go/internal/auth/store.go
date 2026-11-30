@@ -660,30 +660,15 @@ func lockFile(path string) (func(), error) {
 	}
 }
 
-// writeAtomic writes data to path through a 0600 temp file in the same
-// directory, fsynced, then renamed over path.
+// writeAtomic writes data to path through a private temp file in the same
+// directory (0600 on Unix; on Windows an owner+SYSTEM protected DACL, see
+// writeTempSecret), fsynced, then renamed over path.
 func writeAtomic(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tokens-*")
+	name, err := writeTempSecret(filepath.Dir(path), ".tokens-", data)
 	if err != nil {
 		return fmt.Errorf("writing token store: %w", err)
 	}
-	name := tmp.Name()
 	defer func() { _ = os.Remove(name) }() // no-op after the rename
-	if err := tmp.Chmod(0o600); err != nil && !errors.Is(err, errors.ErrUnsupported) {
-		_ = tmp.Close()
-		return fmt.Errorf("writing token store: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("writing token store: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("writing token store: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("writing token store: %w", err)
-	}
 	if err := retryTransient(func() error { return os.Rename(name, path) }); err != nil {
 		return fmt.Errorf("writing token store: %w", err)
 	}

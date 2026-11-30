@@ -1,0 +1,213 @@
+# Running rgt-vault at boot on Windows
+
+`rgt-vault serve` starts at boot as a **scheduled task** that runs as `SYSTEM`, with the master key sealed by
+**DPAPI** (`--provider platform`). This was run end to end on the lab's Windows 11 Pro 25H2 VM on 2026-11-30:
+the task started after a VM reboot, the server opened the vault, and a `use` call succeeded (evidence at the
+end).
+
+**Why a scheduled task and not `sc.exe create`.** `serve` is an ordinary console program. It does not answer the
+Windows service control manager (there is no service-handler code in the repository), so `sc.exe` cannot manage
+it. A wrapper such as NSSM or WinSW might work; it has not been tried and is not supported here.
+
+**Why DPAPI and not the keyring.** The default `keyring` provider uses Credential Manager, which needs an
+interactive logon session. A task at boot has none: the open fails with `A specified logon session does not
+exist` (error 1312). DPAPI works without a logon.
+
+**What DPAPI protects here.** `provider seal dpapi` seals the master secret with the *machine* scope, so the blob
+works for any account on this machine, `SYSTEM` included, and for nobody on another machine or a copied disk.
+It also means any local account that can **read the blob file** can unseal it. The ACLs below are therefore
+part of the protection, not decoration. Administrators and `SYSTEM` can always read it; that is the limit of
+this provider (see the threat model in [providers.md](providers.md#threat-model)).
+
+## Install
+
+Run PowerShell **as Administrator**. Paths are the defaults of the install script; use your own and pass them
+as parameters (the test run used a throw-away folder and port).
+
+**1. The binary and the state folder.** Put `rgt-vault.exe` in `C:\Program Files\rgt-vault\`, where only
+Administrators, SYSTEM and TrustedInstaller can write. This matters: the task runs the program as SYSTEM at every
+boot, so whoever can replace it gets SYSTEM. The install script refuses an exe (or a folder above it) that a
+non-administrator could change or rename. Then make the state folder, mark it as the vault's and lock it to
+`SYSTEM` and Administrators:
+
+```powershell
+$d = 'C:\ProgramData\rgt-vault'
+New-Item -ItemType Directory $d -ErrorAction Stop | Out-Null          # stops if it exists: see below
+New-Item -ItemType File "$d\.rgt-vault-state" -ErrorAction Stop | Out-Null   # the script refuses a folder without it
+icacls $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+```
+
+Do not reuse a folder that already exists unless you made it yourself from this elevated prompt: a standard user
+who created it **owns** it, and an owner can always rewrite its ACL, so no `icacls` command locks the owner out.
+The install script refuses a state folder (or anything in it) that is not owned by SYSTEM, Administrators or
+TrustedInstaller, that contains a link, or that is inside a user profile; it replaces the folder's ACL exactly
+(owner Administrators, no inheritance, SYSTEM and Administrators only, whatever explicit entries were there)
+and, if the folder does not exist, creates it and the marker for you.
+
+`*S-1-5-18` is `SYSTEM` and `*S-1-5-32-544` is Administrators (the SIDs work on every language of Windows).
+Without this step the folder inherits the parent's entries. On the test VM `C:\` gave `BUILTIN\Users` read
+access and `Authenticated Users` modify access, and a new folder under it inherited both.
+
+**2. Seal the master key.** `--generate` makes a new 32-byte key and never prints it:
+
+```powershell
+$S = 'C:\ProgramData\rgt-vault'
+$env:VAULT_DPAPI_BLOB = "$S\sealed.bin"
+& 'C:\Program Files\rgt-vault\rgt-vault.exe' provider seal dpapi --generate --out $env:VAULT_DPAPI_BLOB
+```
+
+The blob file is created with a protected ACL that grants only you and `SYSTEM`. Keep an offline backup of the
+vault *and* know that the blob only opens on this machine: if the machine is lost, so is the vault, unless you
+also keep the key some other way (see "Back up" below).
+
+**3. Policy and vault.** Write a policy (`policy.yaml`, see [policies.md](policies.md); without one every
+request is denied). Then:
+
+```powershell
+$x = 'C:\Program Files\rgt-vault\rgt-vault.exe'
+& $x --provider platform --db "$S\vault.db" --policy "$S\policy.yaml" init `
+    --token-store "$S\tokens.json" --operator-token-file "$S\operator.token"
+& $x --provider platform --db "$S\vault.db" --policy "$S\policy.yaml" token --store "$S\tokens.json" `
+    mint --agent myagent --out "$S\myagent.token"
+```
+
+`init` writes `tokens.json` (hashes only), `operator.token` and, with `--harness-key-file`, an HMAC key. Each of
+these, `token mint --out` and `enroll-2fa --out` is created with a **protected DACL: full control for the
+creating user and `SYSTEM`, nothing inherited, nobody else**. Give an agent its token by copying the file to
+the agent's account and granting that one account read access (`icacls file /grant 'DOMAIN\agent:R'`).
+
+**4. Register the task.** `deploy\windows\install-rgt-vault-task.ps1` does it (the system's execution policy
+blocks unsigned scripts by default; `-ExecutionPolicy Bypass` here affects only this one process):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\install-rgt-vault-task.ps1 -Start
+```
+
+It checks the exe, the policy file and the blob (a link, a foreign owner or a write entry for a non-administrator on
+the file, its folder or a folder above it stops it, with the reason and the safe default path; UNC paths are refused;
+`-SkipExeAclCheck` skips the exe check, prints a warning and is for throw-away machines only) and the state folder
+(see step 1), replaces the folder ACL exactly, then registers the task `rgt-vault`: trigger *at startup* (`-StartDelaySeconds N` delays
+it), account `SYSTEM`, restart on failure (60 times, a minute apart: a task that fails 60 times in a row stays
+stopped, so watch `serve.log`), no time limit, and the equivalent of
+
+```
+cmd /c set "VAULT_DPAPI_BLOB=C:\ProgramData\rgt-vault\sealed.bin"&& set APP_ENV=production&&
+    "C:\Program Files\rgt-vault\rgt-vault.exe" serve --provider platform --db ...\vault.db --policy ...\policy.yaml
+    --token-store ...\tokens.json --host 127.0.0.1 --port 8765 >> ...\serve.log 2>&1
+```
+
+The environment variable is set for that process only; no machine-wide variable is created. Extra `serve`
+flags (`--require-approval --totp-secret-file ...`, TLS) go in `-ExtraServeArgs`; each is quoted, and a path with
+`& | ^ % < >` or a quote is refused because the line passes through `cmd.exe`. `-Start` starts it now and waits
+for `/healthz`.
+
+**5. Use it.** From any account that holds a token:
+
+```powershell
+$env:RGT_VAULT_TOKEN_FILE = "$S\myagent.token"
+'a secret value' | & $x set DEMO --namespace demo --purpose setup
+& $x use DEMO --namespace demo --action echo --purpose check
+```
+
+## What `serve` does with the files
+
+At every start `serve` checks the token store (with `--legacy-shared-token`, also the legacy token files); `init`
+checks the operator token the same way when the file already exists. A file whose DACL is protected, has no
+inherited entry, is owned by the account running `serve`, `SYSTEM` or Administrators, and names only those three is
+left alone. Anything else (inherited entries, Users, Everyone, Authenticated Users, Guests, another account, a deny
+entry, an unprotected DACL, whatever the access) is replaced by a protected DACL. This is close to the rule the
+`secfile` reader applies to key files (current user, SYSTEM, Administrators), but not identical: `secfile` also
+tolerates deny and inherit-only entries, `serve` rewrites them, and a file owned by anyone else makes `serve`
+fail with a `takeown` hint, as `secfile` refuses it. The replacement depends on who runs `serve`:
+
+- an ordinary account: that account and `SYSTEM`;
+- `SYSTEM` (the scheduled task): `SYSTEM` and Administrators. The administrator who ran `init` keeps access
+  through the Administrators group, **from an elevated prompt**; a non-elevated shell no longer reads
+  `tokens.json` after the first start. (`operator.token` is not touched by `serve`; it keeps the DACL `init`
+  gave it.)
+
+`vault.db` and `keychain.json` are not secrets in themselves (the data is encrypted) and keep the state
+folder's ACL. That is why step 1 matters. `serve` does not touch `sealed.bin`, `operator.token`, the harness key
+or the TOTP secret; they keep the DACL they were created with.
+
+## Who can read what (the boundary)
+
+The account that ran steps 2 and 3 keeps **full control** of `sealed.bin`, `operator.token`, `harness.key`,
+`totp.secret` and the agent tokens it minted (they were created for that user and SYSTEM). Machine-scope DPAPI
+means anyone who reads `sealed.bin` can unseal it. So an agent that runs as that same account, or as any
+Administrator, is inside the boundary and can open the vault directly. For the boundary to mean anything:
+
+- run agents as **separate, non-administrator accounts**, and give each only its own token file
+  (`icacls file /grant 'DOMAIN\agent:R'`);
+- after setup, take your own account out of the files you do not need to read as that user. Run this from an
+  **elevated** prompt (verified on the lab VM on 2026-11-30):
+
+  ```powershell
+  $f = "$S\sealed.bin"
+  icacls $f /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' /remove:g (whoami)
+  icacls $f /setowner Administrators
+  ```
+
+  `(whoami)` is `DOMAIN\user` as Windows knows it; `$env:USERDOMAIN` can be wrong (it said `WORKGROUP` on the
+  lab VM, and `icacls /remove:g` then silently processed 0 files). `/grant:r` alone does **not** remove your own
+  entry, and as long as you own the file you can re-grant yourself, which is why `/setowner` is part of it.
+
+What this does and does not do. After those two commands a **non-elevated** process of the same user, such as an
+agent started from your normal prompt, cannot read the file, cannot `icacls /grant` itself back and cannot
+`/setowner` it (on the VM: `Access to the path … is denied`, `Failed processing 1 files`). Administrators and
+`SYSTEM` keep full control, so an elevated prompt reads it again. The installing account therefore stays inside the
+boundary whenever it is elevated, and any agent that runs as an administrator, elevated or able to elevate without
+a prompt, is inside it too. For a real boundary run agents as separate standard accounts.
+
+## Operate
+
+| Task | Command |
+|---|---|
+| Status | `Get-ScheduledTask rgt-vault \| Get-ScheduledTaskInfo` and `Invoke-RestMethod http://127.0.0.1:8765/healthz` |
+| Log | `Get-Content C:\ProgramData\rgt-vault\serve.log -Tail 30` (tokens are never logged) |
+| Restart | `Stop-ScheduledTask rgt-vault; Start-ScheduledTask rgt-vault` |
+| Remove | `install-rgt-vault-task.ps1 -Remove` (keeps the folder and the vault) |
+| Upgrade | stop the task, replace `rgt-vault.exe`, start the task |
+
+After a reboot the server needs a short while: in the test, the task started 11 s after boot and the server
+was listening about 50 s after boot, while the first start on a running machine took a few seconds. The cause
+was not investigated and is not claimed. To see where the time goes, compare the task's `LastRunTime`
+(`Get-ScheduledTaskInfo`), the process's `CreationDate` (`Get-CimInstance Win32_Process -Filter
+"Name='rgt-vault.exe'"`) and the timestamp of the `Starting HTTP server` line in `serve.log`; `-StartDelaySeconds`
+delays the whole task. A client that starts at boot should retry `/healthz`. `serve.log` is appended to and never
+rotated: stop the task, move the file, start the task.
+
+**Back up** `vault.db`, `keychain.json` and `sealed.bin` together. The blob only opens on this machine; to be
+able to restore on another machine, seal a copy of the key yourself beforehand
+(`provider seal file --generate` gives a key file you can store offline, then `provider seal dpapi
+--master-file`).
+
+## Evidence (lab VM `windows-pro`, Windows 11 Pro 25H2, user `tester`)
+
+Two runs on 2026-11-30, both with throw-away folders and port 18765 that were removed afterwards.
+
+**Run 1, files as created** (`init`, `token mint --out`, `enroll-2fa --out`, `provider seal dpapi`), from `icacls`:
+
+```
+sealed.bin      WINPRO\tester:(F)   NT AUTHORITY\SYSTEM:(F)
+tokens.json     WINPRO\tester:(F)   NT AUTHORITY\SYSTEM:(F)
+operator.token  WINPRO\tester:(F)   NT AUTHORITY\SYSTEM:(F)
+harness.key     WINPRO\tester:(F)   NT AUTHORITY\SYSTEM:(F)
+demo.token      WINPRO\tester:(F)   NT AUTHORITY\SYSTEM:(F)
+totp.secret     WINPRO\tester:(F)   NT AUTHORITY\SYSTEM:(F)
+```
+
+**Run 2, the script as it is now** (exe in `C:\Program Files\rgt541-test\`, state in
+`C:\ProgramData\rgt541-test\`):
+
+- The install script refused: an exe in a user-writable folder (`WINPRO\tester has FullControl`), a state folder
+  without `.rgt-vault-state`, and an extra argument containing `&`. It accepted the exe under `Program Files`.
+- After the task had run `serve` as `SYSTEM`: `tokens.json` was `SYSTEM:(F)`, `Administrators:(F)` (re-written, the
+  user's entry is gone); `operator.token`, `demo.token` and `sealed.bin` were unchanged (`tester:(F)`, `SYSTEM:(F)`).
+- Reboot: boot 06:57:29, task `Running` (last run 06:57:45, with `-StartDelaySeconds 5`), `rgt-vault.exe` ran as
+  `NT AUTHORITY\SYSTEM` from 06:58:06, `Starting HTTP server` at 06:58:14, `/healthz` `{"status":"ok"}`, and
+  `use DEMO_KEY --action echo` returned `"ok": true, "secret_len": 28`, `"leaked_secret": false`. The secret was
+  stored before the reboot, so the vault and the DPAPI blob survived it.
+
+The first run of the earlier version of the script (boot 06:24:37, listening about 50 s after boot) gave the same
+result.

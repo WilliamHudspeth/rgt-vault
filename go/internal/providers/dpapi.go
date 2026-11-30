@@ -7,7 +7,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
 // DefaultDPAPIBlobPath is the Windows default of python/providers/__init__.py.
@@ -86,7 +89,15 @@ func SealDPAPI(masterSecret []byte, outputPath string, entropy []byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create DPAPI blob directory: %w", err)
 	}
-	return writeFileAtomic(outputPath, []byte(base64.StdEncoding.EncodeToString(blob)), 0o600)
+	data := []byte(base64.StdEncoding.EncodeToString(blob))
+	if runtime.GOOS == "windows" {
+		// The blob is sealed with the MACHINE scope: any local user who can read
+		// it can unseal it. So its ACL is the protection, and a file made by
+		// os.CreateTemp would inherit the folder's (C:\ProgramData lets
+		// Users read it). secfile sets a protected owner+SYSTEM DACL (RGT-541).
+		return secfile.ReplaceSecret(outputPath, data)
+	}
+	return writeFileAtomic(outputPath, data, 0o600)
 }
 
 // writeFileAtomic writes data to a temp file beside path and renames it over

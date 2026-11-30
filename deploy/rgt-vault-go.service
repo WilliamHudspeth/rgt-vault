@@ -46,36 +46,20 @@ UMask=0077
 #               macOS the Keychain: `rgt-vault provider seal --help`.)
 #   --port      8765, Python's port (decision D6; the unit used 8080 before).
 # The TPM device is the one hole in PrivateDevices=true below: it is bound in
-# and allowed explicitly. NOT verified on real TPM hardware (no CI runner has
-# one): check `systemctl status` / the journal on the first start.
+# and allowed explicitly. Verified on real hardware: juzu (TPM 2.0, tpm2-tools
+# 5.6, systemd 255, Ubuntu 24.04), 2026-11-30, by deploy/verify-linux-service.sh
+# --variant tpm (start, /healthz, a `use` call, restart, teardown). No CI runner
+# has a TPM, so CI never runs it. deploy/setup-daemon.sh --variant tpm installs it.
 Environment=VAULT_TPM_PRIV=/var/lib/rgt-vault/sealed/master_secret.priv
 Environment=VAULT_TPM_PUB=/var/lib/rgt-vault/sealed/master_secret.pub
 SupplementaryGroups=tss
 BindPaths=-/dev/tpmrm0
 DeviceAllow=/dev/tpmrm0 rw
 
-# --- alternative: --provider file + an encrypted credential (RGT-522) -- #
-# No tpm2-tools and no keyring needed. The master key is a 32-byte key file,
-# sealed at rest with systemd-creds (to the TPM2 and/or the host key);
-# systemd decrypts it at start into a non-swappable ramfs that only the
-# service user can read ($CREDENTIALS_DIRECTORY/rgt-vault-master), and
-# `--provider file` reads it from there. A PLAIN key file (no credential) is
-# weaker than the TPM provider at rest: anyone who copies it together with
-# the vault opens the vault. See docs/guides/providers.md#systemd.
-# Provision ONCE (keep an offline backup of key.txt before shredding it):
-#   sudo -u rgtvault rgt-vault provider seal file --generate --out /var/lib/rgt-vault/key.txt
-#   sudo -u rgtvault rgt-vault --provider file --master-key-file /var/lib/rgt-vault/key.txt init \
-#        --db /var/lib/rgt-vault/vault.db --token-store /var/lib/rgt-vault/tokens.json \
-#        --operator-token-file /var/lib/rgt-vault/operator.token
-#   sudo mkdir -p /etc/credstore.encrypted
-#   sudo systemd-creds encrypt --with-key=tpm2 --name=rgt-vault-master \
-#        /var/lib/rgt-vault/key.txt /etc/credstore.encrypted/rgt-vault-master
-#   sudo shred -u /var/lib/rgt-vault/key.txt; sudo rm -f /var/lib/rgt-vault/key.txt.vault-id
-# then, instead of the TPM lines above (Environment=VAULT_TPM_*,
-# SupplementaryGroups=tss, BindPaths=, DeviceAllow=), use
-#   LoadCredentialEncrypted=rgt-vault-master:/etc/credstore.encrypted/rgt-vault-master
-# and `--provider file` in ExecStart. `rotate --target master` is refused for
-# a credential: re-seal a new key the same way and restart.
+# --- alternative: --provider file + an encrypted credential ------------ #
+# No tpm2-tools and no keyring needed: use deploy/rgt-vault-go-file.service
+# (`LoadCredentialEncrypted=rgt-vault-master:/etc/credstore.encrypted/rgt-vault-master`
+# and `--provider file`). deploy/setup-daemon.sh installs either variant.
 
 # Production mode (RGT-427, ASVS 14.3): APP_ENV=production marks the unit as
 # a production deployment. The unauthenticated /healthz answer is always just

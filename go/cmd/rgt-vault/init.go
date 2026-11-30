@@ -44,7 +44,7 @@ func newInitCmd(vf *servecmd.VaultFlags, stdout io.Writer) *cobra.Command {
 			"  - the vault: vault.db and keychain.json at --db, and the master secret in the --provider\n" +
 			"    backend (the keyring by default). An existing vault is only opened, never reset.\n" +
 			"  - the per-agent token store (--token-store, hashes only) with one OPERATOR token for\n" +
-			"    --operator-agent (scopes agent, lease, audit, operator), whose plaintext goes to\n" +
+			"    --operator-agent (scopes agent, operator, audit), whose plaintext goes to\n" +
 			"    --operator-token-file (0600, written atomically) for the CLI and the TUI. An existing\n" +
 			"    operator token file that is not in the store yet is imported (migration). Tokens are\n" +
 			"    never printed. Mint one token per agent afterwards: rgt-vault token mint --agent NAME.\n" +
