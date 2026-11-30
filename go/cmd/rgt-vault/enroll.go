@@ -205,7 +205,9 @@ func runEnroll2FA(ctx context.Context, vf *servecmd.VaultFlags, out, account str
 		fmt.Fprintln(stdout, "The provisioning URI and secret were not printed because stdout is not a terminal;")
 		fmt.Fprintln(stdout, "re-run with --show-secret (and --force to replace this one), or read the file yourself.")
 	}
-	fmt.Fprintf(stdout, "\nStart the daemon with:  rgt-vault serve --legacy-shared-token --require-approval --operator-token-file <operator token> --totp-secret-file %s\n", path)
+	// The default (per-agent token) server needs no operator token file: the
+	// operator approves with the operator token that init wrote.
+	fmt.Fprintf(stdout, "\nStart the daemon with:  rgt-vault serve --require-approval --totp-secret-file %s\n", path)
 	return nil
 }
 
