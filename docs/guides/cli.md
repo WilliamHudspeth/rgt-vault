@@ -276,6 +276,14 @@ rgt-vault provider seal file --from-keyring --out ~/keys/master.key   # or --gen
 rgt-vault provider seal file --generate --out - | systemd-creds encrypt --name=rgt-vault-master - OUT
 ```
 
+With the default `keyring` provider, each vault created by v0.4.0 or later has its own keyring entry
+(`rgt_vault`/`master_key:<vault-id>`), so several vaults of one OS user no longer share a master secret.
+Vaults created by the Python line or by an older Go release keep using the shared entry
+`rgt_vault`/`master_key` and print a warning when opened. Run `rgt-vault --db PATH provider keyring migrate`
+to give such a vault its own entry. After an interrupted master rotation,
+`rgt-vault --db PATH provider keyring restore-previous` goes back to the previous secret. See
+[providers.md](providers.md#the-keyring-provider-one-entry-per-vault).
+
 The key file is refused when other users could read or replace it (mode, owner, hard links, a writable
 directory on its path; on Windows any ACE beyond you, SYSTEM and Administrators). When the keyring is
 unreachable, `init` stops before creating anything and lists these options. A plain key file is weaker than

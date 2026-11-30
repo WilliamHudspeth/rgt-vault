@@ -1,9 +1,13 @@
 package providers
 
 import (
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"regexp"
 	"strings"
 )
 
@@ -18,18 +22,69 @@ var errKeyNotFound = errors.New("keyring entry not found")
 
 // Keyring backend seams. The per-OS backend files (keyring_*.go) install the
 // real implementations; tests replace them with fakes.
+//
+// keyringGet/keyringSet address the SHARED entry the way Python keyring does
+// (on Windows: the WinVault convention). keyringOwnGet/Set/Delete address
+// the Go-only per-vault entries (RGT-535), which Python never reads; on
+// Windows each is its own Credential Manager target "<service>:<account>".
 var (
-	keyringGet = platformKeyringGet
-	keyringSet = platformKeyringSet
+	keyringGet       = platformKeyringGet
+	keyringSet       = platformKeyringSet
+	keyringOwnGet    = platformOwnGet
+	keyringOwnSet    = platformOwnSet
+	keyringOwnDelete = platformOwnDelete
 )
 
+// keyringMode says which keyring entry a bound provider uses.
+type keyringMode int
+
+const (
+	// modeUnbound: no vault bound yet (Probe, seal --from-keyring, the
+	// legacy API): the shared entry, exactly as before RGT-535.
+	modeUnbound keyringMode = iota
+	// modeShared: an existing vault without its own entry (every vault
+	// created by the Python line or by Go before v0.4.0): the shared entry
+	// <service>/<user>, read AND rotated in place as before, so the Python
+	// line keeps opening it.
+	modeShared
+	// modeOwn: the vault's own entry <service>/<user>:<vault-id>, created
+	// for every NEW vault and by `provider keyring migrate`. The shared
+	// entry is never written in this mode.
+	modeOwn
+)
+
+// keyringVaultID is what a vault id must look like to name a keyring
+// account: the same rule as the file provider's key file names (no ':',
+// so "<user>:<id>:prev" is unambiguous), at most 128 characters, which
+// keeps the Windows target "<service>:<user>:<id>:prev" far below
+// CRED_MAX_GENERIC_TARGET_NAME_LENGTH (32767).
+var keyringVaultID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
 // KeyringProvider keeps the master secret in the OS keyring (Secret Service,
-// macOS Keychain or Windows Credential Manager) as urlsafe-base64 of 32 bytes
-// under service "rgt_vault", user "master_key". It is the default CLI
-// provider and is byte-compatible with Python's KeyringProvider.
+// macOS Keychain or Windows Credential Manager) as urlsafe-base64 of 32 bytes.
+// It is the default CLI provider.
+//
+// Unbound, and for every vault that already uses it, the entry is the one
+// Python's KeyringProvider uses: service "rgt_vault", user "master_key",
+// shared by every such vault of the OS user (byte-compatible with Python).
+// A vault created by Go v0.4.0 or later gets its own entry, user
+// "master_key:<vault-id>" (RGT-535), which the Python line cannot read.
 type KeyringProvider struct {
 	Service string
 	User    string
+
+	// RegistryPath is the advisory per-user record of the vaults known to
+	// use the shared entry (keyring-entries.json); "" is the default under
+	// ~/.config/rgt-vault, "-" disables it.
+	RegistryPath string
+	// Warn receives warnings (nil: standard error).
+	Warn func(string)
+
+	vaultID      string
+	keychainPath string
+	mode         keyringMode
+	usePrevious  bool
+	warned       bool
 }
 
 // NewKeyringProvider returns a provider for service/user; empty values fall
@@ -44,16 +99,101 @@ func NewKeyringProvider(service, user string) *KeyringProvider {
 	return &KeyringProvider{Service: service, User: user}
 }
 
+// OwnAccount is the account of vaultID's own entry.
+func OwnAccount(user, vaultID string) string { return user + ":" + vaultID }
+
+// PrevAccount is the account that keeps vaultID's previous master secret
+// during a master rotation (the keyring's counterpart of <key>.prev).
+func PrevAccount(user, vaultID string) string { return user + ":" + vaultID + ":prev" }
+
+func (p *KeyringProvider) warn(msg string) {
+	if p.Warn != nil {
+		p.Warn(msg)
+		return
+	}
+	fmt.Fprintln(os.Stderr, msg)
+}
+
+// account is the account of the entry in use.
+func (p *KeyringProvider) account() string {
+	if p.mode == modeOwn {
+		return OwnAccount(p.User, p.vaultID)
+	}
+	return p.User
+}
+
+func (p *KeyringProvider) getActive() (string, error) {
+	if p.mode == modeOwn {
+		return keyringOwnGet(p.Service, p.account())
+	}
+	return keyringGet(p.Service, p.User)
+}
+
+func (p *KeyringProvider) setActive(v string) error {
+	if p.mode == modeOwn {
+		return keyringOwnSet(p.Service, p.account(), v)
+	}
+	return keyringSet(p.Service, p.User, v)
+}
+
+func (p *KeyringProvider) readErr(account string, err error) error {
+	return fmt.Errorf("read OS keyring entry %q/%q: %w", p.Service, account, classifyKeyringError(err))
+}
+
+func (p *KeyringProvider) writeErr(account string, err error) error {
+	return fmt.Errorf("write OS keyring entry %q/%q: %w", p.Service, account, classifyKeyringError(err))
+}
+
+// BindVault implements vault.VaultBinder. The vault calls it once, after
+// reading the vault id and before Bootstrap/GetMasterSecret. A vault whose
+// own entry exists uses it; any other vault uses the shared entry until
+// BootstrapMasterSecret (a NEW vault) gives it its own.
+func (p *KeyringProvider) BindVault(vaultID string) error {
+	if !keyringVaultID.MatchString(vaultID) {
+		return fmt.Errorf("keyring provider: vault id %q cannot name a keyring entry", vaultID)
+	}
+	if p.vaultID != "" && p.vaultID != vaultID {
+		return fmt.Errorf("keyring provider: already bound to vault %s", p.vaultID)
+	}
+	own := OwnAccount(p.User, vaultID)
+	_, err := keyringOwnGet(p.Service, own)
+	switch {
+	case err == nil:
+		// It exists (even empty or undecodable: then GetMasterSecret fails
+		// closed rather than falling back to the shared entry).
+		p.mode = modeOwn
+	case errors.Is(err, errKeyNotFound):
+		p.mode = modeShared
+	default:
+		return p.readErr(own, err)
+	}
+	p.vaultID = vaultID
+	return nil
+}
+
+// BindVaultPath implements vault.VaultPathBinder: where the vault's
+// keychain.json is, for the advisory registry.
+func (p *KeyringProvider) BindVaultPath(keychainPath string) { p.keychainPath = keychainPath }
+
+// UsePreviousSecret makes GetMasterSecret return the previous secret of an
+// interrupted rotation (PrevAccount) instead of the current one; it is how
+// `provider keyring restore-previous` proves that secret opens the vault.
+// Such a provider never rotates and never removes anything.
+func (p *KeyringProvider) UsePreviousSecret() { p.usePrevious = true }
+
 // GetMasterSecret reads and decodes the stored secret. A missing entry fails
 // closed with [ErrMasterSecretUnavailable]; it never regenerates (Python
 // P0-2: doing so would brick an existing vault).
 func (p *KeyringProvider) GetMasterSecret() ([]byte, error) {
-	encoded, err := keyringGet(p.Service, p.User)
+	if p.usePrevious {
+		return p.PreviousMasterSecret()
+	}
+	encoded, err := p.getActive()
 	if err != nil {
 		if errors.Is(err, errKeyNotFound) {
 			return nil, p.missingError()
 		}
-		return nil, fmt.Errorf("read OS keyring entry %q/%q: %w", p.Service, p.User, classifyKeyringError(err))
+		return nil, p.readErr(p.account(), err)
 	}
 	if encoded == "" {
 		return nil, p.missingError()
@@ -66,44 +206,302 @@ func (p *KeyringProvider) missingError() error {
 		"Refusing to regenerate -- doing so would brick the vault. "+
 		"If this is a fresh install, call InitializeIfMissing or pass an explicit master provider; "+
 		"otherwise recover the keyring entry or re-seal the master secret with the platform provider",
-		ErrMasterSecretUnavailable, p.Service, p.User)
+		ErrMasterSecretUnavailable, p.Service, p.account())
 }
 
-// RotateMasterSecret generates a new 32-byte secret, stores it, and returns it.
+// RotateMasterSecret generates a new 32-byte secret, stores it in the entry
+// in use, and returns it.
+//
+// Bound to a vault, the current secret is first copied to the vault's
+// PrevAccount entry, so a crash between this write and the re-wrapped
+// keychain.json leaves a secret that opens the vault (MasterRecovery). A
+// shared-entry vault still rotates the SHARED entry (Python keeps opening
+// it); LockForRotation refuses first when another known vault uses it.
 func (p *KeyringProvider) RotateMasterSecret() ([]byte, error) {
+	if p.usePrevious {
+		return nil, errors.New("keyring provider: a provider reading the previous secret cannot rotate")
+	}
+	if p.mode == modeUnbound {
+		raw, err := newMasterSecret()
+		if err != nil {
+			return nil, err
+		}
+		if err := keyringSet(p.Service, p.User, base64.URLEncoding.EncodeToString(raw)); err != nil {
+			Wipe(raw)
+			return nil, p.writeErr(p.User, err)
+		}
+		return raw, nil
+	}
+	if p.mode == modeShared {
+		// `provider keyring migrate` may have run while this process held
+		// the vault open: rotating the shared entry now would leave the
+		// vault's own entry (which it reads from now on) behind.
+		if _, err := keyringOwnGet(p.Service, OwnAccount(p.User, p.vaultID)); err == nil {
+			return nil, fmt.Errorf("keyring provider: vault %s was given its own keyring entry by another process "+
+				"since it was opened; re-open the vault, then rotate", p.vaultID)
+		} else if !errors.Is(err, errKeyNotFound) {
+			return nil, p.readErr(OwnAccount(p.User, p.vaultID), err)
+		}
+	}
+	cur, err := p.getActive()
+	if err != nil {
+		return nil, p.readErr(p.account(), err)
+	}
+	if cs, err := decodeKeyringSecret(cur); err != nil {
+		return nil, err
+	} else {
+		Wipe(cs)
+	}
+	prevAcct := PrevAccount(p.User, p.vaultID)
+	switch prev, err := keyringOwnGet(p.Service, prevAcct); {
+	case err == nil && prev != cur:
+		return nil, fmt.Errorf("keyring provider: refusing to rotate: the keyring entry %q/%q holds the previous "+
+			"master secret of an earlier rotation that was not confirmed (it may be the only secret that opens "+
+			"this vault). Open the vault once (it confirms the current secret and removes the entry), or run "+
+			"`rgt-vault --db <this vault's vault.db> provider keyring restore-previous`", p.Service, prevAcct)
+	case err != nil && !errors.Is(err, errKeyNotFound):
+		return nil, p.readErr(prevAcct, err)
+	}
+	if err := keyringOwnSet(p.Service, prevAcct, cur); err != nil {
+		return nil, p.writeErr(prevAcct, err)
+	}
+	if back, err := keyringOwnGet(p.Service, prevAcct); err != nil || back != cur {
+		return nil, fmt.Errorf("keyring provider: the previous master secret did not read back from %q/%q; nothing rotated", p.Service, prevAcct)
+	}
 	raw, err := newMasterSecret()
 	if err != nil {
 		return nil, err
 	}
-	if err := keyringSet(p.Service, p.User, base64.URLEncoding.EncodeToString(raw)); err != nil {
+	if err := p.setActive(base64.URLEncoding.EncodeToString(raw)); err != nil {
 		Wipe(raw)
-		return nil, fmt.Errorf("write OS keyring entry %q/%q: %w", p.Service, p.User, classifyKeyringError(err))
+		// The write may have happened anyway: put the current secret back
+		// (best effort; the previous one stays in prevAcct either way).
+		_ = p.setActive(cur)
+		return nil, p.writeErr(p.account(), err)
 	}
 	return raw, nil
 }
 
-// BootstrapMasterSecret implements [Bootstrapper].
+// BootstrapMasterSecret implements [Bootstrapper]. The vault calls it only
+// for a NEW vault: bound, it creates the vault's own entry and never touches
+// the shared one.
 func (p *KeyringProvider) BootstrapMasterSecret() error {
+	if p.mode != modeUnbound && p.mode != modeOwn {
+		if v, err := keyringGet(p.Service, p.User); err == nil && v != "" {
+			p.warn(fmt.Sprintf("rgt-vault: this new vault gets its own OS keyring entry (service %q, account %q); "+
+				"the shared entry %q/%q used by older vaults is left unchanged.",
+				p.Service, OwnAccount(p.User, p.vaultID), p.Service, p.User))
+		}
+		p.mode = modeOwn
+	}
 	secret, err := p.InitializeIfMissing()
 	Wipe(secret)
 	return err
 }
 
-// InitializeIfMissing creates a new master secret if and only if the keyring
-// entry is missing, and returns the (existing or new) secret. A keyring error
-// other than "not found" is returned as-is and nothing is created.
+// InitializeIfMissing creates a new master secret if and only if the entry
+// in use is missing, and returns the (existing or new) secret. A keyring
+// error other than "not found" is returned as-is and nothing is created.
 //
 // Like Python, the get-then-set is not atomic: if two processes race, the
 // last writer wins and the loser fails on its next DEK unwrap.
 func (p *KeyringProvider) InitializeIfMissing() ([]byte, error) {
-	existing, err := keyringGet(p.Service, p.User)
+	existing, err := p.getActive()
 	switch {
 	case err == nil && existing != "":
 		return decodeKeyringSecret(existing)
 	case err != nil && !errors.Is(err, errKeyNotFound):
-		return nil, fmt.Errorf("read OS keyring entry %q/%q: %w", p.Service, p.User, classifyKeyringError(err))
+		return nil, p.readErr(p.account(), err)
 	}
-	return p.RotateMasterSecret()
+	if p.mode == modeUnbound {
+		return p.RotateMasterSecret()
+	}
+	raw, err := newMasterSecret()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.setActive(base64.URLEncoding.EncodeToString(raw)); err != nil {
+		Wipe(raw)
+		return nil, p.writeErr(p.account(), err)
+	}
+	return raw, nil
+}
+
+// PreviousMasterSecret implements vault.MasterRecovery: the secret kept by
+// an interrupted rotation of the bound vault.
+func (p *KeyringProvider) PreviousMasterSecret() ([]byte, error) {
+	if p.vaultID == "" {
+		return nil, fmt.Errorf("keyring provider: no vault bound: %w", fs.ErrNotExist)
+	}
+	acct := PrevAccount(p.User, p.vaultID)
+	v, err := keyringOwnGet(p.Service, acct)
+	switch {
+	case errors.Is(err, errKeyNotFound), err == nil && v == "":
+		return nil, fmt.Errorf("no previous master secret in %q/%q: %w", p.Service, acct, fs.ErrNotExist)
+	case err != nil:
+		return nil, p.readErr(acct, err)
+	}
+	return decodeKeyringSecret(v)
+}
+
+// ConfirmMasterSecret implements vault.MasterRecovery. master has unwrapped
+// the keychain of vaultID: the previous secret of this vault is removed if
+// the entry in use still holds master, the advisory registry is updated,
+// and a shared-entry vault gets its warning. Nothing here fails an open.
+func (p *KeyringProvider) ConfirmMasterSecret(vaultID string, master []byte) error {
+	if p.mode == modeUnbound || p.usePrevious {
+		return nil
+	}
+	if vaultID != p.vaultID {
+		return fmt.Errorf("keyring provider: bound to vault %s, not %s", p.vaultID, vaultID)
+	}
+	if p.mode == modeShared && !p.warned {
+		p.warned = true
+		p.warn(p.sharedWarning())
+	}
+	p.recordBinding()
+
+	acct := PrevAccount(p.User, vaultID)
+	if _, err := keyringOwnGet(p.Service, acct); err != nil {
+		return nil // none (or unreadable: then keep whatever is there)
+	}
+	enc, err := p.getActive()
+	if err != nil {
+		return nil
+	}
+	cur, err := decodeKeyringSecret(enc)
+	if err != nil {
+		return nil
+	}
+	same := subtle.ConstantTimeCompare(cur, master) == 1
+	Wipe(cur)
+	if !same {
+		return nil // the entry changed since master was read: keep the previous secret
+	}
+	if confirmKeyringHook != nil {
+		confirmKeyringHook()
+	}
+	if err := keyringOwnDelete(p.Service, acct); err != nil {
+		p.warn(fmt.Sprintf("WARNING: could not remove the previous master secret %q/%q: %v", p.Service, acct, err))
+	}
+	return nil
+}
+
+// confirmKeyringHook runs in ConfirmMasterSecret just before the previous
+// secret is removed (tests only).
+var confirmKeyringHook func()
+
+// RecoveryHint implements vault.MasterRecovery.
+func (p *KeyringProvider) RecoveryHint() string {
+	return fmt.Sprintf("the previous master secret is kept in the OS keyring (service %q, account %q); to go back "+
+		"to it, stop every process using this vault and run `rgt-vault --db <this vault's vault.db> provider keyring "+
+		"restore-previous`", p.Service, PrevAccount(p.User, p.vaultID))
+}
+
+func (p *KeyringProvider) sharedWarning() string {
+	return fmt.Sprintf("WARNING: vault %s uses the SHARED OS keyring entry (service %q, account %q). Every vault created "+
+		"by the Python line, or by Go before v0.4.0, under this OS user uses that same entry: a master-key rotation "+
+		"(rotate --target master) of any one of them replaces the shared secret and locks the others out. Give this "+
+		"vault its own entry: stop every process using it, then run `rgt-vault --db <path to its vault.db> provider "+
+		"keyring migrate` (after its next master rotation the Python line can no longer open it). "+
+		"See docs/guides/providers.md, \"One keyring entry per vault\".", p.vaultID, p.Service, p.User)
+}
+
+// MigrateToOwnEntry gives a shared-entry vault its own entry: the shared
+// secret is copied (not changed) to OwnAccount, then verify must prove that
+// the vault opens with a fresh provider (which now reads the own entry). If
+// it does not, the own entry is removed again. The shared entry is never
+// written or removed, so a crash at any point leaves a vault that opens:
+// before the copy it reads the shared entry, after it an exact copy of it.
+//
+// Run it with no other process using the vault (a process that keeps the
+// vault open on the shared entry refuses to rotate it afterwards).
+func (p *KeyringProvider) MigrateToOwnEntry(verify func() error) error {
+	if p.mode != modeShared {
+		if p.mode == modeOwn {
+			return fmt.Errorf("vault %s already has its own keyring entry (service %q, account %q)", p.vaultID, p.Service, p.account())
+		}
+		return errors.New("keyring provider: no vault bound")
+	}
+	shared, err := keyringGet(p.Service, p.User)
+	if err != nil {
+		if errors.Is(err, errKeyNotFound) {
+			return p.missingError()
+		}
+		return p.readErr(p.User, err)
+	}
+	raw, err := decodeKeyringSecret(shared)
+	if err != nil {
+		return err
+	}
+	Wipe(raw)
+	own := OwnAccount(p.User, p.vaultID)
+	if err := keyringOwnSet(p.Service, own, shared); err != nil {
+		return p.writeErr(own, err)
+	}
+	back, err := keyringOwnGet(p.Service, own)
+	if err != nil || back != shared {
+		p.undoOwn(own, shared)
+		return fmt.Errorf("keyring provider: the copied secret did not read back from %q/%q; the vault keeps the shared entry", p.Service, own)
+	}
+	if err := verify(); err != nil {
+		p.undoOwn(own, shared)
+		return fmt.Errorf("the vault did not open with its new keyring entry, which was removed again (the vault keeps the shared entry): %w", err)
+	}
+	p.mode = modeOwn
+	p.recordBinding()
+	return nil
+}
+
+// undoOwn removes the own entry, but only while it still holds want.
+func (p *KeyringProvider) undoOwn(account, want string) {
+	if v, err := keyringOwnGet(p.Service, account); err == nil && v == want {
+		if err := keyringOwnDelete(p.Service, account); err != nil {
+			p.warn(fmt.Sprintf("WARNING: could not remove %q/%q: %v", p.Service, account, err))
+		}
+	}
+}
+
+// RestorePreviousSecret writes the previous secret of an interrupted
+// rotation back into the entry in use. The caller must already have proved,
+// with a provider on which UsePreviousSecret was called, that the previous
+// secret opens the vault and that the current one does not. verify then
+// opens the vault normally, which confirms the secret and removes the
+// previous-secret entry. If the restore cannot be written nothing is lost:
+// the previous-secret entry is only removed by that confirmation.
+func (p *KeyringProvider) RestorePreviousSecret(verify func() error) error {
+	if p.mode == modeUnbound {
+		return errors.New("keyring provider: no vault bound")
+	}
+	acct := PrevAccount(p.User, p.vaultID)
+	prev, err := keyringOwnGet(p.Service, acct)
+	if err != nil {
+		if errors.Is(err, errKeyNotFound) {
+			return fmt.Errorf("no previous master secret is kept for vault %s (%q/%q)", p.vaultID, p.Service, acct)
+		}
+		return p.readErr(acct, err)
+	}
+	raw, err := decodeKeyringSecret(prev)
+	if err != nil {
+		return err
+	}
+	Wipe(raw)
+	if err := p.setActive(prev); err != nil {
+		return p.writeErr(p.account(), err)
+	}
+	return verify()
+}
+
+// Mode reports the entry the bound provider uses: "own", "shared" or
+// "unbound" (for messages and tests).
+func (p *KeyringProvider) Mode() string {
+	switch p.mode {
+	case modeOwn:
+		return "own"
+	case modeShared:
+		return "shared"
+	}
+	return "unbound"
 }
 
 // decodeKeyringSecret reproduces base64.urlsafe_b64decode(encoded + padding):

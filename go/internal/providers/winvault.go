@@ -38,6 +38,13 @@ type credStore interface {
 	Write(target, userName string, blob []byte) error
 }
 
+// Windows Credential Manager limits (wincred.h): CRED_MAX_GENERIC_TARGET_NAME_LENGTH
+// and CRED_MAX_USERNAME_LENGTH, in characters.
+const (
+	winMaxTargetLength   = 32767
+	winMaxUserNameLength = 513
+)
+
 func winCompoundName(user, service string) string { return user + "@" + service }
 
 func winVaultGet(s credStore, service, user string) (string, error) {

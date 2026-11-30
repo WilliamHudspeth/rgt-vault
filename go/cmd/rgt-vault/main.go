@@ -437,7 +437,7 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 		newUseCmd(newCLI), newActionsCmd(newCLI), newRequestsCmd(newOperatorCLI),
 		initCmd, serveCmd, statusCmd, mcpCmd, tuiCmd, newVersionCmd(),
 		newEnroll2FACmd(&vf, stdout), newExportCmd(&vf, stdout), newImportCmd(&vf, stdin, stdout),
-		newMigrateCmd(&vf, stdout), newProviderCmd(stdin, stdout),
+		newMigrateCmd(&vf, stdout), newProviderCmd(&vf, stdin, stdout),
 		newCryptoAuditCmd(stdout), newTokenCmd(&vf, stdin, stdout))
 	return rootCmd
 }
