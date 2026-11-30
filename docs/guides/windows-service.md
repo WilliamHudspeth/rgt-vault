@@ -31,10 +31,18 @@ non-administrator could change or rename. Then make the state folder, mark it as
 `SYSTEM` and Administrators:
 
 ```powershell
-New-Item -ItemType Directory 'C:\ProgramData\rgt-vault' | Out-Null
-New-Item -ItemType File 'C:\ProgramData\rgt-vault\.rgt-vault-state' | Out-Null   # the script refuses a folder without it
-icacls 'C:\ProgramData\rgt-vault' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+$d = 'C:\ProgramData\rgt-vault'
+New-Item -ItemType Directory $d -ErrorAction Stop | Out-Null          # stops if it exists: see below
+New-Item -ItemType File "$d\.rgt-vault-state" -ErrorAction Stop | Out-Null   # the script refuses a folder without it
+icacls $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
 ```
+
+Do not reuse a folder that already exists unless you made it yourself from this elevated prompt: a standard user
+who created it **owns** it, and an owner can always rewrite its ACL, so no `icacls` command locks the owner out.
+The install script refuses a state folder (or anything in it) that is not owned by SYSTEM, Administrators or
+TrustedInstaller, that contains a link, or that is inside a user profile; it replaces the folder's ACL exactly
+(owner Administrators, no inheritance, SYSTEM and Administrators only, whatever explicit entries were there)
+and, if the folder does not exist, creates it and the marker for you.
 
 `*S-1-5-18` is `SYSTEM` and `*S-1-5-32-544` is Administrators (the SIDs work on every language of Windows).
 Without this step the folder inherits the parent's entries. On the test VM `C:\` gave `BUILTIN\Users` read
@@ -75,8 +83,10 @@ blocks unsigned scripts by default; `-ExecutionPolicy Bypass` here affects only 
 powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\install-rgt-vault-task.ps1 -Start
 ```
 
-It checks the exe and the marker (it stops with the reason and the safe default path otherwise), re-applies the
-folder ACL of step 1, then registers the task `rgt-vault`: trigger *at startup* (`-StartDelaySeconds N` delays
+It checks the exe, the policy file and the blob (a link, a foreign owner or a write entry for a non-administrator on
+the file, its folder or a folder above it stops it, with the reason and the safe default path; UNC paths are refused;
+`-SkipExeAclCheck` skips the exe check, prints a warning and is for throw-away machines only) and the state folder
+(see step 1), replaces the folder ACL exactly, then registers the task `rgt-vault`: trigger *at startup* (`-StartDelaySeconds N` delays
 it), account `SYSTEM`, restart on failure (60 times, a minute apart: a task that fails 60 times in a row stays
 stopped, so watch `serve.log`), no time limit, and the equivalent of
 
@@ -103,10 +113,12 @@ $env:RGT_VAULT_TOKEN_FILE = "$S\myagent.token"
 
 At every start `serve` checks the token store (with `--legacy-shared-token`, also the legacy token files); `init`
 checks the operator token the same way when the file already exists. A file whose DACL is protected, has no
-inherited entry and names only the account running `serve`, `SYSTEM`, Administrators and the file's owner is left
-alone. Anything else (inherited entries, Users, Everyone, Authenticated Users, Guests, another account, a deny
-entry, whatever the access) is replaced by a protected DACL. That is the same set of accounts the `secfile`
-reader trusts for key files. The replacement depends on who runs `serve`:
+inherited entry, is owned by the account running `serve`, `SYSTEM` or Administrators, and names only those three is
+left alone. Anything else (inherited entries, Users, Everyone, Authenticated Users, Guests, another account, a deny
+entry, an unprotected DACL, whatever the access) is replaced by a protected DACL. This is close to the rule the
+`secfile` reader applies to key files (current user, SYSTEM, Administrators), but not identical: `secfile` also
+tolerates deny and inherit-only entries, `serve` rewrites them, and a file owned by anyone else makes `serve`
+fail with a `takeown` hint, as `secfile` refuses it. The replacement depends on who runs `serve`:
 
 - an ordinary account: that account and `SYSTEM`;
 - `SYSTEM` (the scheduled task): `SYSTEM` and Administrators. The administrator who ran `init` keeps access
@@ -127,9 +139,25 @@ Administrator, is inside the boundary and can open the vault directly. For the b
 
 - run agents as **separate, non-administrator accounts**, and give each only its own token file
   (`icacls file /grant 'DOMAIN\agent:R'`);
-- after setup, remove your own entry from the files you do not need to read as that user:
-  `icacls "$S\sealed.bin" /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F'` (use an elevated prompt, as an
-  Administrator, when you need them again).
+- after setup, take your own account out of the files you do not need to read as that user. Run this from an
+  **elevated** prompt (verified on the lab VM on 2026-11-30):
+
+  ```powershell
+  $f = "$S\sealed.bin"
+  icacls $f /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' /remove:g (whoami)
+  icacls $f /setowner Administrators
+  ```
+
+  `(whoami)` is `DOMAIN\user` as Windows knows it; `$env:USERDOMAIN` can be wrong (it said `WORKGROUP` on the
+  lab VM, and `icacls /remove:g` then silently processed 0 files). `/grant:r` alone does **not** remove your own
+  entry, and as long as you own the file you can re-grant yourself, which is why `/setowner` is part of it.
+
+What this does and does not do. After those two commands a **non-elevated** process of the same user, such as an
+agent started from your normal prompt, cannot read the file, cannot `icacls /grant` itself back and cannot
+`/setowner` it (on the VM: `Access to the path … is denied`, `Failed processing 1 files`). Administrators and
+`SYSTEM` keep full control, so an elevated prompt reads it again. The installing account therefore stays inside the
+boundary whenever it is elevated, and any agent that runs as an administrator, elevated or able to elevate without
+a prompt, is inside it too. For a real boundary run agents as separate standard accounts.
 
 ## Operate
 
