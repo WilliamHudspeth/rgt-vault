@@ -180,3 +180,18 @@ func shellQuote(s string) string {
 func SealMacOSKeychainWith(run Runner, masterSecret []byte, service, account string, updatable bool) error {
 	return sealMacOS(context.Background(), run, masterSecret, service, account, updatable, true)
 }
+
+// securityDelete runs `security delete-generic-password -s S -a A`; a
+// missing item is not an error.
+func securityDelete(ctx context.Context, run Runner, service, account string) error {
+	out, err := run(ctx, macOSSecurityTool, []string{"delete-generic-password", "-s", service, "-a", account}, nil)
+	Wipe(out)
+	if err != nil {
+		var ee *ExitError
+		if errors.As(err, &ee) && ee.Code == securityItemNotFound {
+			return nil
+		}
+		return fmt.Errorf("security delete-generic-password failed: %s", describeRunError(err))
+	}
+	return nil
+}

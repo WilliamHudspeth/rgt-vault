@@ -13,12 +13,44 @@ type fakeKeyring struct {
 	setErr  error
 	sets    int
 	lastSvc string
+	// own holds the per-vault entries (keyringOwn* seams), keyed svc\x00account.
+	own       map[string]string
+	ownGetErr error
+	ownSetErr error
+	ownDelErr error
+	ownSets   int
 }
 
 func useFakeKeyring(t *testing.T) *fakeKeyring {
 	t.Helper()
-	f := &fakeKeyring{store: map[string]string{}}
+	f := &fakeKeyring{store: map[string]string{}, own: map[string]string{}}
 	oldGet, oldSet := keyringGet, keyringSet
+	oldOG, oldOS, oldOD := keyringOwnGet, keyringOwnSet, keyringOwnDelete
+	keyringOwnGet = func(svc, acct string) (string, error) {
+		if f.ownGetErr != nil {
+			return "", f.ownGetErr
+		}
+		v, ok := f.own[svc+"\x00"+acct]
+		if !ok {
+			return "", errKeyNotFound
+		}
+		return v, nil
+	}
+	keyringOwnSet = func(svc, acct, val string) error {
+		f.ownSets++
+		if f.ownSetErr != nil {
+			return f.ownSetErr
+		}
+		f.own[svc+"\x00"+acct] = val
+		return nil
+	}
+	keyringOwnDelete = func(svc, acct string) error {
+		if f.ownDelErr != nil {
+			return f.ownDelErr
+		}
+		delete(f.own, svc+"\x00"+acct)
+		return nil
+	}
 	keyringGet = func(svc, user string) (string, error) {
 		if f.getErr != nil {
 			return "", f.getErr
@@ -38,7 +70,10 @@ func useFakeKeyring(t *testing.T) *fakeKeyring {
 		f.store[svc+"\x00"+user] = val
 		return nil
 	}
-	t.Cleanup(func() { keyringGet, keyringSet = oldGet, oldSet })
+	t.Cleanup(func() {
+		keyringGet, keyringSet = oldGet, oldSet
+		keyringOwnGet, keyringOwnSet, keyringOwnDelete = oldOG, oldOS, oldOD
+	})
 	return f
 }
 
