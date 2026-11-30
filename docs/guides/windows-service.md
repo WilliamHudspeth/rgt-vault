@@ -154,10 +154,11 @@ able to restore on another machine, seal a copy of the key yourself beforehand
 (`provider seal file --generate` gives a key file you can store offline, then `provider seal dpapi
 --master-file`).
 
-## Evidence (2026-11-30, lab VM `windows-pro`, Windows 11 Pro 25H2, user `tester`)
+## Evidence (lab VM `windows-pro`, Windows 11 Pro 25H2, user `tester`)
 
-Throw-away folder `C:\rgt541-test\state`, port 18765, removed afterwards. Files as created by `init`,
-`token mint --out` and `enroll-2fa --out`, from `icacls`:
+Two runs on 2026-11-30, both with throw-away folders and port 18765 that were removed afterwards.
+
+**Run 1, files as created** (`init`, `token mint --out`, `enroll-2fa --out`, `provider seal dpapi`), from `icacls`:
 
 ```
 sealed.bin      WINPRO\tester:(F)   NT AUTHORITY\SYSTEM:(F)
@@ -168,15 +169,17 @@ demo.token      WINPRO\tester:(F)   NT AUTHORITY\SYSTEM:(F)
 totp.secret     WINPRO\tester:(F)   NT AUTHORITY\SYSTEM:(F)
 ```
 
-After the task had run `serve` as `SYSTEM`, `tokens.json`, `operator.token` and `demo.token` still showed the
-same two entries. The folder after `install-rgt-vault-task.ps1`:
+**Run 2, the script as it is now** (exe in `C:\Program Files\rgt541-test\`, state in
+`C:\ProgramData\rgt541-test\`):
 
-```
-C:\rgt541-test\state  BUILTIN\Administrators:(OI)(CI)(F)   NT AUTHORITY\SYSTEM:(OI)(CI)(F)
-```
+- The install script refused: an exe in a user-writable folder (`WINPRO\tester has FullControl`), a state folder
+  without `.rgt-vault-state`, and an extra argument containing `&`. It accepted the exe under `Program Files`.
+- After the task had run `serve` as `SYSTEM`: `tokens.json` was `SYSTEM:(F)`, `Administrators:(F)` (re-written, the
+  user's entry is gone); `operator.token`, `demo.token` and `sealed.bin` were unchanged (`tester:(F)`, `SYSTEM:(F)`).
+- Reboot: boot 06:57:29, task `Running` (last run 06:57:45, with `-StartDelaySeconds 5`), `rgt-vault.exe` ran as
+  `NT AUTHORITY\SYSTEM` from 06:58:06, `Starting HTTP server` at 06:58:14, `/healthz` `{"status":"ok"}`, and
+  `use DEMO_KEY --action echo` returned `"ok": true, "secret_len": 28`, `"leaked_secret": false`. The secret was
+  stored before the reboot, so the vault and the DPAPI blob survived it.
 
-Reboot: boot time 06:15:33, then `Restart-Computer -Force`; new boot 06:24:37; the task `rgt-vault` was
-`Running` (started 06:24:48); `rgt-vault.exe` ran as `NT AUTHORITY\SYSTEM`; `/healthz` answered
-`{"status":"ok"}`; `use DEMO_KEY --action echo` returned `"ok": true, "secret_len": 27` and
-`"leaked_secret": false`. The secret had been stored before the reboot, so the vault and the DPAPI blob
-survived it.
+The first run of the earlier version of the script (boot 06:24:37, listening about 50 s after boot) gave the same
+result.
