@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -262,44 +261,35 @@ func TestFreezeReasonsAreAccurate(t *testing.T) {
 	}
 }
 
-// L-2: the freeze file's directory must exist and be private.
-func TestFreezeDirChecks(t *testing.T) {
-	open := func(file string, allow bool) (*Stack, error) {
-		s, err := OpenStack(context.Background(), StackOptions{
-			DBPath: filepath.Join(t.TempDir(), "v.db"), MasterProvider: providerstest.NewMemory(), KDFParams: testKDF,
-			FreezeFile: file, AllowWritableFreezeDir: allow,
-		})
-		if s != nil {
-			t.Cleanup(func() { _ = s.Close() })
-		}
-		return s, err
+// openFreezeStack opens a throw-away stack with the given freeze file.
+func openFreezeStack(t *testing.T, file string, allow bool) (*Stack, error) {
+	t.Helper()
+	s, err := OpenStack(context.Background(), StackOptions{
+		DBPath: filepath.Join(t.TempDir(), "v.db"), MasterProvider: providerstest.NewMemory(), KDFParams: testKDF,
+		FreezeFile: file, AllowWritableFreezeDir: allow,
+	})
+	if s != nil {
+		t.Cleanup(func() { _ = s.Close() })
 	}
-	if _, err := open(filepath.Join(privateDir(t), "no", "such", "freeze"), false); err == nil || !strings.Contains(err.Error(), "does not exist") {
+	return s, err
+}
+
+// L-2 (every platform): the freeze file's directory must exist, and a
+// private directory is accepted. The permission part is Unix-only
+// (freeze_unix_test.go): on Windows the directory check refuses only
+// reparse points.
+func TestFreezeDirChecks(t *testing.T) {
+	if _, err := openFreezeStack(t, filepath.Join(privateDir(t), "no", "such", "freeze"), false); err == nil || !strings.Contains(err.Error(), "does not exist") {
 		t.Fatalf("missing directory: %v", err)
 	}
-	if os.Geteuid() == 0 {
-		t.Skip("root owns everything; the mode check still runs below")
-	}
-	shared := privateDir(t)
-	if err := os.Chmod(shared, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := open(filepath.Join(shared, "freeze"), false); err == nil || !strings.Contains(err.Error(), "--allow-writable-freeze-dir") {
-		t.Fatalf("world-writable directory: %v", err)
-	}
-	s, err := open(filepath.Join(shared, "freeze"), true)
+	dir := privateDir(t)
+	s, err := openFreezeStack(t, filepath.Join(dir, "freeze"), false)
 	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, w := range s.PolicyWarnings {
-		found = found || strings.Contains(w, "--allow-writable-freeze-dir")
-	}
-	if !found {
-		t.Fatalf("no warning with the override: %v", s.PolicyWarnings)
-	}
-	if _, err := open(filepath.Join(privateDir(t), "freeze"), false); err != nil {
 		t.Fatalf("private directory refused: %v", err)
+	}
+	want, _ := filepath.EvalSymlinks(dir)
+	if got := s.Freeze.FreezeFile(); got != filepath.Join(want, "freeze") {
+		t.Fatalf("watched path %q, want the resolved %q", got, filepath.Join(want, "freeze"))
 	}
 }
 
@@ -341,12 +331,70 @@ func TestFreezeHoneytokenStillTrips(t *testing.T) {
 			t.Errorf("row %d: %+v", i, r)
 		}
 	}
-	// The handler's notifier (Config.Notifier) receives the event.
-	if n := f.h2Env.notes.count("HONEYTOKEN_TRIGGERED"); n != 3 {
+	// The handler's notifier (Config.Notifier) receives the event, once per
+	// token per coalescing window (two tokens here).
+	if n := f.h2Env.notes.count("HONEYTOKEN_TRIGGERED"); n != 2 {
 		t.Fatalf("security events: %v", f.h2Env.notes.kinds())
 	}
 	// A real secret while frozen triggers nothing.
 	if len(f.rows("HONEYTOKEN_TRIGGERED")) != 3 {
 		t.Fatal("a real secret was recorded as a honeytoken")
+	}
+}
+
+// LOW-5: a decoy flood while frozen is bounded like the unfrozen path: rows
+// stop at the agent's rate limit, and one security event per token per
+// window carries the suppressed count.
+func TestFreezeHoneytokenFloodIsBounded(t *testing.T) {
+	f := newFreezeEnv(t, false, nil, func(o *StackOptions) { o.RateLimit, o.RateWindow = 10, time.Minute })
+	if err := f.stack.Vault.AddHoneytoken(context.Background(), "prod", "decoy"); err != nil {
+		t.Fatal(err)
+	}
+	f.freeze()
+	for i := 0; i < 50; i++ {
+		c, m, _ := f.do("GET", "/v1/secrets/prod/decoy", f.alice, nil)
+		wantFrozen(t, "decoy flood", c, m)
+	}
+	if n := len(f.rows("HONEYTOKEN_TRIGGERED")); n == 0 || n > 10 {
+		t.Fatalf("HONEYTOKEN_TRIGGERED rows for 50 hits with a limit of 10: %d", n)
+	}
+	if n := f.h2Env.notes.count("HONEYTOKEN_TRIGGERED"); n != 1 {
+		t.Fatalf("security events for a flood: %d", n)
+	}
+}
+
+// LOW-7: every branch of the recorded reason, driven step by step (no
+// poller: the poll interval is an hour and check runs by hand).
+func TestFreezeReasonBranches(t *testing.T) {
+	f := newFreezeEnv(t, false, nil, func(o *StackOptions) { o.FreezePoll = time.Hour })
+	fc := f.stack.Freeze
+	poll := func() { fc.check(context.Background(), "", false) }
+	last := func(action string) string {
+		rows := f.rows(action)
+		if len(rows) == 0 {
+			t.Fatalf("no %s row", action)
+		}
+		return rows[len(rows)-1].details
+	}
+	steps := []struct {
+		do     func()
+		action string
+		want   string
+	}{
+		{func() { f.freeze(); poll() }, EventVaultFrozen, "Reason: freeze file created"},             // poll sees the file
+		{func() { f.thaw(); poll() }, EventVaultUnfrozen, "Reason: freeze file removed"},             // poll sees it gone
+		{func() { fc.Freeze("USR1 signal") }, EventVaultFrozen, "Reason: USR1 signal"},               // signal freeze
+		{func() { fc.Unfreeze("USR2 signal") }, EventVaultUnfrozen, "Reason: USR2 signal"},           // signal unfreeze
+		{func() { f.freeze(); fc.Unfreeze("USR2 signal") }, EventVaultFrozen, "freeze file created"}, // contrary trigger
+	}
+	for i, s := range steps {
+		before := len(f.rows(s.action))
+		s.do()
+		if n := len(f.rows(s.action)); n != before+1 {
+			t.Fatalf("step %d: %d new %s rows", i, n-before, s.action)
+		}
+		if got := last(s.action); !strings.Contains(got, s.want) {
+			t.Fatalf("step %d: %s reason %q, want %q", i, s.action, got, s.want)
+		}
 	}
 }

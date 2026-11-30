@@ -46,3 +46,107 @@ func TestReview540_FreezeFileKinds(t *testing.T) {
 		t.Error("an absent file freezes")
 	}
 }
+
+// L-2 (Unix): a directory other users can write to is refused, and
+// accepted with a warning under --allow-writable-freeze-dir. The error text
+// speaks of the freeze file, not a key.
+func TestFreezeDirMustBePrivate(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root: ownership checks do not apply")
+	}
+	shared := privateDir(t)
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_, err := openFreezeStack(t, filepath.Join(shared, "freeze"), false)
+	if err == nil || !strings.Contains(err.Error(), "--allow-writable-freeze-dir") ||
+		strings.Contains(err.Error(), "key") || strings.Contains(err.Error(), "insecure secret file") {
+		t.Fatalf("world-writable directory: %v", err)
+	}
+	s, err := openFreezeStack(t, filepath.Join(shared, "freeze"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, w := range s.PolicyWarnings {
+		found = found || strings.Contains(w, "--allow-writable-freeze-dir")
+	}
+	if !found {
+		t.Fatalf("no warning with the override: %v", s.PolicyWarnings)
+	}
+}
+
+// MED-2: a symlinked directory in a directory others can write to is
+// refused; when accepted (private link location), the server watches the
+// RESOLVED path, so retargeting the link cannot lift the freeze.
+func TestFreezeDirSymlinks(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root: ownership checks do not apply")
+	}
+	root := privateDir(t)
+	target := filepath.Join(root, "target")
+	other := filepath.Join(root, "other")
+	for _, d := range []string{target, other} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 1. The link sits in a world-writable directory: refused.
+	gw := filepath.Join(root, "gw")
+	if err := os.Mkdir(gw, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(gw, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(gw, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openFreezeStack(t, filepath.Join(gw, "link", "freeze"), false); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlink in a world-writable directory: %v", err)
+	}
+
+	// 2. A link in a private directory is accepted and resolved once.
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	s, err := openFreezeStack(t, filepath.Join(link, "freeze"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, _ := filepath.EvalSymlinks(target)
+	if got := s.Freeze.FreezeFile(); got != filepath.Join(rt, "freeze") {
+		t.Fatalf("watched %q, want %q", got, filepath.Join(rt, "freeze"))
+	}
+	if err := os.WriteFile(filepath.Join(link, "freeze"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Freeze.Frozen() {
+		t.Fatal("not frozen")
+	}
+	// Retarget the link to an empty directory: still frozen (the server
+	// watches the resolved path, where the file still is).
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, link); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Freeze.Frozen() {
+		t.Fatal("retargeting the directory symlink lifted the freeze")
+	}
+
+	// 3. The freeze file itself may be any entry: a symlink to an existing
+	// file freezes too.
+	s2, err := openFreezeStack(t, filepath.Join(other, "freeze"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(target, "freeze"), filepath.Join(other, "freeze")); err != nil {
+		t.Fatal(err)
+	}
+	if !s2.Freeze.Frozen() {
+		t.Fatal("a symlink as the freeze file did not freeze")
+	}
+}

@@ -132,15 +132,34 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 		return
 	}
 	ns, name := parts[0], parts[1]
+	// Bound a decoy flood the way the unfrozen path does: the agent's lease
+	// rate limit runs before the honeytoken check there, so a flood yields
+	// RATE_LIMITED instead of one row per hit. Here the row is skipped.
+	limitKey := p.Agent
+	if limitKey == "" {
+		limitKey = agent
+	}
+	if rl := h.Vault.RateLimiter(); rl != nil && !rl.Allow(limitKey) {
+		return
+	}
 	ctx := context.WithoutCancel(r.Context())
 	hit, err := h.Vault.RecordHoneytokenAccess(ctx, ns, name, agent, purpose)
 	if err != nil {
 		log.Printf("WARNING: honeytoken check while frozen failed: %s", LogSafe(err.Error()))
+	}
+	if !hit {
 		return
 	}
-	if hit {
-		h.notify(ctx, approval.Event{Kind: approval.EventKind("HONEYTOKEN_TRIGGERED"), Agent: agent,
-			Detail: "honeytoken " + ns + "/" + name + " accessed while the vault is frozen (token=" + p.TokenID + " ip=" + ClientIP(r) + ")",
-			Time:   time.Now()})
+	// One security event per token per coalescing window: a flood must not
+	// crowd the freeze events out of the webhook.
+	emit, suppressed := h.events.allow(p.TokenID + "|frozen-honeytoken")
+	if !emit {
+		return
 	}
+	detail := "honeytoken " + ns + "/" + name + " accessed while the vault is frozen (token=" + p.TokenID + " ip=" + ClientIP(r) + ")"
+	if err != nil {
+		detail += "; the audit row could not be written"
+	}
+	h.notify(ctx, approval.Event{Kind: approval.EventKind("HONEYTOKEN_TRIGGERED"), Agent: agent,
+		Detail: detail + suppressedSuffix(suppressed), Time: time.Now()})
 }

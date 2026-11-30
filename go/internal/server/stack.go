@@ -21,7 +21,6 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/totp"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
@@ -482,13 +481,11 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 
 // newHook builds the vault hook of o (off or log) with the freeze file.
 //
-// The freeze file's directory is checked at start-up (review L-2): it must
-// exist (a typo would leave an operator unable to freeze), and it and its
-// ancestors must not be writable by other users (secfile.CheckDir: owned by
-// the euid or root, not group/other-writable; a root-owned sticky ancestor
-// such as /tmp is accepted), because whoever can write there can delete the
-// file and lift the freeze. AllowWritableFreezeDir turns the second refusal
-// into a warning.
+// The freeze file's location is checked at start-up (resolveFreezeFile):
+// the directory must exist, and the resolved directory, its ancestors and
+// any symlink on the way must not be writable by other users (Unix; on
+// Windows only reparse points are refused). AllowWritableFreezeDir turns
+// the second refusal into a warning. The hook watches the resolved path.
 func newHook(o StackOptions) (hooks.Hook, []string, error) {
 	switch o.HookMode {
 	case "", "off", "log":
@@ -498,25 +495,20 @@ func newHook(o StackOptions) (hooks.Hook, []string, error) {
 	freezeFile := ""
 	var warnings []string
 	if o.FreezeFile != "" {
-		p, err := ExpandHome(o.FreezeFile)
-		if err != nil {
+		var problems []string
+		var err error
+		if freezeFile, problems, err = resolveFreezeFile(o.FreezeFile); err != nil {
 			return nil, nil, err
 		}
-		if freezeFile, err = filepath.Abs(p); err != nil {
-			return nil, nil, fmt.Errorf("freeze file: %w", err)
-		}
-		dir := filepath.Dir(freezeFile)
-		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-			return nil, nil, fmt.Errorf("freeze file %s: its directory %s does not exist or is not a directory: create it "+
-				"(owned by you, not writable by group or others)", freezeFile, dir)
-		}
-		if err := secfile.CheckDir(dir); err != nil {
+		if len(problems) > 0 {
+			text := strings.Join(problems, "; ")
 			if !o.AllowWritableFreezeDir {
-				return nil, nil, fmt.Errorf("freeze file %s: %w; another user who can write there could delete the file "+
-					"and lift the freeze (fix the directory, or pass --allow-writable-freeze-dir)", freezeFile, err)
+				return nil, nil, fmt.Errorf("freeze file %s: %s. Another user who can write there could delete or redirect "+
+					"the file and lift the freeze: use a directory owned by you or root that nobody else can write to "+
+					"(or pass --allow-writable-freeze-dir)", freezeFile, text)
 			}
-			warnings = append(warnings, fmt.Sprintf("--allow-writable-freeze-dir: the freeze file's directory is not "+
-				"protected (%v): another user could delete the file and lift the freeze", err))
+			warnings = append(warnings, "--allow-writable-freeze-dir: the freeze file's location is not protected ("+text+
+				"): another user could delete or redirect the file and lift the freeze")
 		}
 	}
 	h, err := hooks.FromConfig(hooks.Config{Mode: o.HookMode, FreezeFile: freezeFile})

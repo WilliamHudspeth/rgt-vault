@@ -752,7 +752,7 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	// vault takes a while to open (key derivation); a freeze signal sent
 	// meanwhile is buffered and applied as soon as the kill switch exists,
 	// instead of being swallowed.
-	freezeSigs := hooks.NotifyFreezeSignals()
+	freezeSigs := takeFreezeSignals() // started in main when possible (CaptureFreezeSignalsEarly)
 	defer freezeSigs.Stop()
 
 	tlsOn := cfg.tls.Enabled()
@@ -856,7 +856,9 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	freezeSigs.Attach(stack.Freeze) // replays a signal that arrived during start-up
 	logger.Printf("Hook: %s", stack.Hook.ID())
 	if ff := stack.Freeze.FreezeFile(); ff != "" {
-		logger.Printf("Kill switch: create %s to freeze the vault (SIGUSR1/SIGUSR2 on Unix too)", handlers.LogSafe(ff))
+		logger.Printf("Kill switch: create %s to freeze the vault (SIGUSR1/SIGUSR2 on Unix too); location checked: %s. "+
+			"The file is durable only if its directory survives restarts (not a systemd RuntimeDirectory=)",
+			handlers.LogSafe(ff), server.FreezeDirCheckScope())
 	} else {
 		logger.Printf("Kill switch: no --freeze-file; SIGUSR1 freezes and SIGUSR2 unfreezes (Unix only)")
 	}

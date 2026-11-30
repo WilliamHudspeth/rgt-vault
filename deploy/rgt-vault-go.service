@@ -107,6 +107,15 @@ Environment=APP_ENV=production
 # the store, which `init` creates):
 #   --require-approval --totp-secret-file /var/lib/rgt-vault/totp.secret \
 #   --harness-key-file /var/lib/rgt-vault/harness.key
+#
+# Optional kill switch (RGT-540): append
+#   --freeze-file /etc/rgt-vault/freeze/frozen
+# after `sudo install -d -o root -g root -m 0755 /etc/rgt-vault/freeze`.
+# While that file exists every vault operation and agent call is refused;
+# freeze with `sudo touch /etc/rgt-vault/freeze/frozen`, unfreeze with rm.
+# Do NOT put it under a RuntimeDirectory= (/run/rgt-vault): systemd deletes
+# that directory on every restart, which would silently lift the freeze.
+# `systemctl kill -s USR1 rgt-vault-go` also freezes, until the next restart.
 ExecStart=/opt/rgt-vault/bin/rgt-vault serve \
     --db /var/lib/rgt-vault/vault.db \
     --policy /etc/rgt-vault/policy.yaml \

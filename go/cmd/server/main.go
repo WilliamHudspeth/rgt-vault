@@ -34,6 +34,7 @@ import (
 )
 
 func main() {
+	servecmd.CaptureFreezeSignalsEarly() // RGT-540: this binary only serves
 	os.Exit(run(os.Args[1:], servecmd.Env{}))
 }
 

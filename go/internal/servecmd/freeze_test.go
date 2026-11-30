@@ -34,3 +34,45 @@ func TestFreezeAndHookFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestArgsRunServe(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"serve"}, true},
+		{[]string{"--db", "x.db", "serve", "--port", "0"}, true},
+		{[]string{"get", "k"}, false},
+		{[]string{"--", "serve"}, false},
+		{nil, false},
+	} {
+		if got := ArgsRunServe(c.args); got != c.want {
+			t.Errorf("%v: %v", c.args, got)
+		}
+	}
+	// The early capture is handed to the next Run exactly once.
+	CaptureFreezeSignalsEarly()
+	CaptureFreezeSignalsEarly()
+	first := takeFreezeSignals()
+	defer first.Stop()
+	second := takeFreezeSignals()
+	defer second.Stop()
+	if first == second {
+		t.Fatal("the early capture was handed out twice")
+	}
+}
+
+// --allow-writable-freeze-dir without --freeze-file is a mistake.
+func TestAllowWritableFreezeDirNeedsFreezeFile(t *testing.T) {
+	home := map[string]string{"HOME": t.TempDir()}
+	_, err := parse(flagsOf(func(f *Flags) { f.AllowWritableFreezeDir = true }), env(home))
+	if err == nil || !strings.Contains(err.Error(), "needs --freeze-file") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := parse(flagsOf(func(f *Flags) { f.AllowWritableFreezeDir, f.FreezeFile = true, "/x/freeze" }), env(home)); err != nil {
+		t.Fatal(err)
+	}
+	if NewCommand(Env{}, nil).Flags().Lookup("allow-writable-freeze-dir") == nil {
+		t.Fatal("flag not registered")
+	}
+}

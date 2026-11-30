@@ -22,22 +22,42 @@ The system fails closed under all error conditions:
   with `lstat`, so creating the file takes effect on the next request. A dangling symlink counts as present, and
   so does any error other than "does not exist" (a permission error freezes: fail closed).
 * **The in-memory freeze** is set: `SIGUSR1` sets it, `SIGUSR2` clears it (Unix only; on Windows use the file).
-  `serve` captures these signals from its first instruction, so a `SIGUSR1` sent while the vault is still opening
-  is applied as soon as it is open. The signal freeze lives in memory only: **any restart lifts it** (including a
-  systemd `Restart=`). Use the file for a durable freeze; a freeze file present at start-up makes `serve` start
-  frozen (audited as `VAULT_FROZEN`, "frozen at start-up").
+  `rgt-vault serve` starts capturing these signals in `main`, before it parses its flags or opens the vault, so a
+  `SIGUSR1` sent while the vault is still opening is applied as soon as it is open. (A signal that arrives in the
+  first moments of process start-up, before the Go runtime runs `main`, takes the default action and ends the
+  process.) The signal freeze lives in memory only: **any restart lifts it** (including a systemd `Restart=`). Use
+  the file for a durable freeze; a freeze file present at start-up makes `serve` start frozen (audited as
+  `VAULT_FROZEN`, "frozen at start-up").
+* Under a storm of `SIGUSR1`/`SIGUSR2`, POSIX may coalesce signals, so the end state is not defined; a single
+  `SIGUSR1` sent afterwards always freezes.
 
 Precedence: `SIGUSR2` clears only the in-memory freeze. It never lifts a freeze that the file still asserts; the
 refused unfreeze is logged, audited as `VAULT_UNFREEZE_REFUSED` and sent as a security event. Removing the file
 ends only the file's freeze: a freeze set by `SIGUSR1` stays until `SIGUSR2`. There is no HTTP or MCP endpoint
 that unfreezes, so an agent cannot lift a freeze through the vault.
 
-The freeze file's directory must exist at start-up, and it and its ancestors must be owned by the server's user or
-root and not writable by group or others (a root-owned sticky ancestor such as `/tmp` is accepted); otherwise
-`serve` refuses to start, because whoever can write there can delete the file and lift the freeze.
-`--allow-writable-freeze-dir` accepts such a directory with a warning. An agent running as the same Unix user as
-`serve` can still send `SIGUSR2` (which never lifts the file's freeze) or delete the file: run agents as a
-different user.
+**Where to put the freeze file.** A freeze file is durable only if its directory is. Do **not** use a systemd
+`RuntimeDirectory=` (such as `/run/rgt-vault`): systemd removes it on every stop or restart, and `/run` is a tmpfs
+that a reboot empties, so the freeze would silently end. Use a persistent, root-owned directory the operator
+controls, for example `/etc/rgt-vault/freeze/` (`sudo install -d -o root -g root -m 0755 /etc/rgt-vault/freeze`,
+then `--freeze-file /etc/rgt-vault/freeze/frozen`; freeze with `sudo touch /etc/rgt-vault/freeze/frozen`). The
+server only needs to look the file up, so a read-only `/etc` (`ProtectSystem=strict`) is fine.
+
+Checks at start-up:
+
+* The directory must exist, or `serve` refuses to start (a typo would leave you unable to freeze).
+* Symlinks in the directory part are resolved **once**, at start-up, and the server watches the resolved path; it
+  logs that path. A link retargeted later cannot make the server look elsewhere. The last component is not
+  resolved: any directory entry there, even a symlink, asserts the freeze.
+* **Unix:** the resolved directory and its ancestors, and the directory holding any symlink on the way, must be
+  owned by the server's user or root and not writable by group or others (a root-owned sticky ancestor such as
+  `/tmp` is accepted). Otherwise `serve` refuses to start, because whoever can write there can delete or redirect
+  the file and lift the freeze. `--allow-writable-freeze-dir` accepts it with a warning.
+* **Windows:** only the existence check and a refusal of reparse points (symlinks, junctions) apply; the directory's
+  ACL is **not** checked. Restrict it yourself so that only you, SYSTEM and Administrators can write to it.
+
+An agent running as the same Unix user as `serve` can still send `SIGUSR2` (which never lifts the file's freeze) or
+delete the file: run agents as a different user.
 
 While frozen:
 
@@ -50,8 +70,9 @@ While frozen:
   `--require-approval-for`) are denied when the freeze starts, nothing new is parked, and an approval that races
   the freeze is overridden; a secret leased just before the freeze is not handed out or sent to an action;
 * a honeytoken still trips: a lease, use or fingerprint of a decoy while frozen writes the same
-  `HONEYTOKEN_TRIGGERED` row as when not frozen and sends a security event; the caller gets the same 503 as for
-  any other name;
+  `HONEYTOKEN_TRIGGERED` row as when not frozen (bounded by the agent's lease rate limit, as when not frozen) and
+  sends a security event (at most one per token every 10 seconds, with the number suppressed); the caller gets the
+  same 503 as for any other name;
 * the operator can still read and verify the audit log, list the (empty) approval queue and deny requests;
 * `GET /healthz` with an audit or operator token shows `"frozen": true` and `"freeze_file"` (so the freeze file's
   path is visible to every audit-scope token); `rgt-vault status`

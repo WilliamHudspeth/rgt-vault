@@ -137,6 +137,10 @@ func mcpAgentLabel(flagVal string) string {
 }
 
 func main() {
+	if servecmd.ArgsRunServe(os.Args[1:]) {
+		// RGT-540: keep a SIGUSR1/SIGUSR2 sent while serve starts up.
+		servecmd.CaptureFreezeSignalsEarly()
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := runContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	stop()
