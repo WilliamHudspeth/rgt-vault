@@ -28,6 +28,10 @@ var ErrNotFound = errors.New("store: secret not found")
 // caller did not set SetSecretParams.AllowRequire2FADowngrade.
 var ErrRequire2FADowngrade = errors.New("store: new version would drop require_2fa")
 
+// ErrSecretExists is returned by AddHoneytokenUnlessSecret when a secret row
+// (any status) already has the requested (namespace, name).
+var ErrSecretExists = errors.New("store: a secret with that name exists")
+
 // ErrChecksum is the Go form of Python's ChecksumError: the stored checksum
 // does not match sha256(ciphertext). The GET_SECRET_FAILED audit row has been
 // committed. Errors wrap it with Python's message.
@@ -353,6 +357,32 @@ func (s *Store) AddHoneytoken(ctx context.Context, namespace, name string) error
 	return nil
 }
 
+// AddHoneytokenUnlessSecret is AddHoneytoken for the operator CLI: in the same
+// BEGIN IMMEDIATE transaction it refuses (ErrSecretExists) a name that
+// already has a secret row, because a decoy over a real secret would make
+// that secret unreadable (the honeytoken check runs before the fetch).
+func (s *Store) AddHoneytokenUnlessSecret(ctx context.Context, namespace, name string) error {
+	err := s.writeTx(ctx, func(tx *sql.Tx) error {
+		var one int
+		switch err := tx.QueryRowContext(ctx,
+			"SELECT 1 FROM secrets WHERE namespace = ? AND name = ? LIMIT 1", namespace, name).Scan(&one); {
+		case err == nil:
+			return ErrSecretExists
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO honeytokens (namespace, name) VALUES (?, ?)", namespace, name)
+		return err
+	})
+	if errors.Is(err, ErrSecretExists) {
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("store: add honeytoken: %w", err)
+	}
+	return nil
+}
+
 // IsHoneytoken reports whether (namespace, name) is a honeytoken.
 func (s *Store) IsHoneytoken(ctx context.Context, namespace, name string) (bool, error) {
 	var one int
@@ -364,6 +394,58 @@ func (s *Store) IsHoneytoken(ctx context.Context, namespace, name string) (bool,
 		return false, fmt.Errorf("store: read honeytokens: %w", err)
 	}
 	return true, nil
+}
+
+// Honeytoken is one registered decoy path.
+type Honeytoken struct {
+	Namespace string
+	Name      string
+}
+
+// ListHoneytokens returns every registered honeytoken, ordered by namespace
+// and then name. It reads the table only: unlike ListSecrets it writes no
+// audit row, because the CLI's `honeytoken list` is an offline operator
+// command.
+func (s *Store) ListHoneytokens(ctx context.Context) ([]Honeytoken, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT namespace, name FROM honeytokens ORDER BY namespace, name")
+	if err != nil {
+		return nil, fmt.Errorf("store: list honeytokens: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := []Honeytoken{}
+	for rows.Next() {
+		var h Honeytoken
+		if err := rows.Scan(&h.Namespace, &h.Name); err != nil {
+			return nil, fmt.Errorf("store: list honeytokens: %w", err)
+		}
+		out = append(out, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list honeytokens: %w", err)
+	}
+	return out, nil
+}
+
+// RemoveHoneytoken deletes (namespace, name) and reports whether a row was
+// removed. The caller writes the audit row (the vault layer does).
+func (s *Store) RemoveHoneytoken(ctx context.Context, namespace, name string) (bool, error) {
+	var removed bool
+	err := s.writeTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, "DELETE FROM honeytokens WHERE namespace = ? AND name = ?", namespace, name)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		removed = n > 0
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("store: remove honeytoken: %w", err)
+	}
+	return removed, nil
 }
 
 // SecretRecord is one row handed to the DEK-rotation rewrite.
