@@ -91,19 +91,16 @@ func distinctBytes(b []byte) int {
 	return n
 }
 
-// TightenFile restricts an existing secret file to its owner (0600). On
-// Windows POSIX modes are not meaningful and Chmod only toggles the
-// read-only attribute, so it is skipped there by the callers' tests, not
-// here: a failure is returned as is.
+// TightenFile restricts an existing secret file to its owner. On Unix that is
+// mode 0600 (and no setuid/setgid/sticky bit). On Windows POSIX modes are
+// meaningless (Chmod only toggles the read-only attribute), so the file gets
+// a protected DACL that grants full access to the current user and SYSTEM
+// only and drops every inherited entry (RGT-541). A failure is returned as
+// is.
 func TightenFile(path string) error {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
-	// Besides the permission bits, a setuid/setgid/sticky bit on a secret
-	// file is never wanted.
-	if fi.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0o600 {
-		return nil
-	}
-	return os.Chmod(path, 0o600)
+	return tightenFile(path, fi)
 }
