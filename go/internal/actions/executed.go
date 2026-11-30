@@ -18,14 +18,17 @@ type Executed struct {
 	// none; IPv6 literals bracketed).
 	Destination string
 	// Status is the response status class: "1xx" .. "5xx", or "error" when
-	// the request was sent but no response was read.
+	// the request was attempted but no response was read (e.g. a refused connection).
 	Status string
 }
 
 // AuditDetails is the details text of the ACTION_EXECUTED row.
 func (e Executed) AuditDetails() string {
-	return fmt.Sprintf("namespace=%s action=%s destination=%s status=%s",
-		e.Use.Namespace, e.Action, e.Destination, e.Status)
+	// agent= is repeated here, inside the hashed details, because the
+	// agent_id column is not part of the audit hash input: an UPDATE of the
+	// column alone would otherwise go unnoticed by verify-audit.
+	return fmt.Sprintf("namespace=%s agent=%s action=%s destination=%s status=%s",
+		e.Use.Namespace, e.Use.Agent, e.Action, e.Destination, e.Status)
 }
 
 // statusClass maps an HTTP status code to "2xx" and so on.

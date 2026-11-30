@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -37,7 +39,7 @@ func TestStackActionExecutedRow(t *testing.T) {
 		t.Fatalf("ACTION_EXECUTED rows = %d, want 1", len(rows))
 	}
 	row := rows[0]
-	want := "namespace=github action=http_get_with_auth destination=a.test:" + d.aPort + " status=2xx"
+	want := "namespace=github agent=coder action=http_get_with_auth destination=a.test:" + d.aPort + " status=2xx"
 	if row["details"] != want || row["agent_id"] != "coder" || row["secret_name"] != "GITHUB_TOKEN" {
 		t.Fatalf("row = %v, want details %q", row, want)
 	}
@@ -79,6 +81,50 @@ func TestStackActionExecutedRow(t *testing.T) {
 	}
 }
 
+// The agent_id column is not hashed, so the agent is also in the hashed
+// details: forging either breaks the chain or is visible next to the other.
+func TestStackActionExecutedAgentIsHashed(t *testing.T) {
+	d := newDestStackEnv(t, actions.DestinationsEnforce)
+	if code, m := d.use("coder", "github", "GITHUB_TOKEN", d.aURL("/ok")); code != http.StatusOK {
+		t.Fatalf("use: %d %v", code, m)
+	}
+	row := d.lastRow(vault.ActionExecutedEvent)
+	if !strings.Contains(row["details"].(string), " agent=coder ") {
+		t.Fatalf("details lack the agent: %v", row["details"])
+	}
+	db := d.rawDB()
+	// Forging the hashed details is caught.
+	if _, err := db.Exec(`UPDATE audit_logs SET details = REPLACE(details, 'agent=coder', 'agent=innocent') WHERE action = 'ACTION_EXECUTED'`); err != nil {
+		t.Fatal(err)
+	}
+	if m := d.mustOK("POST", "/v1/audit/verify", nil); m["ok"] != false {
+		t.Fatalf("forged agent in details verifies: %v", m)
+	}
+}
+
+// RGT-527: when the audit write fails after the request was sent, the result
+// is withheld with a stable, non-generic class and a "do not retry" text, on
+// both the use endpoint and the capability path.
+func TestStackActionExecutedAuditFailureClass(t *testing.T) {
+	d := newDestStackEnv(t, actions.DestinationsEnforce, func(c *actions.Config) {
+		c.OnExecuted = func(context.Context, actions.Executed) error { return errors.New("disk full") }
+	})
+	code, m := d.use("coder", "github", "GITHUB_TOKEN", d.aURL("/ok"))
+	detail, _ := m["detail"].(string)
+	if code != http.StatusInternalServerError || m["error"] != "AuditFailureAfterSendError" ||
+		!strings.Contains(detail, "WAS sent") || !strings.Contains(detail, "Do NOT retry") || strings.Contains(detail, "disk full") {
+		t.Fatalf("use: %d %v", code, m)
+	}
+	code, m = d.agent("POST", "/v1/capabilities/execute", map[string]any{
+		"capability": "secrets.use", "capability_token": d.sign("coder", "secrets.use", 1), "agent_id": "coder",
+		"payload": map[string]any{"secret_name": "GITHUB_TOKEN", "namespace": "github", "action": "http_get_with_auth",
+			"params": map[string]any{"url": d.aURL("/ok")}},
+	})
+	if code != http.StatusInternalServerError || m["error"] != "AuditFailureAfterSendError" {
+		t.Fatalf("capability: %d %v", code, m)
+	}
+}
+
 // The capability path (secrets.use) goes through the same registry.
 func TestStackActionExecutedCapabilityPath(t *testing.T) {
 	d := newDestStackEnv(t, actions.DestinationsEnforce)
@@ -92,7 +138,7 @@ func TestStackActionExecutedCapabilityPath(t *testing.T) {
 	}
 	rows := rowsOf(d, vault.ActionExecutedEvent)
 	if len(rows) != 1 || rows[0]["agent_id"] != "coder" ||
-		rows[0]["details"] != "namespace=github action=http_get_with_auth destination=a.test:"+d.aPort+" status=2xx" {
+		rows[0]["details"] != "namespace=github agent=coder action=http_get_with_auth destination=a.test:"+d.aPort+" status=2xx" {
 		t.Fatalf("rows = %v", rows)
 	}
 }

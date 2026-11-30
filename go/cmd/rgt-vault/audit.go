@@ -15,7 +15,6 @@ import (
 	"path"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -30,7 +29,7 @@ var (
 	auditFollowPoll   = 2 * time.Second
 	auditFollowFetch  = 1000 // rows fetched per poll (the server maximum)
 	auditDetailRunes  = 100  // table detail width without --wide
-	auditNoiseActions = []string{"HTTP_API", "HTTP_OPERATOR", "HOOK_*"}
+	auditNoiseActions = []string{"HTTP_API", "HTTP_OPERATOR"}
 )
 
 // auditEntry is one row of GET /v1/audit. Raw keeps the exact bytes so a
@@ -63,9 +62,19 @@ func globMatch(pat, s string) bool {
 	return ok
 }
 
-// agentOf is the row's agent: the agent_id column, or, for the vault's own
+// agentOf is the row's agent: the agent= of an ACTION_EXECUTED row's hashed
+// details, else the agent_id column, or, for the vault's own
 // lease rows (which leave agent_id empty), the "Agent: NAME" in the details.
 func agentOf(e auditEntry) string {
+	// An ACTION_EXECUTED row repeats the agent inside its hashed details
+	// (the agent_id column is not hashed), so that value is the verified one.
+	if e.Action == "ACTION_EXECUTED" && e.Details != nil {
+		for _, f := range strings.Fields(*e.Details) {
+			if v, ok := strings.CutPrefix(f, "agent="); ok {
+				return v
+			}
+		}
+	}
 	if e.AgentID != nil && *e.AgentID != "" {
 		return *e.AgentID
 	}
@@ -87,13 +96,28 @@ func agentOf(e auditEntry) string {
 	return rest[:end]
 }
 
-func (f auditFilter) match(e auditEntry) bool {
-	if f.noNoise {
-		for _, p := range auditNoiseActions {
-			if globMatch(p, e.Action) {
-				return false
-			}
+// isNoise reports the rows --no-noise hides: request rows, and hook rows whose
+// decision is "allow". A hook DENY or FREEZE is recorded only as a HOOK_<OP>
+// row (details {"decision": "deny", ...}); it stays visible, as does a hook
+// row whose decision cannot be read.
+func isNoise(e auditEntry) bool {
+	for _, p := range auditNoiseActions {
+		if globMatch(p, e.Action) {
+			return true
 		}
+	}
+	if !globMatch("HOOK_*", e.Action) || e.Details == nil {
+		return false
+	}
+	var d struct {
+		Decision string `json:"decision"`
+	}
+	return json.Unmarshal([]byte(*e.Details), &d) == nil && d.Decision == "allow"
+}
+
+func (f auditFilter) match(e auditEntry) bool {
+	if f.noNoise && isNoise(e) {
+		return false
 	}
 	if len(f.actions) > 0 {
 		ok := false
@@ -229,16 +253,62 @@ func tableRow(e auditEntry, detailRunes int) []string {
 		dash(printable(agentOf(e), 40)), dash(printable(sec, 60)), dash(printable(d, detailRunes))}
 }
 
-// writeTable prints entries (given oldest first) as an aligned table.
-func writeTable(w io.Writer, es []auditEntry, header bool, detailRunes int) error {
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if header {
-		fmt.Fprintln(tw, "ID\tTIME (UTC)\tACTION\tAGENT\tSECRET\tDETAIL")
+// tableLayout holds the column widths so the rows printed by later --follow
+// polls line up with the first table. A longer cell only widens its own row.
+type tableLayout struct {
+	w     [5]int
+	sized bool
+}
+
+var tableHeader = []string{"ID", "TIME (UTC)", "ACTION", "AGENT", "SECRET", "DETAIL"}
+
+func (l *tableLayout) line(w io.Writer, cells []string) error {
+	var b strings.Builder
+	for i := 0; i < 5; i++ {
+		b.WriteString(cells[i])
+		for n := utf8.RuneCountInString(cells[i]); n < l.w[i]+2; n++ {
+			b.WriteByte(' ')
+		}
 	}
+	b.WriteString(cells[5])
+	b.WriteByte('\n')
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+// write prints es (oldest first) and, when header is set, the header. The
+// first call sizes the columns to its rows; later calls reuse them.
+func (l *tableLayout) write(w io.Writer, es []auditEntry, header bool, detailRunes int) error {
+	rows := make([][]string, 0, len(es))
 	for _, e := range es {
-		fmt.Fprintln(tw, strings.Join(tableRow(e, detailRunes), "\t"))
+		rows = append(rows, tableRow(e, detailRunes))
 	}
-	return tw.Flush()
+	if !l.sized {
+		l.sized = true
+		for _, r := range append([][]string{tableHeader}, rows...) {
+			for i := 0; i < 5; i++ {
+				if n := utf8.RuneCountInString(r[i]); n > l.w[i] {
+					l.w[i] = n
+				}
+			}
+		}
+	}
+	if header {
+		if err := l.line(w, tableHeader); err != nil {
+			return err
+		}
+	}
+	for _, r := range rows {
+		if err := l.line(w, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeTable(w io.Writer, es []auditEntry, header bool, detailRunes int) error {
+	var l tableLayout
+	return l.write(w, es, header, detailRunes)
 }
 
 // reversed returns es oldest first (the server answers newest first).
@@ -260,15 +330,22 @@ func filterEntries(es []auditEntry, f auditFilter) []auditEntry {
 	return out
 }
 
-// writeJSONEntries prints {"entries":[...]} with the entries' own bytes.
-func writeJSONEntries(w io.Writer, es []auditEntry) error {
+// writeJSONEntries prints {"entries":[...]} with the entries' own bytes. When
+// the filter searched only part of the log, truncated and scanned say so, in
+// the shape the server uses for its own filtered reads (RGT-376).
+func writeJSONEntries(w io.Writer, es []auditEntry, truncated bool, scanned int) error {
 	raws := make([]json.RawMessage, 0, len(es))
 	for _, e := range es {
 		raws = append(raws, e.raw)
 	}
+	if !truncated {
+		scanned = 0
+	}
 	b, err := json.Marshal(struct {
-		Entries []json.RawMessage `json:"entries"`
-	}{raws})
+		Entries   []json.RawMessage `json:"entries"`
+		Truncated bool              `json:"truncated,omitempty"`
+		Scanned   int               `json:"scanned,omitempty"`
+	}{raws, truncated, scanned})
 	if err != nil {
 		return err
 	}
@@ -312,7 +389,33 @@ func (o *auditOptions) build() error {
 	return nil
 }
 
-func (c *cli) runAuditCmd(ctx context.Context, o auditOptions) error {
+// auditNotes writes the stderr notes a filtered read needs so that an empty or
+// short answer is never mistaken for "no such event" (RGT-376): the filter ran
+// over the newest rows only, and --since cannot judge a row whose timestamp
+// does not parse.
+func auditNotes(errw io.Writer, o auditOptions, es []auditEntry) (truncated bool) {
+	if !o.filter.active() {
+		return false
+	}
+	if len(es) >= o.limit {
+		truncated = true
+		fmt.Fprintf(errw, "note: searched only the newest %d rows; older rows may match. Raise --limit (up to 1000) to search further.\n", len(es))
+	}
+	if !o.filter.since.IsZero() {
+		bad := 0
+		for _, e := range es {
+			if _, err := time.Parse(time.RFC3339Nano, e.Timestamp); err != nil {
+				bad++
+			}
+		}
+		if bad > 0 {
+			fmt.Fprintf(errw, "note: %d row(s) with an unreadable timestamp were left out by --since.\n", bad)
+		}
+	}
+	return truncated
+}
+
+func (c *cli) runAuditCmd(ctx context.Context, o auditOptions, errw io.Writer) error {
 	if err := o.build(); err != nil {
 		return err
 	}
@@ -332,10 +435,13 @@ func (c *cli) runAuditCmd(ctx context.Context, o auditOptions) error {
 			fmt.Fprintln(c.stdout, strings.TrimSpace(string(body)))
 			return nil
 		case !asTable:
-			return writeJSONEntries(c.stdout, filterEntries(es, o.filter))
+			truncated := auditNotes(io.Discard, o, es)
+			return writeJSONEntries(c.stdout, filterEntries(es, o.filter), truncated, len(es))
 		}
+		auditNotes(errw, o, es)
 		return writeTable(c.stdout, reversed(filterEntries(es, o.filter)), true, detail)
 	}
+	auditNotes(errw, o, es)
 	return c.auditFollow(ctx, o, asTable, detail, es)
 }
 
@@ -343,6 +449,7 @@ func (c *cli) runAuditCmd(ctx context.Context, o auditOptions) error {
 // With --json each row is one compact JSON object per line.
 func (c *cli) auditFollow(ctx context.Context, o auditOptions, asTable bool, detail int, es []auditEntry) error {
 	var last int64
+	var layout tableLayout
 	emit := func(batch []auditEntry, header bool) error { // batch is oldest first
 		for _, e := range batch {
 			if e.ID > last {
@@ -354,7 +461,7 @@ func (c *cli) auditFollow(ctx context.Context, o auditOptions, asTable bool, det
 			if len(batch) == 0 && !header {
 				return nil
 			}
-			return writeTable(c.stdout, batch, header, detail)
+			return layout.write(c.stdout, batch, header, detail)
 		}
 		for _, e := range batch {
 			if _, err := fmt.Fprintln(c.stdout, string(bytes.TrimSpace(e.raw))); err != nil {
@@ -403,17 +510,19 @@ func newAuditCmd(newOperatorCLI func() *cli) *cobra.Command {
 			"secret, detail. When stdout is not a terminal, or with --json, the output is the server's JSON\n" +
 			"unchanged ({\"entries\": [...]}, newest first); --table forces the table.\n\n" +
 			"Filters run in the client over the newest --limit rows (at most 1000), so a filter can only\n" +
-			"find rows inside that window: raise --limit to look further back. With a filter, --json prints\n" +
-			"{\"entries\": [...]} with only the matching entries.\n\n" +
+			"find rows inside that window: raise --limit to look further back. When the window was full,\n" +
+			"a note on stderr says so (and --json adds \"truncated\": true and \"scanned\": N), so an empty\n" +
+			"answer is not read as \"no such event\". With a filter, --json prints {\"entries\": [...]} with\n" +
+			"only the matching entries.\n\n" +
 			"  --action GLOB    action name, e.g. ACTION_EXECUTED or 'LEASE_*' (repeatable, case-insensitive)\n" +
 			"  --agent NAME     rows of one agent (agent_id, or the \"Agent: NAME\" in lease rows)\n" +
 			"  --secret NAME    rows of one secret (name only; rows do not store the namespace)\n" +
 			"  --since WHEN     a duration (90m, 36h, 7d) or an RFC3339 time or date\n" +
-			"  --no-noise       hide HTTP_API, HTTP_OPERATOR and HOOK_* rows\n" +
+			"  --no-noise       hide HTTP_API and HTTP_OPERATOR rows and HOOK_* rows the hook allowed\n" +
 			"  --follow         keep printing new rows (poll); with --json one object per line",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return newOperatorCLI().runAuditCmd(cmd.Context(), o)
+			return newOperatorCLI().runAuditCmd(cmd.Context(), o, cmd.ErrOrStderr())
 		},
 	}
 	fl := cmd.Flags()
@@ -425,7 +534,7 @@ func newAuditCmd(newOperatorCLI func() *cli) *cobra.Command {
 	fl.StringVar(&o.agent, "agent", "", "only rows of this agent")
 	fl.StringVar(&o.secret, "secret", "", "only rows of this secret name")
 	fl.StringVar(&o.sin, "since", "", "only rows newer than a duration (90m, 7d) or an RFC3339 time")
-	fl.BoolVar(&o.noNoise, "no-noise", false, "hide HTTP_API, HTTP_OPERATOR and HOOK_* rows")
+	fl.BoolVar(&o.noNoise, "no-noise", false, "hide HTTP_API, HTTP_OPERATOR and allowed HOOK_* rows")
 	fl.BoolVar(&o.follow, "follow", false, "keep printing new rows until interrupted")
 	return cmd
 }

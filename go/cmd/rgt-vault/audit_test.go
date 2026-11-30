@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,11 +77,11 @@ func TestAuditTable(t *testing.T) {
 		t.Fatal(out)
 	}
 	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
-	if len(lines) != 8 || !strings.HasPrefix(lines[0], "ID  ") {
+	if len(lines) != 10 || !strings.HasPrefix(lines[0], "ID  ") {
 		t.Fatalf("lines = %d\n%s", len(lines), out)
 	}
 	// Oldest first; columns line up on the same offsets in every row.
-	if got := strings.Join(ids(out), ","); got != "3,4,5,6,7,8,9" {
+	if got := strings.Join(ids(out), ","); got != "3,4,5,6,7,8,9,10,11" {
 		t.Fatalf("ids = %s", got)
 	}
 	col := strings.Index(lines[0], "ACTION")
@@ -124,7 +126,7 @@ func TestAuditFilters(t *testing.T) {
 		args []string
 		want string // ids, oldest first
 	}{
-		{"none", nil, "3,4,5,6,7,8,9"},
+		{"none", nil, "3,4,5,6,7,8,9,10,11"},
 		{"action exact", []string{"--action", "ACTION_EXECUTED"}, "7"},
 		{"action case-insensitive glob", []string{"--action", "lease_*"}, "6,8"},
 		{"action repeatable", []string{"--action", "ACTION_EXECUTED", "--action", "SET_*"}, "3,7"},
@@ -132,11 +134,13 @@ func TestAuditFilters(t *testing.T) {
 		{"agent in lease details", []string{"--agent", "coder"}, "6,7,8"},
 		{"agent no partial match", []string{"--agent", "code"}, ""},
 		{"secret", []string{"--secret", "OTHER"}, "3,4"},
-		{"since duration", []string{"--since", "45m"}, "5,6,7,8,9"},
-		{"since days", []string{"--since", "1d"}, "4,5,6,7,8,9"},
-		{"since rfc3339", []string{"--since", "2026-11-29T12:00:07Z"}, "7,8,9"},
-		{"since date", []string{"--since", "2026-11-29"}, "4,5,6,7,8,9"},
-		{"no-noise", []string{"--no-noise"}, "3,4,6,7,8"},
+		{"since duration", []string{"--since", "45m"}, "5,6,7,8,9,10,11"},
+		{"since days", []string{"--since", "1d"}, "4,5,6,7,8,9,10,11"},
+		{"since rfc3339", []string{"--since", "2026-11-29T12:00:07Z"}, "7,8,9,10,11"},
+		{"since date", []string{"--since", "2026-11-29"}, "4,5,6,7,8,9,10,11"},
+		// HTTP_API (9) and HTTP_OPERATOR (11) and the allowed HOOK_READ (5) are
+		// hidden; the hook DENY (10) is not.
+		{"no-noise", []string{"--no-noise"}, "3,4,6,7,8,10"},
 		{"combined", []string{"--no-noise", "--agent", "coder", "--secret", "GITHUB_TOKEN", "--since", "1h"}, "6,7,8"},
 	}
 	for _, c := range cases {
@@ -156,7 +160,7 @@ func TestAuditFilters(t *testing.T) {
 	}
 	// --json with a filter: the matching entries only, bytes unchanged.
 	code, out, _, _ := auditCLI(t, auditFixture(t), "--json", "--action", "ACTION_EXECUTED")
-	want := `{"entries":[{"id":7,"action":"ACTION_EXECUTED","secret_name":"GITHUB_TOKEN","timestamp":"2026-11-29T12:00:07+00:00","details":"namespace=github action=http_get_with_auth destination=api.github.com:443 status=2xx","prev_hash":"h6","entry_hash":"h7","policy_hash":"p","agent_id":"coder"}]}` + "\n"
+	want := `{"entries":[{"id":7,"action":"ACTION_EXECUTED","secret_name":"GITHUB_TOKEN","timestamp":"2026-11-29T12:00:07+00:00","details":"namespace=github agent=coder action=http_get_with_auth destination=api.github.com:443 status=2xx","prev_hash":"h6","entry_hash":"h7","policy_hash":"p","agent_id":"coder"}]}` + "\n"
 	if code != 0 || out != want {
 		t.Fatalf("filtered json: %d %q", code, out)
 	}
@@ -210,7 +214,7 @@ func TestAuditFollow(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if calls.Add(1) == 2 {
-			rows = append(rows, row(3, "ACTION_EXECUTED"), row(4, "HTTP_API"))
+			rows = append(rows, row(3, "HTTP_API"), row(4, "ACTION_EXECUTED"))
 		}
 		var rev []string
 		for i := len(rows) - 1; i >= 0; i-- {
@@ -246,6 +250,16 @@ func TestAuditFollow(t *testing.T) {
 			case <-time.After(5 * time.Millisecond):
 			}
 		}
+		// Let at least two more polls run after the new rows appeared: a row
+		// that is printed again by a later poll (an id comparison that is
+		// off by one) would show twice.
+		for calls.Load() < 5 {
+			select {
+			case <-deadline:
+				t.Fatalf("too few polls: %d", calls.Load())
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
 		cancel()
 		if code := <-done; code != 0 {
 			t.Fatalf("exit %d: %s", code, sb.String())
@@ -255,6 +269,19 @@ func TestAuditFollow(t *testing.T) {
 			strings.Index(out, "SET_SECRET") > strings.Index(out, "LEASE_GRANTED") ||
 			strings.Index(out, "LEASE_GRANTED") > strings.Index(out, "ACTION_EXECUTED") {
 			t.Fatalf("json=%v follow output:\n%s", asJSON, out)
+		}
+		if !asJSON {
+			if strings.Count(out, "ID  ") != 1 {
+				t.Fatalf("header printed %d times:\n%s", strings.Count(out, "ID  "), out)
+			}
+			// Rows of later polls line up with the first table.
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			col := strings.Index(lines[0], "ACTION")
+			for _, l := range lines[1:] {
+				if len(l) <= col || l[col-1] != ' ' || l[col] == ' ' {
+					t.Fatalf("misaligned follow row %q in\n%s", l, out)
+				}
+			}
 		}
 	}
 }
@@ -300,4 +327,84 @@ func (s *syncBuilder) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+// limitServer answers like the real server: the newest `limit` rows of the
+// fixture (newest first).
+func limitServer(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	all, err := parseEntries([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if n < 1 || n > len(all) {
+			n = len(all)
+		}
+		raws := make([]json.RawMessage, 0, n)
+		for _, e := range all[:n] {
+			raws = append(raws, e.raw)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"entries": raws})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// RGT-376 rule: a filtered read that searched only the newest `limit` rows
+// says so; an empty answer must not read as "no such event".
+func TestAuditFilterWindowNote(t *testing.T) {
+	isolateEnv(t)
+	srv := limitServer(t, auditFixture(t))
+	runA := func(args ...string) (int, string, string) {
+		return runCLI(t, "", append([]string{"--host", srv.URL, "--token", cliToken, "audit"}, args...)...)
+	}
+	// ACTION_EXECUTED is row 7 of 9: the newest 3 rows do not reach it.
+	code, out, errb := runA("--table", "--limit", "3", "--action", "ACTION_EXECUTED")
+	if code != 0 || strings.Count(out, "\n") != 1 || !strings.Contains(errb, "searched only the newest 3 rows") {
+		t.Fatalf("table: %d out=%q err=%q", code, out, errb)
+	}
+	code, out, errb = runA("--json", "--limit", "3", "--action", "ACTION_EXECUTED")
+	if code != 0 || out != `{"entries":[],"truncated":true,"scanned":3}`+"\n" || errb != "" {
+		t.Fatalf("json: %d out=%q err=%q", code, out, errb)
+	}
+	// A full window that does contain the row still warns: older rows may match too.
+	if _, _, errb = runA("--table", "--limit", "5", "--action", "ACTION_EXECUTED"); !strings.Contains(errb, "newest 5 rows") {
+		t.Fatalf("full window: %q", errb)
+	}
+	// A window larger than the log, or no filter: nothing to warn about.
+	for _, args := range [][]string{{"--table", "--limit", "100", "--action", "ACTION_EXECUTED"}, {"--table", "--limit", "3"}} {
+		if _, out, errb = runA(args...); errb != "" || out == "" {
+			t.Fatalf("%v: out=%q err=%q", args, out, errb)
+		}
+	}
+	code, out, _ = runA("--json", "--limit", "100", "--action", "ACTION_EXECUTED")
+	if code != 0 || strings.Contains(out, "truncated") {
+		t.Fatalf("json no warning: %q", out)
+	}
+}
+
+// The agent_id column is not part of the audit hash input, so an
+// ACTION_EXECUTED row's agent is read from its hashed details.
+func TestAuditExecutedAgentFromHashedDetails(t *testing.T) {
+	body := `{"entries":[{"id":1,"action":"ACTION_EXECUTED","secret_name":"T","timestamp":"2026-11-29T12:00:07+00:00","details":"namespace=github agent=coder action=http_get_with_auth destination=a.example:443 status=2xx","prev_hash":null,"entry_hash":"h","policy_hash":null,"agent_id":"innocent"}]}`
+	_, out, _, _ := auditCLI(t, body, "--table")
+	if !strings.Contains(out, "coder") || strings.Contains(out, "innocent") {
+		t.Fatalf("table shows the unhashed column: %q", out)
+	}
+	if _, out, _, _ = auditCLI(t, body, "--table", "--agent", "innocent"); strings.Count(out, "\n") != 1 {
+		t.Fatalf("--agent matched the tampered column: %q", out)
+	}
+	if _, out, _, _ = auditCLI(t, body, "--table", "--agent", "coder"); strings.Count(out, "\n") != 2 {
+		t.Fatalf("--agent coder: %q", out)
+	}
+}
+
+func TestAuditSinceUnreadableTimestamp(t *testing.T) {
+	body := `{"entries":[{"id":1,"action":"X","secret_name":null,"timestamp":"garbage","details":null,"prev_hash":null,"entry_hash":"h","policy_hash":null,"agent_id":null}]}`
+	_, out, errb, _ := auditCLI(t, body, "--table", "--since", "1h")
+	if strings.Count(out, "\n") != 1 || !strings.Contains(errb, "1 row(s) with an unreadable timestamp") {
+		t.Fatalf("out=%q err=%q", out, errb)
+	}
 }

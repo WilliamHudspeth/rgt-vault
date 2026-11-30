@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/netguard"
 )
 
 type execSink struct {
@@ -64,7 +66,7 @@ func TestExecutedStatusClasses(t *testing.T) {
 				t.Fatalf("%s: details %q contain %q", path, d, bad)
 			}
 		}
-		if d != "namespace=github action=http_get_with_auth destination="+u.Host+" status="+want {
+		if d != "namespace=github agent=coder action=http_get_with_auth destination="+u.Host+" status="+want {
 			t.Fatalf("details = %q", d)
 		}
 	}
@@ -118,7 +120,7 @@ func TestExecutedHookFailureWithholdsResult(t *testing.T) {
 	cfg.OnExecuted = sink.hook
 	r := registry(t, cfg)
 	out, err := r.Execute(useCtx(), "http_get_with_auth", []byte(testSecret), map[string]any{"url": srv.URL})
-	if err == nil || out != nil || !strings.Contains(err.Error(), "audit row could not be written") ||
+	if err == nil || out != nil || !strings.Contains(err.Error(), "audit write failed") ||
 		strings.Contains(err.Error(), "disk full") {
 		t.Fatalf("out=%v err=%v", out, err)
 	}
@@ -194,4 +196,38 @@ func TestExecutedRedirectRefusedAfterFirstHop(t *testing.T) {
 		t.Fatalf("rows = %+v", sink.rows)
 	}
 	e.assertBUntouched()
+}
+
+type refuseDial struct{}
+
+func (refuseDial) CheckDial(context.Context, string, int) error {
+	return &Error{kind: ErrDestinationRefused, msg: "dial refused"}
+}
+func (refuseDial) CheckRedirect(context.Context, *url.URL, *url.URL) error { return nil }
+
+// A dial the backstop refuses sends nothing: it is not an executed action.
+func TestExecutedDialRefusedNoRecord(t *testing.T) {
+	srv, cfg := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("x")) }))
+	sink := &execSink{}
+	cfg.OnExecuted = sink.hook
+	r := registry(t, cfg)
+	ctx := netguard.WithHostCheck(useCtx(), refuseDial{})
+	_, err := r.Execute(ctx, "http_get_with_auth", []byte(testSecret), map[string]any{"url": srv.URL})
+	if !errors.Is(err, ErrDestinationRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(sink.rows) != 0 {
+		t.Fatalf("rows = %+v", sink.rows)
+	}
+}
+
+func TestExecutedAuditFailureIsItsOwnClass(t *testing.T) {
+	srv, cfg := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("x")) }))
+	cfg.OnExecuted = (&execSink{err: errors.New("disk full")}).hook
+	r := registry(t, cfg)
+	_, err := r.Execute(useCtx(), "http_get_with_auth", []byte(testSecret), map[string]any{"url": srv.URL})
+	if !errors.Is(err, ErrAuditAfterSend) || errors.Is(err, ErrActionExecution) ||
+		!strings.Contains(err.Error(), "Do NOT retry") {
+		t.Fatalf("err = %v", err)
+	}
 }

@@ -12,7 +12,7 @@ func TestAuditViewShowsActionExecuted(t *testing.T) {
 	m.loaded, m.mode = true, modeAudit
 	m.auditEntries = []AuditEntry{
 		{Timestamp: "2026-11-29T12:00:07+00:00", Event: "ACTION_EXECUTED", Principal: "coder",
-			Detail: "namespace=github action=http_get_with_auth destination=api.github.com:443 status=2xx"},
+			Detail: "namespace=github agent=coder action=http_get_with_auth destination=api.github.com:443 status=2xx"},
 	}
 	out := m.View()
 	for _, want := range []string{"12:00:07", "ACTION_EXECUTED", "coder", "api.github.com:443 2xx http_get"} {
@@ -36,7 +36,7 @@ func TestAuditDetailTextFallbacks(t *testing.T) {
 
 func TestAuditDetailTextExecuted(t *testing.T) {
 	e := AuditEntry{Event: "ACTION_EXECUTED",
-		Detail: "namespace=github action=http_get_with_auth destination=api.github.com:443 status=2xx"}
+		Detail: "namespace=github agent=coder action=http_get_with_auth destination=api.github.com:443 status=2xx"}
 	if got := auditDetailText(e); got != "api.github.com:443 2xx http_get_with_auth" {
 		t.Fatalf("got %q", got)
 	}

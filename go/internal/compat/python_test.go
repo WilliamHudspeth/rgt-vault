@@ -81,9 +81,9 @@ func TestPythonOpensGoModifiedVault(t *testing.T) {
 			// in agent_id; no path or query), are part of the chain Python
 			// verifies below.
 			e.auditExecuted(t, "coder", "go", "after-rotation",
-				"namespace=go action=http_get_with_auth destination=api.example.com:443 status=2xx")
+				"namespace=go agent=coder action=http_get_with_auth destination=api.example.com:443 status=2xx")
 			e.auditExecuted(t, "coder", "go", "after-rotation",
-				"namespace=go action=http_post_with_auth destination=[2001:db8::1]:8443 status=error")
+				"namespace=go agent=coder action=http_post_with_auth destination=[2001:db8::1]:8443 status=error")
 			expect = append(expect,
 				pyExpect{"go", "written-by-go", 1}, pyExpect{"go", "written-by-go", 2},
 				pyExpect{"go", "written-by-go", 0}, pyExpect{"go", "revoked", 1},
