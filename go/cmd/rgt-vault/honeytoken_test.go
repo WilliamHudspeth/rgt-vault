@@ -231,6 +231,13 @@ func TestHoneytokenErrors(t *testing.T) {
 	if code, _, stderr := e.cli("", "honeytoken", "add", "--namespace", "prod", "bad/name"); code != 1 {
 		t.Errorf("invalid name: exit %d err %q", code, stderr)
 	}
+	// A name that already holds a real secret is refused and nothing is registered.
+	if code, _, stderr := e.cli("", "honeytoken", "add", "--namespace", "prod", "seed"); code != 1 || !strings.Contains(stderr, "existing secret") {
+		t.Errorf("add over a real secret: exit %d err %q", code, stderr)
+	}
+	if code, out, _ := e.cli("", "honeytoken", "list"); code != 0 || out != "" {
+		t.Errorf("list after refused add: exit %d out %q", code, out)
+	}
 	if code, _, stderr := e.cli("", "honeytoken", "remove", "--namespace", "prod", "nope"); code != 1 || !strings.Contains(stderr, "no honeytoken") {
 		t.Errorf("remove missing: exit %d err %q", code, stderr)
 	}

@@ -28,6 +28,10 @@ var ErrNotFound = errors.New("store: secret not found")
 // caller did not set SetSecretParams.AllowRequire2FADowngrade.
 var ErrRequire2FADowngrade = errors.New("store: new version would drop require_2fa")
 
+// ErrSecretExists is returned by AddHoneytokenUnlessSecret when a secret row
+// (any status) already has the requested (namespace, name).
+var ErrSecretExists = errors.New("store: a secret with that name exists")
+
 // ErrChecksum is the Go form of Python's ChecksumError: the stored checksum
 // does not match sha256(ciphertext). The GET_SECRET_FAILED audit row has been
 // committed. Errors wrap it with Python's message.
@@ -347,6 +351,32 @@ func (s *Store) AddHoneytoken(ctx context.Context, namespace, name string) error
 		_, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO honeytokens (namespace, name) VALUES (?, ?)", namespace, name)
 		return err
 	})
+	if err != nil {
+		return fmt.Errorf("store: add honeytoken: %w", err)
+	}
+	return nil
+}
+
+// AddHoneytokenUnlessSecret is AddHoneytoken for the operator CLI: in the same
+// BEGIN IMMEDIATE transaction it refuses (ErrSecretExists) a name that
+// already has a secret row, because a decoy over a real secret would make
+// that secret unreadable (the honeytoken check runs before the fetch).
+func (s *Store) AddHoneytokenUnlessSecret(ctx context.Context, namespace, name string) error {
+	err := s.writeTx(ctx, func(tx *sql.Tx) error {
+		var one int
+		switch err := tx.QueryRowContext(ctx,
+			"SELECT 1 FROM secrets WHERE namespace = ? AND name = ? LIMIT 1", namespace, name).Scan(&one); {
+		case err == nil:
+			return ErrSecretExists
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO honeytokens (namespace, name) VALUES (?, ?)", namespace, name)
+		return err
+	})
+	if errors.Is(err, ErrSecretExists) {
+		return err
+	}
 	if err != nil {
 		return fmt.Errorf("store: add honeytoken: %w", err)
 	}
