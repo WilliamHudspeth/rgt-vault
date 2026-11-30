@@ -73,7 +73,7 @@ func (ts *TokenStore) Write(token string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("failed to create token directory: %w", err)
 	}
-	if err := os.WriteFile(ts.Path, []byte(strings.TrimSpace(token)+"\n"), 0600); err != nil {
+	if err := writeSecretFile(ts.Path, []byte(strings.TrimSpace(token)+"\n")); err != nil {
 		return fmt.Errorf("failed to write token file: %w", err)
 	}
 	return nil

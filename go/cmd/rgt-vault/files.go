@@ -7,8 +7,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/keychain"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/servecmd"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
@@ -22,10 +24,18 @@ import (
 // With overwrite false an existing file is never touched: the move is a
 // no-clobber hard link, so two concurrent `init` runs cannot both win, and
 // created is false. With overwrite true the file is replaced.
+//
+// On Windows, 0600 means nothing: a file made with os.CreateTemp inherits the
+// directory's ACL (SYSTEM, Administrators, the user). There the file is made
+// by package secfile with a protected owner+SYSTEM DACL set at creation time
+// (RGT-541), through the same temp-and-move steps.
 func writeSecretFile(path string, data []byte, overwrite bool) (created bool, err error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return false, fmt.Errorf("creating directory for %s: %w", path, err)
+	}
+	if runtime.GOOS == "windows" {
+		return writeSecretFileWindows(path, data, overwrite)
 	}
 	tmp, err := os.CreateTemp(dir, ".rgt-*")
 	if err != nil {
@@ -69,6 +79,26 @@ func writeSecretFile(path string, data []byte, overwrite bool) (created bool, er
 		return false, fmt.Errorf("writing %s: %w", path, err)
 	}
 	return true, nil
+}
+
+// writeSecretFileWindows is writeSecretFile on Windows: secfile creates the
+// file exclusively (CREATE_NEW, no overwrite, no race) or replaces it through
+// a protected temp file, both with an owner+SYSTEM DACL from the first byte.
+func writeSecretFileWindows(path string, data []byte, overwrite bool) (bool, error) {
+	if overwrite {
+		if err := secfile.ReplaceSecret(path, data); err != nil {
+			return false, fmt.Errorf("writing %s: %w", path, err)
+		}
+		return true, nil
+	}
+	err := secfile.CreateSecret(path, data)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, fs.ErrExist):
+		return false, nil
+	}
+	return false, fmt.Errorf("writing %s: %w", path, err)
 }
 
 // vaultFileExists reports whether a vault already lives at db: the database

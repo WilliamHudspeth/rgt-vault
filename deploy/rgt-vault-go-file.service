@@ -1,0 +1,137 @@
+[Unit]
+Description=rgt-vault Go server (persistent vault, bearer-token API; master key from an encrypted credential)
+Documentation=https://github.com/WilliamHudspeth/rgt-vault
+After=network.target
+
+[Service]
+Type=simple
+
+# --- the trust boundary ------------------------------------------------ #
+# Same model as deploy/rgt-vault.service: the daemon runs as its own
+# unprivileged account (created by deploy/setup-daemon.sh). Agents never
+# share this user, so they cannot read the token file or process memory.
+User=rgtvault
+Group=rgtvault
+
+# State lives in /var/lib/rgt-vault, mode 0700, created and owned by the
+# service user via StateDirectory=: the vault (vault.db + keychain.json), the
+# 0600 bearer-token files and, if used, the sealed master-secret blobs.
+StateDirectory=rgt-vault
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/rgt-vault
+UMask=0077
+
+# --- the vault (RGT-505, RGT-522, RGT-541) ------------------------------ #
+# VARIANT: `--provider file` with a systemd ENCRYPTED CREDENTIAL. This is the
+# variant that needs no TPM tooling and no session keyring, and the one that was
+# started, called and torn down on a real host by deploy/verify-linux-service.sh
+# (see the support table in docs/guides/providers.md). The TPM variant is
+# deploy/rgt-vault-go.service. Everything below the vault block is identical.
+#
+# The master key is a 32-byte key file, sealed at rest with systemd-creds (to
+# the TPM2 and/or the host key). At start systemd decrypts it into a
+# non-swappable ramfs that only the service user can read
+# ($CREDENTIALS_DIRECTORY/rgt-vault-master) and `--provider file` reads it from
+# there. PREFER `deploy/setup-daemon.sh`: it does the provisioning for you, keeps
+# the plain key on tmpfs only, verifies the credential before shredding the key
+# and rolls back on failure. The manual fallback, the same steps (the plain key
+# goes to a 0700 directory on tmpfs, never to the persistent state dir):
+#   KD=$(sudo mktemp -d /run/rgt-vault-setup.XXXXXX); sudo chown rgtvault:rgtvault $KD; sudo chmod 700 $KD
+#   sudo -u rgtvault rgt-vault provider seal file --generate --out $KD/key.txt
+#   sudo -u rgtvault rgt-vault --provider file --master-key-file $KD/key.txt init \
+#        --db /var/lib/rgt-vault/vault.db --token-store /var/lib/rgt-vault/tokens.json \
+#        --operator-token-file /var/lib/rgt-vault/operator.token
+#   sudo install -d -m 0700 /etc/credstore.encrypted
+#   sudo systemd-creds encrypt --with-key=tpm2 --name=rgt-vault-master \
+#        $KD/key.txt /etc/credstore.encrypted/rgt-vault-master                  # or --with-key=host
+#   sudo systemd-creds decrypt --name=rgt-vault-master /etc/credstore.encrypted/rgt-vault-master - | cmp - $KD/key.txt \
+#        && sudo shred -u $KD/key.txt $KD/key.txt.vault-id && sudo rmdir $KD
+# (keep an offline backup of key.txt before the shred if you need one). `rotate
+# --target master` is refused for a credential: re-seal a new key the same way
+# and restart.
+# Then one token per agent (batch H1, per-agent identity):
+#   sudo -u rgtvault rgt-vault token mint --store /var/lib/rgt-vault/tokens.json --agent NAME --out FILE
+#
+#   --policy    ABAC policy YAML, read-only under /etc. Without it every
+#               request is denied (default deny), so a missing file is an
+#               error here on purpose.
+#   --port      8765, Python's port (decision D6).
+# No TPM device is bound in: PrivateDevices=true below has no hole.
+LoadCredentialEncrypted=rgt-vault-master:/etc/credstore.encrypted/rgt-vault-master
+
+# Production mode (RGT-427, ASVS 14.3): APP_ENV=production marks the unit as
+# a production deployment. The unauthenticated /healthz answer is always just
+# {"status":"ok"} (the build version is only shown to audit/operator tokens),
+# so the variable no longer changes it. Error responses are
+# generic in every mode (a short message plus an incident_id; panics and
+# internal errors are logged server-side under that id, never sent to the
+# client). scripts/lint_systemd_units.sh fails if a unit running
+# `rgt-vault serve` stops setting it.
+Environment=APP_ENV=production
+
+# Loopback only (the Go server's default; stated explicitly on purpose).
+# Put a TLS reverse proxy in front if you must expose it (deploy/nginx-rgt-vault.conf,
+# deploy/Caddyfile.example), or let the daemon terminate TLS itself (RGT-251):
+# append to ExecStart, with the key mode 0600 and owned by rgtvault (the daemon
+# REFUSES a key that group/other can read), then `systemctl reload rgt-vault-go`
+# re-reads the certificate without dropping connections (SIGHUP):
+#   --tls-cert /etc/rgt-vault/tls/server.crt --tls-key /etc/rgt-vault/tls/server.key
+#   optional mutual TLS for server-to-server clients (the bearer token is still
+#   required): --tls-client-ca /etc/rgt-vault/tls/clients-ca.pem
+# A non-loopback --host is refused without TLS. See docs/guides/tls.md.
+# The bearer tokens are
+# never logged: the journal shows only the token file paths and short ids.
+# CORS is denied unless exact origins are listed, for example:
+# Environment=CORS_ALLOWED_ORIGINS=https://dashboard.example
+#
+# Optional, append to ExecStart after creating the files (see
+# `rgt-vault enroll-2fa --help`; approvals need an operator-scoped token in
+# the store, which `init` creates):
+#   --require-approval --totp-secret-file /var/lib/rgt-vault/totp.secret \
+#   --harness-key-file /var/lib/rgt-vault/harness.key
+ExecStart=/opt/rgt-vault/bin/rgt-vault serve \
+    --db /var/lib/rgt-vault/vault.db \
+    --policy /etc/rgt-vault/policy.yaml \
+    --provider file \
+    --token-store /var/lib/rgt-vault/tokens.json \
+    --host 127.0.0.1 --port 8765
+
+# SIGHUP re-reads the TLS certificate/key without dropping connections; with
+# no --tls-cert the daemon just logs and ignores it.
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+# --- defense in depth -------------------------------------------------- #
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=true
+ProtectHostname=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RemoveIPC=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# Only the vault's own state dir is writable.
+ReadWritePaths=/var/lib/rgt-vault
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
