@@ -348,16 +348,8 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 	}
 	verifyAuditCmd.Flags().BoolVar(&verifyOffline, "offline", false, "verify the database file directly (read-only)")
 
-	// -----------------------------------------------------------------------
-	// audit  — print audit log entries
-	// -----------------------------------------------------------------------
-	var auditLimit int
-	auditCmd := &cobra.Command{
-		Use:   "audit",
-		Short: "Print audit log entries",
-		RunE:  func(cmd *cobra.Command, args []string) error { return newOperatorCLI().runAudit(auditLimit) },
-	}
-	auditCmd.Flags().IntVar(&auditLimit, "limit", 100, "maximum entries to return")
+	// audit — print audit log entries (audit.go)
+	auditCmd := newAuditCmd(newOperatorCLI)
 
 	// -----------------------------------------------------------------------
 	// init, serve, status, enroll-2fa, export, import, migrate, provider
@@ -438,7 +430,7 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 		initCmd, serveCmd, statusCmd, mcpCmd, tuiCmd, newVersionCmd(),
 		newEnroll2FACmd(&vf, stdout), newExportCmd(&vf, stdout), newImportCmd(&vf, stdin, stdout),
 		newHoneytokenCmd(&vf, stdout),
-		newMigrateCmd(&vf, stdout), newProviderCmd(stdin, stdout),
+		newMigrateCmd(&vf, stdout), newProviderCmd(&vf, stdin, stdout),
 		newCryptoAuditCmd(stdout), newTokenCmd(&vf, stdin, stdout), newCapTokenCmd())
 	return rootCmd
 }

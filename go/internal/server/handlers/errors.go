@@ -80,6 +80,9 @@ var statusRules = []statusRule{
 	{vault.ErrRotateNotSupported, http.StatusBadRequest, "RotateNotSupportedError"},
 	{vault.ErrLegacyVault, http.StatusBadRequest, "VaultError"},
 	{vault.ErrValidation, http.StatusBadRequest, "ValidationError"},
+	// RGT-527: the request was sent, the audit write failed: a stable class
+	// so clients do not retry it like an ordinary upstream failure.
+	{actions.ErrAuditAfterSend, http.StatusInternalServerError, "AuditFailureAfterSendError"},
 	{capabilities.ErrActionExecution, http.StatusInternalServerError, "ActionExecutionError"},
 	{actions.ErrActionExecution, http.StatusInternalServerError, "ActionExecutionError"},
 	// Hardening kinds before the ErrApproval catch-all (H2): a request

@@ -59,6 +59,17 @@ type Registry struct {
 	order  []string
 	byName map[string]Spec
 	log    *slog.Logger
+	// onExecuted writes the ACTION_EXECUTED audit row (RGT-527); nil = none.
+	onExecuted func(ctx context.Context, e Executed) error
+}
+
+// SetExecutedHook sets the callback Execute calls once for every HTTP action
+// that was sent (not for a refused destination). If the callback returns an
+// error the action's result is withheld. Set it before serving requests.
+func (r *Registry) SetExecutedHook(fn func(ctx context.Context, e Executed) error) {
+	r.mu.Lock()
+	r.onExecuted = fn
+	r.mu.Unlock()
 }
 
 // NewRegistry returns an empty registry. log may be nil (discard).
@@ -118,6 +129,28 @@ func (r *Registry) Execute(ctx context.Context, name string, secret []byte, para
 	}
 	if err := spec.ValidateParams(params); err != nil {
 		return nil, err
+	}
+	r.mu.RLock()
+	hook := r.onExecuted
+	r.mu.RUnlock()
+	if hook != nil {
+		sent := &execRecord{}
+		ctx = withExecRecord(ctx, sent)
+		// Registered before the recover below, so it runs after it: a panic
+		// after the request was sent still leaves its row.
+		defer func() {
+			dest, stat, ok := sent.snapshot()
+			if !ok {
+				return
+			}
+			use, _ := SecretUseFrom(ctx)
+			actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), execAuditTimeout)
+			defer cancel()
+			if aerr := hook(actx, Executed{Use: use, Action: name, Destination: dest, Status: stat}); aerr != nil {
+				r.log.Error("action audit row could not be written; result withheld", "action", spec.Name)
+				out, err = nil, auditAfterSendErr(name)
+			}
+		}()
 	}
 	defer func() {
 		if rec := recover(); rec != nil {
