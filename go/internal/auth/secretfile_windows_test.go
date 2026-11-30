@@ -14,11 +14,11 @@ import (
 func TestStoreKeepsOwnerOnlyDACL(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "tokens.json")
 	st := OpenStore(path)
-	if _, _, err := st.Mint(MintOptions{Agent: "alice"}); err != nil {
+	if _, _, err := st.Mint(MintOptions{Agent: "alice", Scopes: []Scope{ScopeAgent}}); err != nil {
 		t.Fatal(err)
 	}
 	winacltest.AssertOwnerOnly(t, path)
-	if _, _, err := st.Mint(MintOptions{Agent: "bob"}); err != nil {
+	if _, _, err := st.Mint(MintOptions{Agent: "bob", Scopes: []Scope{ScopeAgent}}); err != nil {
 		t.Fatal(err)
 	}
 	winacltest.AssertOwnerOnly(t, path)
