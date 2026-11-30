@@ -55,6 +55,11 @@ func (c *cli) runRequestsList(stderr io.Writer) error {
 		fmt.Fprintln(stderr, "No pending requests.")
 		return nil
 	}
+	return c.runRequestsListTo(reqs)
+}
+
+// runRequestsListTo prints reqs in the list format.
+func (c *cli) runRequestsListTo(reqs []pendingRequest) error {
 	for _, r := range reqs {
 		twoFA := "no"
 		if r.Require2FA {
@@ -73,6 +78,28 @@ func (c *cli) runRequestsList(stderr io.Writer) error {
 }
 
 const maxIDCol = 64
+
+// onlyPending resolves --latest: it needs exactly one pending request, so a
+// second request that arrived meanwhile can never be approved by mistake. With
+// none, or with several, it refuses (and lists them), and nothing is changed.
+func (c *cli) onlyPending(verb string, stderr io.Writer) (pendingRequest, error) {
+	reqs, err := c.fetchRequests()
+	if err != nil {
+		return pendingRequest{}, err
+	}
+	switch len(reqs) {
+	case 1:
+		r := reqs[0]
+		fmt.Fprintf(stderr, "%s %s: %s wants %s/%s (%s) for %q\n", verb, safeText(r.ID, maxIDCol),
+			safeText(r.Agent, maxNameCol), safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol),
+			safeText(r.Action, maxNameCol), safeText(r.Purpose, maxDescCol))
+		return r, nil
+	case 0:
+		return pendingRequest{}, errors.New("--latest: there is no pending request")
+	}
+	_ = c.runRequestsListTo(reqs)
+	return pendingRequest{}, fmt.Errorf("--latest needs exactly one pending request but there are %d (listed above): pass the request id", len(reqs))
+}
 
 // runRequestsApprove approves request id. totpCode is "" when the user did
 // not pass --totp-code; the code is then asked for, without echo, when the
@@ -164,28 +191,58 @@ func newRequestsCmd(newOperatorCLI func() *cli) *cobra.Command {
 		},
 	})
 	var totpCode string
+	var approveLatest, denyLatest bool
 	approve := &cobra.Command{
-		Use:   "approve <id> [--totp-code CODE]",
+		Use:   "approve <id> | --latest [--totp-code CODE]",
 		Short: "Approve a pending request (asks for the TOTP code when it needs one)",
 		Long: "Approve a pending request. When the request needs a second factor, the code is asked for on the\n" +
 			"terminal without echo; with no terminal on stdin the command refuses unless --totp-code is given.\n" +
-			"The code is single-use and the approver is the token's agent (no operator name is sent).",
-		Args: cobra.ExactArgs(1),
+			"The code is single-use and the approver is the token's agent (no operator name is sent).\n" +
+			"--latest approves the one pending request without typing its id; it refuses unless exactly one\n" +
+			"request is pending (so it never picks between two), and prints who asked for what first.",
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return newOperatorCLI().runRequestsApprove(args[0], totpCode, cmd.ErrOrStderr())
+			c := newOperatorCLI()
+			id, err := requestIDArg(c, cmd, args, approveLatest, "approving")
+			if err != nil {
+				return err
+			}
+			return c.runRequestsApprove(id, totpCode, cmd.ErrOrStderr())
 		},
 	}
+	approve.Flags().BoolVar(&approveLatest, "latest", false, "act on the only pending request (refuses when there is not exactly one)")
 	approve.Flags().StringVar(&totpCode, "totp-code", "", "TOTP code, for scripts. VISIBLE in the process list (ps) and shell history: on a terminal, leave it out and type the code at the prompt")
 	var reason string
 	deny := &cobra.Command{
-		Use:   "deny <id> [--reason TEXT]",
+		Use:   "deny <id> | --latest [--reason TEXT]",
 		Short: "Deny a pending request",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return newOperatorCLI().runRequestsDeny(args[0], reason)
+			c := newOperatorCLI()
+			id, err := requestIDArg(c, cmd, args, denyLatest, "denying")
+			if err != nil {
+				return err
+			}
+			return c.runRequestsDeny(id, reason)
 		},
 	}
+	deny.Flags().BoolVar(&denyLatest, "latest", false, "act on the only pending request (refuses when there is not exactly one)")
 	deny.Flags().StringVar(&reason, "reason", "", "reason shown to the requester (default: \"denied by operator\")")
 	root.AddCommand(approve, deny)
 	return root
+}
+
+// requestIDArg returns the id to act on: the argument, or with --latest the
+// only pending request. An id together with --latest, or neither, is an error.
+func requestIDArg(c *cli, cmd *cobra.Command, args []string, latest bool, verb string) (string, error) {
+	switch {
+	case latest && len(args) > 0:
+		return "", errors.New("give a request id or --latest, not both")
+	case latest:
+		r, err := c.onlyPending(verb, cmd.ErrOrStderr())
+		return r.ID, err
+	case len(args) == 0:
+		return "", errors.New("give a request id (rgt-vault requests list) or --latest")
+	}
+	return args[0], nil
 }

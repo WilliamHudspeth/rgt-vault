@@ -1,10 +1,10 @@
 # shellcheck shell=bash
+# shellcheck disable=SC2034  # variables are read by the scripts that source this file
 # Shared helpers of the rgt-vault demo kit. Sourced by stage.sh, run-all.sh and
 # the scenario scripts. They only set environment variables, print, and check
 # results; every vault action is a plain `rgt-vault` command.
 
 DEMO_KIT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck disable=SC2034  # used by the scripts that source this file
 REPO_DIR=$(cd "$DEMO_KIT_DIR/../.." && pwd)
 
 if [ -t 1 ]; then _B=$'\033[1m'; _G=$'\033[32m'; _R=$'\033[31m'; _Y=$'\033[33m'; _0=$'\033[0m'; else _B=; _G=; _R=; _Y=; _0=; fi
@@ -43,13 +43,26 @@ capture() {
   printf -v "$__var" '%s' "$__out"
 }
 
+# fit: shorten lines to RGT_DEMO_COLS (default 118) columns so they do not wrap on a projector.
+fit() { awk -v w="${RGT_DEMO_COLS:-118}" '{ if (length($0) > w) print substr($0, 1, w - 1) ">"; else print }'; }
+
+# show_out: print $OUT indented; the JSON answer of an HTTP action as "HTTP <status>  <body>"
+# (demotool body drops the header block), everything else shortened to fit.
+show_out() {
+  [ -n "${OUT:-}" ] || return 0
+  case $OUT in
+    *'"body_text"'*) printf '%s\n' "$OUT" | "$DEMO/bin/demotool" body | fit | sed 's/^/   /' ;;
+    *) printf '%s\n' "$OUT" | fit | sed 's/^/   /' ;;
+  esac
+}
+
 # cmd WHO ok|fail LABEL ARGS...: print `rgt-vault ARGS` as WHO would type it, run it,
 # show the output, and check that it succeeded (ok) or was refused (fail).
 cmd() {
   local who=$1 expect=$2 label=$3; shift 3
   printf '%s[%s] $ rgt-vault %s%s\n' "$_B" "$who" "$*" "$_0"
   capture OUT as "$who" "$@"
-  [ -z "$OUT" ] || printf '%s\n' "$OUT" | cut -c1-260 | sed 's/^/   /'
+  show_out
   case $expect in
     ok)   [ "$RC" -eq 0 ] || die "$label: expected success, got exit $RC" ;;
     fail) [ "$RC" -ne 0 ] || die "$label: expected a refusal, but the command succeeded" ;;
@@ -82,6 +95,25 @@ wait_for() {
 
 # ---- the server and the approval flow ------------------------------------------
 
+# detach LOG PIDFILE CMD...: run CMD in the background, immune to the terminal closing
+# (nohup, and its own session where setsid exists), output appended to LOG.
+detach() {
+  local log=$1 pidf=$2; shift 2
+  if command -v setsid >/dev/null; then nohup setsid "$@" >> "$log" 2>&1 & else nohup "$@" >> "$log" 2>&1 & fi
+  echo $! > "$pidf"
+}
+
+# proc_alive PIDFILE: is the process the file names still running?
+proc_alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+
+# demo_alive: stop with a clear message when the server or the mock upstream is gone.
+demo_alive() {
+  proc_alive "$DEMO/serve.pid" || die "the vault server is not running (see $DEMO/serve.log). Run ./teardown.sh and ./stage.sh again."
+  if [ "${MODE:-offline}" = offline ]; then
+    proc_alive "$DEMO/upstream.pid" || die "the mock upstream is not running (see $DEMO/upstream.log). It stops when the machine reboots or something kills it: run ./teardown.sh and ./stage.sh again."
+  fi
+}
+
 # server_start: start `rgt-vault serve` for the staged demo ($DEMO, $PORT, $MODE).
 # Offline, the mock upstream is on loopback: --allow-private-network lets the
 # SSRF guard through and SSL_CERT_FILE makes the server (this process only) trust
@@ -92,11 +124,10 @@ server_start() {
     env_args=(SSL_CERT_FILE="$DEMO/ca.pem")
     flags=(--allow-private-network)
   fi
-  env ${env_args[@]+"${env_args[@]}"} nohup "$DEMO/bin/rgt-vault" serve \
+  detach "$DEMO/serve.log" "$DEMO/serve.pid" env ${env_args[@]+"${env_args[@]}"} "$DEMO/bin/rgt-vault" serve \
       --policy "$DEMO/policy.yaml" --port "$PORT" \
       --require-approval --approval-timeout "${APPROVAL_TIMEOUT:-90s}" --totp-secret-file "$DEMO/totp.secret" \
-      --harness-key-file "$DEMO/harness.key" ${flags[@]+"${flags[@]}"} >> "$DEMO/serve.log" 2>&1 &
-  echo $! > "$DEMO/serve.pid"
+      --harness-key-file "$DEMO/harness.key" ${flags[@]+"${flags[@]}"}
   local i
   for i in $(seq 100); do
     if "$DEMO/bin/rgt-vault" --host "$RGT_DEMO_HOST" status >/dev/null 2>&1; then return 0; fi
@@ -133,37 +164,54 @@ pending_id() {
 # accepts one step either side of the clock.
 totp_code() { "$DEMO/bin/demotool" totp --secret-file "$DEMO/totp.secret" --at "$(( $(date +%s) + ${1:-0} ))"; }
 
-# use_approved AGENT SECRET PURPOSE URL [2fa]
-# The agent asks the vault to call URL with SECRET; the operator approves (with a
-# TOTP code when the 5th argument is "2fa"). Result: $OUT (agent's output) and $RC.
-# For the live demo the human does this in a second pane; this is the same thing.
-use_approved() {
-  local agent=$1 secret=$2 purpose=$3 url=$4 tfa=${5:-} out id="" i
-  out=$DEMO/.use.$$
+# agent_use_start AGENT SECRET PURPOSE URL: the agent's `use`, in the background (it waits for
+# the human). agent_use_wait collects it: $OUT and $RC.
+agent_use_start() {
+  local agent=$1 secret=$2 purpose=$3 url=$4
+  USE_OUT=$DEMO/.use.$$.$RANDOM
   printf '%s[%s] $ rgt-vault use %s --namespace github --action http_get_with_auth --purpose %s --param url=%s%s\n' \
     "$_B" "$agent" "$secret" "$purpose" "$url" "$_0"
-  ( set +e; as_agent "$agent" use "$secret" --namespace github --action http_get_with_auth \
-        --purpose "$purpose" --param "url=$url" > "$out" 2>&1; echo $? > "$out.rc" ) &
-  local pid=$!
+  ( set +e; as "$agent" use "$secret" --namespace github --action http_get_with_auth \
+        --purpose "$purpose" --param "url=$url" > "$USE_OUT" 2>&1; echo $? > "$USE_OUT.rc" ) &
+  USE_PID=$!
+}
+agent_use_wait() {
+  wait "$USE_PID" || true
+  OUT=$(cat "$USE_OUT"); RC=$(cat "$USE_OUT.rc"); rm -f "$USE_OUT" "$USE_OUT.rc"
+}
+# wait_pending AGENT NAMESPACE/SECRET: the id of the agent's open request (empty if none appears).
+wait_pending() {
+  local i id=""
   for i in $(seq 100); do
-    id=$(pending_id "$agent" "github/$secret")
+    id=$(pending_id "$1" "$2")
     [ -z "$id" ] || break
-    kill -0 "$pid" 2>/dev/null || break
+    kill -0 "$USE_PID" 2>/dev/null || break
     sleep 0.1
   done
+  printf '%s' "$id"
+}
+
+# use_approved AGENT SECRET PURPOSE URL [2fa]
+# The agent asks the vault to call URL with SECRET; the operator approves with
+# `requests approve --latest` (with a TOTP code when the 5th argument is "2fa").
+# Result: $OUT (the agent's output) and $RC. For the live demo the human does this
+# in a second pane; this is the same thing.
+use_approved() {
+  local agent=$1 secret=$2 purpose=$3 url=$4 tfa=${5:-} id
+  agent_use_start "$agent" "$secret" "$purpose" "$url"
+  id=$(wait_pending "$agent" "github/$secret")
   if [ -n "$id" ]; then
     note "the request waits for the human: $agent / github/$secret / $purpose$([ "$tfa" = 2fa ] && echo ' / needs a TOTP code')"
     if [ "$tfa" = 2fa ]; then
-      printf '%s[operator] $ rgt-vault requests approve %s --totp-code <code from the authenticator>%s\n' "$_B" "$id" "$_0"
-      as_operator requests approve "$id" --totp-code "$(totp_code 0)" | sed 's/^/   /'
+      printf '%s[operator] $ rgt-vault requests approve --latest --totp-code <code from the authenticator>%s\n' "$_B" "$_0"
+      as_operator requests approve --latest --totp-code "$(totp_code 0)" 2>&1 | fit | sed 's/^/   /'
     else
-      printf '%s[operator] $ rgt-vault requests approve %s%s\n' "$_B" "$id" "$_0"
-      as_operator requests approve "$id" | sed 's/^/   /'
+      printf '%s[operator] $ rgt-vault requests approve --latest%s\n' "$_B" "$_0"
+      as_operator requests approve --latest 2>&1 | fit | sed 's/^/   /'
     fi
   fi
-  wait "$pid" || true
-  OUT=$(cat "$out"); RC=$(cat "$out.rc"); rm -f "$out" "$out.rc"
-  printf '%s\n' "$OUT" | cut -c1-260 | sed 's/^/   /'
+  agent_use_wait
+  show_out
   [ -n "$id" ] || [ "${ALLOW_NO_REQUEST:-}" = 1 ] || die "no approval request appeared for $agent / $secret"
 }
 
@@ -177,4 +225,33 @@ for row in cur.fetchall(): print("|".join("" if c is None else str(c) for c in r
 con.commit()
 PY
   fi
+}
+
+# load_env: the environment a pane gets from `source $DEMO/env.sh`, for a script. The
+# interactive functions (rgt-vault, use-github, ...) are removed: scripts call rv/as.
+load_env() {
+  DEMO=${DEMO:?set DEMO to the staged directory}
+  # shellcheck disable=SC1091
+  . "$DEMO/env.sh"
+  unset -f rgt-vault use-github approve-next deny-next claude-demo
+  MODE=""; PORT=""; API_NAME=""; API_PORT=""; EVIL_PORT=""   # set by stage.conf
+  # shellcheck disable=SC1091
+  . "$DEMO/stage.conf"
+}
+
+# not_stopped: the honest closing slide.
+not_stopped() {
+  step "What this does NOT stop"
+  cat <<'TXT'
+   - Same OS user, same files. The agent pane here is not isolated from the vault's key and database
+     files: a process that runs as the same user can read $DEMO/master.key and decrypt (the "soft posture").
+     Real isolation = the vault under another account, a container, or a TPM-sealed key.
+   - `get` / `lease_secret` hand plaintext to a token that has the lease scope. Only `use` keeps it inside.
+   - The destination list limits WHERE the vault sends a credential, not what the receiver does with it.
+   - The approval screen shows who, which secret and why. It does not show the URL.
+   - An allowed agent, allowed purpose, allowed host: all allowed. The vault limits blast radius; it does not
+     judge intent (prompt injection that stays inside the policy is still inside the policy).
+   - The file provider keeps the master key in a file next to the vault: right for CI and demos,
+     weaker than a TPM or the OS keyring.
+TXT
 }

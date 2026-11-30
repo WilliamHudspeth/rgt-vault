@@ -1,9 +1,0 @@
-{
-  "mcpServers": {
-    "rgt-vault": {
-      "command": "rgt-vault",
-      "args": ["--host", "${RGT_DEMO_HOST}", "mcp"],
-      "env": { "RGT_VAULT_TOKEN_FILE": "${DEMO}/coder.token" }
-    }
-  }
-}

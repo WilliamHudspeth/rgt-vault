@@ -66,6 +66,7 @@ export HOME="$DEMO/home"
 # ---- the upstream and its credential ---------------------------------------
 if [ -n "$ONLINE_FILE" ]; then
   cp "$ONLINE_FILE" "$DEMO/upstream.token"; chmod 600 "$DEMO/upstream.token"
+  API_NAME="api.github.com"; API_PORT=443; EVIL_PORT=""
   API_HOST="api.github.com"
   API_URL="https://api.github.com"
   EVIL_URL="https://example.org"   # a host the policy does not list
@@ -79,16 +80,22 @@ mask "$(cat "$DEMO/upstream.token")"
 if [ -z "$ONLINE_FILE" ]; then
   step "start the mock upstream (loopback only)"
   rm -f "$DEMO/upstream/ports" "$DEMO/upstream/ca.pem"
-  "$DEMO/bin/mockupstream" --dir "$DEMO/upstream" --token-file "$DEMO/upstream.token" > "$DEMO/upstream.log" 2>&1 &
-  echo $! > "$DEMO/upstream.pid"
+  detach "$DEMO/upstream.log" "$DEMO/upstream.pid" "$DEMO/bin/mockupstream" --dir "$DEMO/upstream" --token-file "$DEMO/upstream.token"
   wait_for "the mock upstream" 15 test -s "$DEMO/upstream/ports"
   API_PORT=$(sed -n 's/^api=//p' "$DEMO/upstream/ports")
   EVIL_PORT=$(sed -n 's/^evil=//p' "$DEMO/upstream/ports")
-  API_HOST="127.0.0.1:$API_PORT"
-  API_URL="https://127.0.0.1:$API_PORT"
-  EVIL_URL="https://localhost:$EVIL_PORT"   # same machine, but a host name the policy does not list
+  # Two NAMES for the same machine make the clearest picture: the policy lists one, the other is refused.
+  # *.localhost resolves to loopback without any /etc/hosts edit; fall back to an IP and "localhost".
+  if "$DEMO/bin/demotool" resolves api.demo.localhost && "$DEMO/bin/demotool" resolves evil.demo.localhost; then
+    API_NAME="api.demo.localhost"; OTHER_NAME="evil.demo.localhost"
+  else
+    API_NAME="127.0.0.1"; OTHER_NAME="localhost"
+  fi
+  API_HOST="$API_NAME:$API_PORT"
+  API_URL="https://$API_NAME:$API_PORT"
+  EVIL_URL="https://$OTHER_NAME:$API_PORT"
   cp "$DEMO/upstream/ca.pem" "$DEMO/ca.pem"
-  ok "mock upstream on $API_HOST (unlisted second host: localhost:$EVIL_PORT)"
+  ok "mock upstream: listed host $API_HOST, unlisted host $OTHER_NAME:$API_PORT (same machine, same port)"
 fi
 
 # ---- the vault ---------------------------------------------------------------
@@ -103,9 +110,12 @@ step "init: vault, token store, operator token (file provider)"
 command rgt-vault init --operator-token-file "$DEMO/operator.token" --harness-key-file "$DEMO/harness.key" | sed 's/^/   /'
 mask "$(cat "$DEMO/operator.token")"
 mask "$(cat "$DEMO/harness.key")"
-# The second factor for the admin secret. On a terminal this prints the otpauth:// URI once.
+# The second factor for the admin secret.
 command rgt-vault enroll-2fa --out "$DEMO/totp.secret" --account "rgt-demo" | sed 's/^/   /'
 mask "$(cat "$DEMO/totp.secret")"
+# enroll-2fa shows the provisioning URI only on a terminal and this output is piped, so show it here
+# (once, on the terminal only, never in a log) for the authenticator app.
+if [ -t 1 ]; then "$DEMO_KIT_DIR/totp-uri.sh"; fi
 
 step "policy (destinations: $API_HOST)"
 sed "s|__API_HOST__|$API_HOST|g" "$DEMO_KIT_DIR/policy.yaml" > "$DEMO/policy.yaml"
@@ -125,13 +135,17 @@ MODE=offline; [ -z "$ONLINE_FILE" ] || MODE=online
 PORT=${DEMO_PORT:-$("$DEMO/bin/demotool" freeport)}
 RGT_DEMO_HOST="http://127.0.0.1:$PORT"
 export RGT_DEMO_HOST
-printf 'MODE=%s\nPORT=%s\n' "$MODE" "$PORT" > "$DEMO/stage.conf"
+printf 'MODE=%s\nPORT=%s\nAPI_NAME=%s\nAPI_PORT=%s\nEVIL_PORT=%s\n' "$MODE" "$PORT" "$API_NAME" "$API_PORT" "$EVIL_PORT" > "$DEMO/stage.conf"
 server_start
 ok "server up on $RGT_DEMO_HOST (pid $(cat "$DEMO/serve.pid"))"
 
 # ---- the environment file for the panes ----------------------------------------
 cat > "$DEMO/env.sh" <<ENVEOF
 # Source this in every demo pane:  source "$DEMO/env.sh"
+# This pane's HOME becomes $DEMO/home: a command that forgets a flag cannot fall back to the
+# real ~/.config/rgt-vault or ~/.secure-vault. The real home stays in \$RGT_DEMO_REAL_HOME.
+export RGT_DEMO_REAL_HOME="\${RGT_DEMO_REAL_HOME:-\$HOME}"
+export HOME="$DEMO/home"
 export DEMO="$DEMO"
 export PATH="$DEMO/bin:\$PATH"
 export RGT_DEMO_HOST="$RGT_DEMO_HOST"
@@ -144,21 +158,25 @@ export RGT_VAULT_TOKEN_STORE="$DEMO/tokens.json"
 export RGT_VAULT_TOKEN_FILE="$DEMO/operator.token"   # the operator pane; the agent pane: source "$DEMO/agent.env"
 # Type \`rgt-vault ...\` as usual: this function only adds --host (the demo port is random).
 rgt-vault() { command rgt-vault --host "$RGT_DEMO_HOST" "\$@"; }
+# Short forms for the stage. Each PRINTS the real command first, then runs it.
+use-github() {   # use-github [SECRET] [PURPOSE] [URL]  (agent pane)
+  local secret=\${1:-GITHUB_TOKEN} purpose=\${2:-ci-check} url=\${3:-\$RGT_DEMO_API_URL/user} rc
+  printf '\$ rgt-vault use %s --namespace github --action http_get_with_auth --purpose %s --param url=%s\n' "\$secret" "\$purpose" "\$url" >&2
+  rgt-vault use "\$secret" --namespace github --action http_get_with_auth --purpose "\$purpose" --param "url=\$url" | demotool body
+  rc=\${PIPESTATUS[0]}; return "\$rc"
+}
+approve-next() { printf '\$ rgt-vault requests approve --latest\n' >&2; rgt-vault requests approve --latest "\$@"; }   # operator pane
+deny-next()    { printf '\$ rgt-vault requests deny --latest\n' >&2; rgt-vault requests deny --latest "\$@"; }
+# Claude Code as the agent, with ONLY the vault's tools (no Bash, no file reading): see README, "Soft posture".
+claude-demo() {
+  HOME="\$RGT_DEMO_REAL_HOME" command claude --strict-mcp-config --mcp-config "$DEMO/mcp.json" --tools "" \\
+    --allowedTools "mcp__rgt-vault__execute_secret mcp__rgt-vault__lease_secret mcp__rgt-vault__list_secrets" "\$@"
+}
 ENVEOF
 printf 'source "%s/env.sh"\nexport RGT_VAULT_TOKEN_FILE="%s/coder.token"   # this pane is the coding agent\n' "$DEMO" "$DEMO" > "$DEMO/agent.env"
 printf 'source "%s/env.sh"\nexport RGT_VAULT_TOKEN_FILE="%s/intern-bot.token"   # this pane is the intern bot\n' "$DEMO" "$DEMO" > "$DEMO/intern.env"
-# Claude Code MCP config with absolute paths (the same as .mcp.json, expanded).
-cat > "$DEMO/mcp.json" <<MCPEOF
-{
-  "mcpServers": {
-    "rgt-vault": {
-      "command": "$DEMO/bin/rgt-vault",
-      "args": ["--host", "$RGT_DEMO_HOST", "mcp"],
-      "env": { "RGT_VAULT_TOKEN_FILE": "$DEMO/coder.token" }
-    }
-  }
-}
-MCPEOF
+# Claude Code MCP config with absolute paths, rendered from mcp.json.tmpl.
+sed -e "s|@DEMO@|$DEMO|g" -e "s|@HOST@|$RGT_DEMO_HOST|g" "$DEMO_KIT_DIR/mcp.json.tmpl" > "$DEMO/mcp.json"
 
 export RGT_DEMO_HOST
 step "store the two secrets (the value is read from a file, never from argv)"
@@ -172,3 +190,4 @@ step "staged in $DEMO"
 say "   source $DEMO/env.sh                 # operator pane"
 say "   source $DEMO/agent.env              # agent pane"
 say "   api url: $API_URL   (other host, not on the allow-list: $EVIL_URL)"
+say "   present: ./live.sh        (or type the commands of README.md yourself)"

@@ -3,8 +3,10 @@
 //
 // It serves HTTPS on 127.0.0.1 with a certificate chain generated at start
 // (a throw-away CA, valid for 127.0.0.1 and localhost) and writes only the CA
-// certificate to a file, for SSL_CERT_FILE. There are two listeners on
-// different ports:
+// certificate to a file, for SSL_CERT_FILE. The certificate is valid for
+// 127.0.0.1, localhost and *.demo.localhost (names that resolve to the loopback
+// address without any /etc/hosts edit). There are two listeners on different
+// ports:
 //
 //	api   GET /user answers {"login":"octo-demo",...}; it is the host the demo
 //	      policy lets the demo credential go to.
@@ -141,6 +143,15 @@ func (l *countingListener) Accept() (net.Conn, error) {
 	return c, err
 }
 
+// hostOnly is the Host header without the port (it is what the client asked
+// for, so the log shows which name a request used). Never a credential.
+func hostOnly(h string) string {
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return host
+	}
+	return h
+}
+
 func handler(name, want string, logf func(string, ...any)) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/user", func(w http.ResponseWriter, r *http.Request) {
@@ -151,7 +162,7 @@ func handler(name, want string, logf func(string, ...any)) http.Handler {
 		if valid {
 			auth = "valid"
 		}
-		logf("request listener=%s %s %s auth=%s", name, r.Method, r.URL.Path, auth)
+		logf("request listener=%s host=%s %s %s auth=%s", name, hostOnly(r.Host), r.Method, r.URL.Path, auth)
 		w.Header().Set("Content-Type", "application/json")
 		if !valid {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -199,7 +210,7 @@ func newChain() (caPEM []byte, leaf tls.Certificate, err error) {
 		NotAfter:     time.Now().Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost"},
+		DNSNames:     []string{"localhost", "*.demo.localhost"},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)

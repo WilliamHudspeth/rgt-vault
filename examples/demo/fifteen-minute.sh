@@ -1,24 +1,18 @@
 #!/usr/bin/env bash
 # The extra ten minutes of the technical story, non-interactive: policy, identity,
 # destination variants, approval fail-closed, TOTP replay, rotation, backup and
-# restore, crypto self-check. Run it after five-minute.sh against the same stage.
+# restore, crypto self-check. Run it after live.sh against the same stage.
 # Every step is a plain rgt-vault command and every result is checked.
 set -euo pipefail
 umask 077
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-DEMO=${DEMO:?set DEMO to the staged directory}
-# shellcheck disable=SC1091
-. "$DEMO/env.sh"
+load_env
 export HOME="$DEMO/home"
-unset -f rgt-vault
-MODE=""; PORT=""   # set by stage.conf below
-# shellcheck disable=SC1091
-. "$DEMO/stage.conf"
 U=$RGT_DEMO_API_URL
 ULOG=$DEMO/upstream.log
 API_HOSTPORT=${U#https://}
-EVIL_PORT=${RGT_DEMO_OTHER_URL##*:}
+demo_alive
 
 step "5:00  From nothing: one binary, a SQLite file, a key file, token hashes. Everything 0600."
 cmd operator ok "offline status" status --offline
@@ -42,20 +36,20 @@ step "7:45  Destination variants: the credential goes nowhere else. Each is appr
 EVIL_BEFORE=$(count_lines "$ULOG" 'conn listener=evil')
 API_BEFORE=$(count_lines "$ULOG" 'conn listener=api')
 if [ "$MODE" = offline ]; then
-  note "same IP, another port (the mock's second listener): PORT_MISMATCH"
-  use_approved coder GITHUB_TOKEN ci-check "https://127.0.0.1:$EVIL_PORT/user"
+  note "same host name, another port (the mock's second listener): PORT_MISMATCH"
+  use_approved coder GITHUB_TOKEN ci-check "https://$API_NAME:$EVIL_PORT/user"
   [ "$RC" -ne 0 ] || die "the other port was reachable"; assert_has "port refused" "PORT_MISMATCH" "$OUT"
   note "plain http to the listed host: only https is ever sent"
   use_approved coder GITHUB_TOKEN ci-check "http://$API_HOSTPORT/user"
   [ "$RC" -ne 0 ] || die "plain http was sent"; assert_has "plain http refused" "plain http:// is refused" "$OUT"
 fi
-note "the cloud metadata address: a hard SSRF block that --allow-private-network cannot lift"
+note "the cloud metadata address: a hard SSRF block that --allow-private-network cannot lift (the mock cannot observe it: the refusal is the proof)"
 use_approved coder GITHUB_TOKEN ci-check "https://169.254.169.254/latest/meta-data/"
 [ "$RC" -ne 0 ] || die "the metadata address was reachable"; assert_has "metadata refused by the SSRF guard" "Refusing to call private/internal address" "$OUT"
 if [ "$MODE" = offline ]; then
   [ "$(count_lines "$ULOG" 'conn listener=evil')" -eq "$EVIL_BEFORE" ] || die "the unlisted listener received a connection"
   [ "$(count_lines "$ULOG" 'conn listener=api')" -eq "$API_BEFORE" ] || die "the listed host received a connection for a refused call"
-  ok "zero connections for all of them (the refusal comes before any DNS lookup or connect)"
+  ok "no connection reached the mock for any of them; the metadata address is not on this machine at all, so for it the refusal itself is the evidence"
 fi
 cmd operator ok "refusal rows" audit --table --action DESTINATION_REFUSED --limit 300
 assert_has "reason codes are audited" "reason=" "$OUT"
@@ -77,11 +71,11 @@ step "9:15  TOTP misuse: a code works once. Two requests, one code."
 A1=$!
 ( set +e; as coder use GITHUB_ADMIN_TOKEN --namespace github --action http_get_with_auth --purpose ci-check --param "url=$U/user" > "$DEMO/.a2.out" 2>&1 ) &
 A2=$!
-for _ in $(seq 100); do N=$(as operator requests list | grep -c 'GITHUB_ADMIN_TOKEN' || true); [ "$N" -ge 2 ] && break; sleep 0.1; done
+for _ in $(seq 100); do N=$(as operator requests list 2>/dev/null | grep -c 'GITHUB_ADMIN_TOKEN' || true); [ "$N" -ge 2 ] && break; sleep 0.1; done
 [ "$N" -ge 2 ] || die "expected two pending admin requests"
-IDS=$(as operator requests list | awk -F'\t' '$3 == "github/GITHUB_ADMIN_TOKEN" { print $1 }')
+IDS=$(as operator requests list 2>/dev/null | awk -F'\t' '$3 == "github/GITHUB_ADMIN_TOKEN" { print $1 }')
 ID1=$(printf '%s\n' "$IDS" | sed -n 1p); ID2=$(printf '%s\n' "$IDS" | sed -n 2p)
-# five-minute.sh already spent the code of the current 30-second step: take the next step's.
+# live.sh already spent the code of the current 30-second step: take the next step's.
 CODE=$(totp_code 30)
 cmd operator ok "first use of the code" requests approve "$ID1" --totp-code "$CODE"
 cmd operator fail "second use of the same code" requests approve "$ID2" --totp-code "$CODE"
@@ -112,6 +106,22 @@ use_approved coder GITHUB_TOKEN ci-check "$U/user"
 [ "$RC" -eq 0 ] || die "the restored secret does not work"
 ok "restored: the agent's call works again"
 
+step "12:15  The flip side, scoped: a token WITH the lease scope does get the plaintext (optional beat)."
+note "lead-dev has scope agent,lease and a policy rule. This is by design: only \`use\` keeps the secret inside the vault."
+cmd operator ok "mint" token mint --agent lead-dev --scope agent,lease --out "$DEMO/lead-dev.token"
+mask "$(cat "$DEMO/lead-dev.token")"
+printf '%s[lead-dev] $ rgt-vault get GITHUB_TOKEN --namespace github --purpose ci-check%s\n' "$_B" "$_0"
+( set +e; as lead-dev get GITHUB_TOKEN --namespace github --purpose ci-check > "$DEMO/.lease.out" 2>&1; echo $? > "$DEMO/.lease.rc" ) &
+LEASE_PID=$!
+USE_PID=$LEASE_PID
+ID=$(wait_pending lead-dev github/GITHUB_TOKEN); [ -n "$ID" ] || die "no approval request for the lease"
+cmd operator ok "approve" requests approve --latest
+wait "$LEASE_PID" || true
+[ "$(cat "$DEMO/.lease.rc")" -eq 0 ] || die "the lease failed: $(cat "$DEMO/.lease.out")"
+[ "$(tr -d '\n' < "$DEMO/.lease.out")" = "$(cat "$DEMO/upstream.token")" ] || die "the lease did not return the stored value"
+ok "the lease returned the plaintext ($(wc -c < "$DEMO/.lease.out" | tr -d ' ') bytes; the script does not print it, a live run would)"
+rm -f "$DEMO/.lease.out" "$DEMO/.lease.rc"
+
 step "13:15  Crypto self-check."
 cmd operator ok "crypto-audit" crypto-audit
 assert_has "overall pass" "Overall:          PASS" "$OUT"
@@ -120,4 +130,5 @@ step "14:30  Close: the log still verifies."
 cmd operator ok "verify" verify-audit
 assert_has "OK" "OK" "$OUT"
 
+not_stopped
 step "fifteen-minute story: all checks passed"

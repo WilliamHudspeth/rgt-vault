@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -219,12 +220,19 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 	// -----------------------------------------------------------------------
 	var setNamespace, setAgent, setPurpose, setValueFile, setNote string
 	var setRequire2FA bool
+	var setWait, getWait, revokeWait, rotateWait time.Duration
 	setCmd := &cobra.Command{
 		Use:   "set <name>",
 		Short: "Store a secret (pipe value via stdin or --value-file)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return newCLI().runSet(args[0], setNamespace, setAgent, setPurpose, setValueFile, setNote, setRequire2FA)
+			c := newCLI()
+			stop, err := c.waitFor(cmd, setWait)
+			if err != nil {
+				return err
+			}
+			defer stop()
+			return c.runSet(args[0], setNamespace, setAgent, setPurpose, setValueFile, setNote, setRequire2FA)
 		},
 	}
 	setCmd.Flags().StringVar(&setNamespace, "namespace", "default", "secret namespace")
@@ -232,6 +240,7 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 	setCmd.Flags().StringVar(&setPurpose, "purpose", "", "purpose label")
 	setCmd.Flags().StringVar(&setValueFile, "value-file", "", "read secret from file instead of stdin")
 	setCmd.Flags().StringVar(&setNote, "note", "", "free-text note stored with the secret (never put a secret in it)")
+	addWaitFlag(setCmd, &setWait)
 	setCmd.Flags().BoolVar(&setRequire2FA, "require-2fa", false, "every approval of this secret needs a TOTP code")
 
 	// -----------------------------------------------------------------------
@@ -257,9 +266,16 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 				}
 				return runGetOffline(cmd.Context(), &vf, args[0], getNamespace, agent, getPurpose, stdout)
 			}
-			return newCLI().runGet(args[0], getNamespace, getAgent, getPurpose)
+			c := newCLI()
+			stop, err := c.waitFor(cmd, getWait)
+			if err != nil {
+				return err
+			}
+			defer stop()
+			return c.runGet(args[0], getNamespace, getAgent, getPurpose)
 		},
 	}
+	addWaitFlag(getCmd, &getWait)
 	getCmd.Flags().StringVar(&getNamespace, "namespace", "default", "secret namespace")
 	getCmd.Flags().StringVar(&getAgent, "agent", "", "agent label: with per-agent tokens the server uses the token's agent and refuses a different one (only legacy shared-token servers use it)")
 	getCmd.Flags().StringVar(&getPurpose, "purpose", "", "purpose label (required with --offline)")
@@ -285,8 +301,17 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 		Use:   "revoke <name>",
 		Short: "Revoke (soft-delete) a secret",
 		Args:  cobra.ExactArgs(1),
-		RunE:  func(cmd *cobra.Command, args []string) error { return newCLI().runRevoke(args[0], revokeNamespace) },
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c := newCLI()
+			stop, err := c.waitFor(cmd, revokeWait)
+			if err != nil {
+				return err
+			}
+			defer stop()
+			return c.runRevoke(args[0], revokeNamespace)
+		},
 	}
+	addWaitFlag(revokeCmd, &revokeWait)
 	revokeCmd.Flags().StringVar(&revokeNamespace, "namespace", "default", "secret namespace")
 
 	// -----------------------------------------------------------------------
@@ -324,8 +349,17 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 	rotateCmd := &cobra.Command{
 		Use:   "rotate",
 		Short: "Rotate the master key or DEK",
-		RunE:  func(cmd *cobra.Command, args []string) error { return newOperatorCLI().runRotate(rotateTarget) },
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c := newOperatorCLI()
+			stop, err := c.waitFor(cmd, rotateWait)
+			if err != nil {
+				return err
+			}
+			defer stop()
+			return c.runRotate(rotateTarget)
+		},
 	}
+	addWaitFlag(rotateCmd, &rotateWait)
 	rotateCmd.Flags().StringVar(&rotateTarget, "target", "master", "what to rotate: master | dek")
 
 	// -----------------------------------------------------------------------

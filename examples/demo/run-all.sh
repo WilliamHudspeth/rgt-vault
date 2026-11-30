@@ -4,7 +4,7 @@
 # every result, prove nothing outside the demo directory was touched, clean up.
 # Exit code 0 only if every check passed. This is what CI runs.
 #
-#   ./run-all.sh            five-minute story
+#   ./run-all.sh            five-minute story (live.sh --auto)
 #   ./run-all.sh --full     five- and fifteen-minute stories
 #   DEMO=/some/dir ./run-all.sh --keep    keep the directory (and the processes' logs) afterwards
 set -euo pipefail
@@ -61,14 +61,15 @@ LOG=$DEMO/transcript.log
 exec 3>&1; export RGT_DEMO_MASK_FD=3   # ::add-mask:: lines go straight to the CI runner
 {
   "$HERE/stage.sh"
-  "$HERE/five-minute.sh"
+  "$HERE/live.sh" --auto
   if [ -n "$FULL" ]; then "$HERE/fifteen-minute.sh"; fi
 } 2>&1 | tee "$LOG"
 [ "${PIPESTATUS[0]}" -eq 0 ] || die "a step failed (see above)"
 
 step "checks that apply to the whole run"
 # 1. no secret or token value anywhere in what was printed or logged
-for f in upstream.token operator.token coder.token intern-bot.token totp.secret harness.key; do
+for f in upstream.token operator.token coder.token intern-bot.token lead-dev.token totp.secret harness.key master.key; do
+  [ -f "$DEMO/$f" ] || continue
   value=$(tr -d '\n' < "$DEMO/$f")
   for log in transcript.log serve.log upstream.log; do
     if grep -qF -- "$value" "$DEMO/$log" 2>/dev/null; then die "$f's value appears in $log"; fi

@@ -290,7 +290,11 @@ reaches the CLI. The built-in actions are `http_get_with_auth`, `http_post_with_
 - `--action` and `--purpose` are required (the server refuses an empty purpose, and the policy decides on it).
 - The token needs the `agent` scope. A policy denial prints the server's reason and incident id (see
   "Errors" below).
-- On a server started with `--require-approval`, `use` waits until an operator decides (see below).
+- On a server started with `--require-approval`, `use` waits until an operator decides (see below), up to
+  `--timeout` (env `RGT_VAULT_TIMEOUT`; default 2m10s, the server's default approval timeout plus a margin;
+  set it higher if you start `serve` with a longer `--approval-timeout`). `get`, `set`, `revoke` and `rotate`
+  take the same flag; every other command keeps a 30 s limit. On a terminal, a call that takes more than 3 s
+  prints a `still waiting` line.
 
 ## `requests`: the approval queue
 
@@ -298,6 +302,7 @@ reaches the CLI. The built-in actions are `http_get_with_auth`, `http_post_with_
 rgt-vault requests list                    # id, agent, namespace/secret, action, purpose, 2fa, created
 rgt-vault requests approve REQUEST_ID      # asks for the TOTP code when the secret needs one
 rgt-vault requests deny REQUEST_ID --reason "not during the freeze"
+rgt-vault requests approve --latest        # the only pending request; refuses unless exactly one is pending
 ```
 
 These commands need an operator token (`--token`, `$RGT_VAULT_TOKEN`, `$RGT_VAULT_TOKEN_FILE`, or the
