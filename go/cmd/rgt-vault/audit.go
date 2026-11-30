@@ -27,6 +27,7 @@ var (
 	auditIsTerminal   = isTerminal
 	auditNow          = time.Now
 	auditFollowPoll   = 2 * time.Second
+	auditMaxLimit     = 1000 // the server's maximum for ?limit=
 	auditFollowFetch  = 1000 // rows fetched per poll (the server maximum)
 	auditDetailRunes  = 100  // table detail width without --wide
 	auditNoiseActions = []string{"HTTP_API", "HTTP_OPERATOR"}
@@ -399,7 +400,11 @@ func auditNotes(errw io.Writer, o auditOptions, es []auditEntry) (truncated bool
 	}
 	if len(es) >= o.limit {
 		truncated = true
-		fmt.Fprintf(errw, "note: searched only the newest %d rows; older rows may match. Raise --limit (up to 1000) to search further.\n", len(es))
+		if o.limit >= auditMaxLimit {
+			fmt.Fprintf(errw, "note: searched only the newest %d rows, the most the server returns; older rows cannot be reached with this command (the server has no paging), so an empty answer does not mean no such event.\n", len(es))
+		} else {
+			fmt.Fprintf(errw, "note: searched only the newest %d rows; older rows may match. Raise --limit (up to %d) to search further.\n", len(es), auditMaxLimit)
+		}
 	}
 	if !o.filter.since.IsZero() {
 		bad := 0

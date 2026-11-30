@@ -408,3 +408,92 @@ func TestAuditSinceUnreadableTimestamp(t *testing.T) {
 		t.Fatalf("out=%q err=%q", out, errb)
 	}
 }
+
+// At the server's maximum there is nothing to raise: the note says older rows
+// cannot be reached.
+func TestAuditFilterWindowNoteAtMaximum(t *testing.T) {
+	isolateEnv(t)
+	var rows []string
+	for i := 1000; i >= 1; i-- {
+		rows = append(rows, row(i, "SET_SECRET"))
+	}
+	srv, _ := recordingServer(t, 200, `{"entries":[`+strings.Join(rows, ",")+`]}`)
+	_, _, errb := runCLI(t, "", "--host", srv.URL, "--token", cliToken, "audit", "--table", "--limit", "1000", "--action", "NOPE")
+	if !strings.Contains(errb, "the most the server returns") || strings.Contains(errb, "Raise --limit") {
+		t.Fatalf("note at the maximum: %q", errb)
+	}
+}
+
+// Every table column is cleaned, not just the detail: an agent, secret,
+// action or timestamp with ESC or a bidi override must not reach the terminal.
+func TestAuditTableCleansEveryColumn(t *testing.T) {
+	dirty := `\u001b[31mX\u202eY\u0007`
+	body := `{"entries":[{"id":1,"action":"ACT` + dirty + `","secret_name":"SEC` + dirty + `","timestamp":"TS` + dirty + `","details":"D` + dirty + `","prev_hash":null,"entry_hash":"h","policy_hash":null,"agent_id":"AG` + dirty + `"}]}`
+	_, out, _, _ := auditCLI(t, body, "--table")
+	for _, r := range out {
+		if r == 0x1b || r == 0x202e || r == 7 {
+			t.Fatalf("control character %U reaches the table: %q", r, out)
+		}
+	}
+	for _, want := range []string{"ACT", "SEC", "TS", "AG", "D"} {
+		if strings.Count(out, want+"?[31mX?Y?") < 1 {
+			t.Errorf("column %s not shown cleaned in %q", want, out)
+		}
+	}
+}
+
+// A later --follow poll uses the first table's layout, not its own: the new
+// row has shorter cells than the first table's widest ones, so a per-poll
+// layout would pull its columns to the left.
+func TestAuditFollowKeepsFirstLayout(t *testing.T) {
+	isolateEnv(t)
+	long := func(id int, action, agent string) string {
+		return fmt.Sprintf(`{"id":%d,"action":%q,"secret_name":"S","timestamp":"2026-11-29T12:00:00+00:00","details":"d","prev_hash":null,"entry_hash":"h%d","policy_hash":null,"agent_id":%q}`, id, action, id, agent)
+	}
+	var mu sync.Mutex
+	rows := []string{long(1, "DESTINATION_REFUSED", "a-very-long-agent-name")}
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if calls.Add(1) == 2 {
+			rows = append(rows, long(2, "X", "b"))
+		}
+		var rev []string
+		for i := len(rows) - 1; i >= 0; i-- {
+			rev = append(rev, rows[i])
+		}
+		_, _ = fmt.Fprintf(w, `{"entries":[%s]}`, strings.Join(rev, ","))
+	}))
+	defer srv.Close()
+	old := auditFollowPoll
+	auditFollowPoll = 5 * time.Millisecond
+	defer func() { auditFollowPoll = old }()
+	ctx, cancel := context.WithCancel(context.Background())
+	var sb syncBuilder
+	done := make(chan int, 1)
+	go func() {
+		done <- runContext(ctx, []string{"--host", srv.URL, "--token", cliToken, "audit", "--follow", "--table"}, strings.NewReader(""), &sb, &sb)
+	}()
+	deadline := time.After(5 * time.Second)
+	for !strings.Contains(sb.String(), "  X  ") {
+		select {
+		case <-deadline:
+			t.Fatalf("no new row: %q", sb.String())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	cancel()
+	<-done
+	lines := strings.Split(strings.TrimSpace(sb.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("lines: %q", lines)
+	}
+	// SECRET column starts at the same offset in every line.
+	off := strings.Index(lines[0], "SECRET")
+	for _, l := range lines[1:] {
+		if len(l) <= off || l[off] != 'S' || l[off-1] != ' ' {
+			t.Fatalf("row not in the first layout (SECRET at %d): %q", off, lines)
+		}
+	}
+}

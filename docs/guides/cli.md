@@ -139,7 +139,7 @@ rgt-vault --db ~/.secure-vault/vault.db --policy policy.yaml \
 
 ```bash
 rgt-vault audit                                   # table on a terminal, JSON when piped
-rgt-vault audit --no-noise --since 1h             # last hour without HTTP_API and HOOK_* rows
+rgt-vault audit --no-noise --since 1h             # last hour without request rows and allowed HOOK_* rows
 rgt-vault audit --action ACTION_EXECUTED --agent coder
 rgt-vault audit --action 'LEASE_*' --action DESTINATION_REFUSED --secret GITHUB_TOKEN
 rgt-vault audit --follow --no-noise               # keep printing new rows (Ctrl-C to stop)
@@ -164,7 +164,8 @@ terminal, or with `--json`, the output is exactly what it was before: the server
 
 The filters run in the client over the newest `--limit` rows, so a filter finds rows only inside
 that window; raise `--limit` to look further back. When the window was full (the server returned
-`--limit` rows) a filtered read prints `note: searched only the newest N rows; …` on stderr, and
+`--limit` rows) a filtered read prints `note: searched only the newest N rows; …` on stderr (at the
+1000-row maximum the note says older rows cannot be reached: the server has no paging), and
 `--json` adds `"truncated": true, "scanned": N` (the shape the server uses for its own filtered
 reads), so an empty answer is never mistaken for "no such event". With a filter, `--json` prints
 `{"entries": [...]}` holding only the matching entries. `--since` leaves out a row whose timestamp
@@ -194,7 +195,8 @@ response status is known, so a `4xx`/`5xx` answer that makes the action fail has
 Not written: a request refused before it was sent (a destination that is not on the secret's list
 writes `DESTINATION_REFUSED` instead, see below; a bad URL or parameter, a blocked address, an
 unusable secret), and `echo`, which sends nothing. A dial that the destination backstop refuses
-writes `DESTINATION_REFUSED` only, because nothing was sent. A redirect it refuses writes
+writes `DESTINATION_REFUSED` only, because nothing was sent. `serve` follows no redirects, so there a 302 produces only an `ACTION_EXECUTED` row with `status=3xx`.
+Where redirects are enabled (embedders of the library), a redirect the backstop refuses writes
 `DESTINATION_REFUSED` and also an `ACTION_EXECUTED` row (class `3xx`) for the first request, which
 did reach the allowed host with the credential. If the row cannot be written the action's result
 is withheld and the caller gets HTTP 500 with the class `AuditFailureAfterSendError` and a text that
@@ -202,7 +204,10 @@ says the request **was** sent and must **not** be retried (a retry would send it
 record is the point of the row. The chain stays compatible with the Python line: the new action is
 an ordinary additive row and no existing row or hash input changes.
 
-The TUI audit stream (`a`) shows `ACTION_EXECUTED` as `host:port status action`.
+The TUI audit stream (`a`) shows `ACTION_EXECUTED` as `host:port status action`. The TUI and the raw
+`--json` output show the `agent_id` column as stored; only the table (and `--agent`) use the hashed
+`agent=`. A forgery of the `agent_id` column alone still passes `verify-audit`, by design: that column
+is outside the hash input, which cannot change while the Python line reads the same chain.
 
 ## Offline commands
 
