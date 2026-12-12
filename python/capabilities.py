@@ -137,9 +137,9 @@ class CapabilitySpec:
             except ImportError:
                 # Custom fallback validator for JSON Schema
                 required = self.params_schema.get("required", [])
-                for field in required:
-                    if field not in payload:
-                        raise ValidationError(f"Payload validation failed: Missing required field '{field}'")
+                for missing_field in required:
+                    if missing_field not in payload:
+                        raise ValidationError(f"Payload validation failed: Missing required field '{missing_field}'")
                 properties = self.params_schema.get("properties", {})
                 for k, v in payload.items():
                     if k not in properties and self.params_schema.get("additionalProperties") is False:
