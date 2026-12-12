@@ -43,7 +43,8 @@ func healthGet(h http.Handler, authz string, ip string) *httptest.ResponseRecord
 func bearer(tok string) string { return "Bearer " + tok }
 
 // wantDetailed asserts the FULL detailed body: exactly status, vault_id,
-// key_epoch, actions and version, with the right values.
+// key_epoch, actions, version and frozen (RGT-540; false here: no kill
+// switch is on), with the right values.
 func wantDetailed(t *testing.T, name string, rec *httptest.ResponseRecorder, e *healthWant) {
 	t.Helper()
 	if rec.Code != 200 {
@@ -55,10 +56,10 @@ func wantDetailed(t *testing.T, name string, rec *httptest.ResponseRecorder, e *
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	if want := []string{"actions", "key_epoch", "status", "vault_id", "version"}; !reflect.DeepEqual(keys, want) {
+	if want := []string{"actions", "frozen", "key_epoch", "status", "vault_id", "version"}; !reflect.DeepEqual(keys, want) {
 		t.Fatalf("%s: body keys %v, want %v (%s)", name, keys, want, rec.Body.String())
 	}
-	if m["status"] != "ok" || m["vault_id"] != e.vaultID || m["version"] != buildinfo.Version() {
+	if m["status"] != "ok" || m["vault_id"] != e.vaultID || m["version"] != buildinfo.Version() || m["frozen"] != false {
 		t.Errorf("%s: body %v", name, m)
 	}
 	if m["key_epoch"].(float64) != float64(e.keyEpoch) {
@@ -464,7 +465,7 @@ func TestHealthzRouteMatchIsExact(t *testing.T) {
 				req.Header.Set("Authorization", bearer(tok))
 				rec := httptest.NewRecorder()
 				e.h.ServeHTTP(rec, req)
-				for _, leak := range []string{"vault_id", "key_epoch", `"actions"`, `"version"`} {
+				for _, leak := range []string{"vault_id", "key_epoch", `"actions"`, `"version"`, `"frozen"`} {
 					if strings.Contains(rec.Body.String(), leak) {
 						t.Errorf("token request leaked %s from a non-exact route: %d %q", leak, rec.Code, rec.Body.String())
 					}

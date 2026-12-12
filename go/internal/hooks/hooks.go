@@ -60,6 +60,8 @@ type Hook interface {
 	SetFreezeFile(path string)
 	// FreezeFile returns the configured freeze file path ("" if none).
 	FreezeFile() string
+	// OnFreezeChange registers a callback run after Freeze/Unfreeze.
+	OnFreezeChange(fn func(frozen bool, reason string))
 }
 
 // Freezer is the part of a hook the signal handler and the freeze watcher
@@ -98,6 +100,11 @@ func (b *Base) Frozen() bool {
 	}
 	return freezeFilePresent(b.freezeFile)
 }
+
+// FreezeFileAsserted reports whether the freeze file at path asserts a
+// freeze: it exists (a dangling symlink counts), or it cannot be checked
+// (fail closed). "" never asserts one.
+func FreezeFileAsserted(path string) bool { return freezeFilePresent(path) }
 
 func freezeFilePresent(path string) bool {
 	if path == "" {

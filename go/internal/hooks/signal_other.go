@@ -2,6 +2,10 @@
 
 package hooks
 
-// InstallFreezeSignalHandler is a no-op without POSIX signals (Windows), as
-// in Python. Use the freeze file or FreezeWatcher there.
-func InstallFreezeSignalHandler(Freezer) (stop func()) { return func() {} }
+import "os"
+
+// Without POSIX signals (Windows) nothing is captured, as in Python. Use the
+// freeze file there.
+func notifyFreezeSignals(chan os.Signal) (stop func()) { return func() {} }
+
+func deliverFreezeSignal(Freezer, os.Signal) {}

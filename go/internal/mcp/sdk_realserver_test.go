@@ -57,12 +57,20 @@ type realBackend struct {
 	PolicyFile string
 	TokenDir   string
 	signer     *captoken.HMACTokenVerifier
+	Stack      *server.Stack
 }
 
 // startRealBackend serves the real router over httptest with the LEGACY
 // shared token (the label-driven tests below name several agents with one
 // token). sdk_identity_test.go runs MCP on the per-agent token store.
 func startRealBackend(t *testing.T) *realBackend {
+	t.Helper()
+	return startRealBackendWith(t, nil)
+}
+
+// startRealBackendWith is startRealBackend with the stack options adjusted
+// by mod (nil = none).
+func startRealBackendWith(t *testing.T, mod func(*server.StackOptions)) *realBackend {
 	t.Helper()
 	dir := t.TempDir()
 	write := func(name, content string) string {
@@ -78,17 +86,22 @@ func startRealBackend(t *testing.T) *realBackend {
 	}
 	hexKey := hex.EncodeToString(key)
 	rb := &realBackend{TokenDir: dir, PolicyFile: write("policy.yaml", realPolicy)}
-	stack, err := server.OpenStack(context.Background(), server.StackOptions{
+	so := server.StackOptions{
 		DBPath:         filepath.Join(dir, "vault", "vault.db"),
 		PolicyFile:     rb.PolicyFile,
 		MasterProvider: providerstest.NewMemory(),
 		HarnessKeyFile: write("harness.key", hexKey+"\n"),
 		KDFParams:      kdf.Params{MemoryCost: 1024, TimeCost: 1, Parallelism: 1},
-	})
+	}
+	if mod != nil {
+		mod(&so)
+	}
+	stack, err := server.OpenStack(context.Background(), so)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = stack.Close() })
+	rb.Stack = stack
 	rb.signer, err = captoken.NewHMACTokenVerifier([]byte(hexKey))
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +117,7 @@ func startRealBackend(t *testing.T) *realBackend {
 	rb.AgentToken = tok
 	h, err := server.New(server.Config{
 		Vault: stack.Vault, AgentTokens: ts, LegacyPrivilegedRoutes: true, Broker: stack.Broker,
-		Actions: stack.Actions, Capabilities: stack.Capabilities,
+		Actions: stack.Actions, Capabilities: stack.Capabilities, Freeze: stack.Freeze,
 	})
 	if err != nil {
 		t.Fatal(err)

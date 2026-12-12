@@ -36,6 +36,7 @@ type Client interface {
 type loadedMsg struct {
 	serverOK   bool
 	auditValid bool
+	frozen     FreezeStatus
 	secrets    []SecretInfo
 	err        error
 }
@@ -61,6 +62,7 @@ const (
 	modeRequests       // pending approval requests (approve / deny)
 	modeApproveConfirm // y/n before approving a request without 2FA
 	modeTOTPPrompt     // TOTP entry before approving a require_2fa request
+	modeFreezeConfirm  // y/n before freezing the vault (RGT-540)
 )
 
 // Model holds the TUI state.
@@ -93,6 +95,11 @@ type Model struct {
 
 	// RGT-41: Live Audit Log Streamer
 	auditEntries []AuditEntry
+
+	// RGT-540: kill switch. createFreeze is a test seam (nil = create the
+	// file for real); frozen is the last state the server reported.
+	createFreeze func(path string) (bool, error)
+	frozen       FreezeStatus
 
 	// RGT-160/497: pending approval requests (operator view).
 	approver    ApprovalClient // nil when the client cannot approve
@@ -222,11 +229,16 @@ func (m Model) loadCmd() tea.Cmd {
 		ok := m.client.Health()
 		valid := m.client.VerifyAudit()
 		secrets, err := m.client.ListSecrets(m.namespace)
+		var fs FreezeStatus
+		if fc, isFC := m.client.(FreezeClient); isFC {
+			fs, _ = fc.FreezeStatus()
+		}
 		return loadedMsg{
 			serverOK:   ok,
 			auditValid: valid,
 			secrets:    secrets,
 			err:        err,
+			frozen:     fs,
 		}
 	}
 }
@@ -248,11 +260,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case loadedMsg:
 		m.serverOK = msg.serverOK
 		m.auditValid = msg.auditValid
+		m.frozen = msg.frozen
 		m.secrets = msg.secrets
 		m.err = msg.err
 		m.loaded = true
 		m.applyFilter()
 		return m, nil
+
+	case frozenMsg:
+		m.status = msg.status
+		return m, m.loadCmd()
 
 	case rotatedMsg:
 		if msg.err != nil {
@@ -339,6 +356,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.cursor++
 				}
 			case "P":
+				// RGT-540: freeze the vault (after a y/n confirmation).
+				m.mode = modeFreezeConfirm
+			case "X":
 				// Clears the local view and quits; the server keeps running.
 				m.secrets = nil
 				m.filtered = nil
@@ -422,6 +442,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.mode = modeDashboard
 				m.status = "rotate cancelled"
 			}
+		case modeFreezeConfirm:
+			switch msg.String() {
+			case "y":
+				m.mode = modeDashboard
+				m.status = "freezing..."
+				return m, m.freezeCmd()
+			case "n", "esc":
+				m.mode = modeDashboard
+				m.status = "freeze cancelled"
+			}
 		}
 	}
 
@@ -482,7 +512,8 @@ func (m Model) View() string {
 		sb.WriteString("========================\n\n")
 		sb.WriteString("  /        Search secrets\n")
 		sb.WriteString("  r        Rotate master key\n")
-		sb.WriteString("  P        Clear screen & quit\n")
+		sb.WriteString("  P        Freeze vault (kill switch; asks y/n)\n")
+		sb.WriteString("  X        Clear screen & quit\n")
 		sb.WriteString("  b        Toggle terminal bell on new requests (off by default)\n")
 		sb.WriteString("  t        Toggle tree view\n")
 		sb.WriteString("  a        Live audit log stream\n")
@@ -548,6 +579,9 @@ func (m Model) View() string {
 		headerText = fmt.Sprintf("[%s] [%s] requests: %d Namespace: %s",
 			healthStr, auditStr, m.pending, safeText(m.namespace, maxFieldRunes))
 	}
+	if m.frozen.Known && m.frozen.Frozen {
+		headerText = "[FROZEN] " + headerText
+	}
 	sb.WriteString(headerStyle.Render(headerText) + "\n\n")
 
 	if m.err != nil {
@@ -593,14 +627,19 @@ func (m Model) View() string {
 	if m.mode == modeConfirm {
 		sb.WriteString("Rotate master key? (y/n)\n\n")
 	}
+	if m.mode == modeFreezeConfirm {
+		sb.WriteString("Freeze the vault? Every vault operation and agent call will be refused until the freeze file is removed. (y/n)\n\n")
+	}
 
 	var footerParts []string
 	if m.mode == modeDashboard {
-		footerParts = append(footerParts, "[/] search", "[r] rotate", "[a] audit", "[P] clear screen & quit", "[t] tree", "[c] copy", "[b] bell", "[tab] requests", "[?] help", "[q] quit")
+		footerParts = append(footerParts, "[/] search", "[r] rotate", "[a] audit", "[P] freeze vault", "[X] clear screen & quit", "[t] tree", "[c] copy", "[b] bell", "[tab] requests", "[?] help", "[q] quit")
 	} else if m.mode == modeSearch {
 		footerParts = append(footerParts, "[esc] cancel search", "[enter] keep filter")
 	} else if m.mode == modeConfirm {
 		footerParts = append(footerParts, "[y] confirm rotate", "[n/esc] cancel")
+	} else if m.mode == modeFreezeConfirm {
+		footerParts = append(footerParts, "[y] freeze the vault", "[n/esc] cancel")
 	}
 	sb.WriteString(strings.Join(footerParts, " | "))
 

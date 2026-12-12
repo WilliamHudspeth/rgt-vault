@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -36,8 +37,22 @@ func runTUI(host string, rt http.RoundTripper, token, namespace string) error {
 }
 
 func runStatus(host string, rt http.RoundTripper, out io.Writer) error {
+	return runStatusToken(host, rt, out, "")
+}
+
+// runStatusToken asks /healthz whether the server is up. With a token that
+// has the audit or operator scope it also prints the kill switch state
+// (RGT-540: "frozen" in the authenticated detail).
+func runStatusToken(host string, rt http.RoundTripper, out io.Writer, token string) error {
 	client := &http.Client{Timeout: 5 * time.Second, Transport: rt, CheckRedirect: transport.NoRedirect}
-	resp, err := client.Get(host + "/healthz")
+	req, err := http.NewRequest(http.MethodGet, host+"/healthz", nil)
+	if err != nil {
+		return fmt.Errorf("health check: %w", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Fprintf(out, "Server unreachable: %s\n", host)
 		return fmt.Errorf("health check: %w", err)
@@ -45,6 +60,22 @@ func runStatus(host string, rt http.RoundTripper, out io.Writer) error {
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK {
 		fmt.Fprintf(out, "Server OK: %s\n", host)
+		var detail struct {
+			Frozen     *bool  `json:"frozen"`
+			FreezeFile string `json:"freeze_file"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&detail)
+		switch {
+		case detail.Frozen == nil:
+			fmt.Fprintln(out, "Frozen: unknown (needs an audit or operator token)")
+		case *detail.Frozen:
+			fmt.Fprintln(out, "Frozen: true (every vault operation is refused)")
+		default:
+			fmt.Fprintln(out, "Frozen: false")
+		}
+		if detail.FreezeFile != "" {
+			fmt.Fprintf(out, "Freeze file: %q\n", detail.FreezeFile)
+		}
 		return nil
 	}
 	fmt.Fprintf(out, "Server unreachable: %s (HTTP %d)\n", host, resp.StatusCode)

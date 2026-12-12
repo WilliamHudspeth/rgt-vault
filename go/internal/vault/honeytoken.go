@@ -57,3 +57,43 @@ func (v *Vault) ListHoneytokens(ctx context.Context) ([]store.Honeytoken, error)
 	})
 	return out, err
 }
+
+// RecordHoneytokenAccess writes the same HONEYTOKEN_TRIGGERED row an access
+// to (namespace, name) would write, if it is a honeytoken, and reports
+// whether it was. The server's kill switch (RGT-540) calls it before
+// refusing a frozen request, because a frozen vault refuses before its own
+// honeytoken check runs: a tripwire must still fire during a freeze. It
+// grants nothing; invalid parameters are simply not a honeytoken. hit is
+// reported even when the audit write fails (err != nil), so the caller can
+// still raise the alarm.
+func (v *Vault) RecordHoneytokenAccess(ctx context.Context, namespace, name, agent, purpose string) (hit bool, err error) {
+	if validateParams(pNamespace(namespace), pName(name)) != nil {
+		return false, nil
+	}
+	err = v.withR(func() error {
+		var err error
+		if hit, err = v.store.IsHoneytoken(ctx, namespace, name); err != nil || !hit {
+			return err
+		}
+		if err := v.checkHoneytoken(ctx, namespace, name, agent, purpose); !errors.Is(err, ErrHoneytoken) {
+			return err
+		}
+		return nil
+	})
+	return hit, err
+}
+
+// IsHoneytoken reports, read-only, whether (namespace, name) is a
+// registered honeytoken. It writes nothing; invalid parameters are not one.
+func (v *Vault) IsHoneytoken(ctx context.Context, namespace, name string) (bool, error) {
+	if validateParams(pNamespace(namespace), pName(name)) != nil {
+		return false, nil
+	}
+	var hit bool
+	err := v.withR(func() error {
+		var err error
+		hit, err = v.store.IsHoneytoken(ctx, namespace, name)
+		return err
+	})
+	return hit, err
+}

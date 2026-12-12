@@ -40,6 +40,7 @@ func main() {
 // run executes the alias with env (tests inject providers and streams) and
 // returns the process exit code.
 func run(args []string, env servecmd.Env) int {
+	servecmd.CaptureFreezeSignalsEarly() // RGT-540: this binary only serves
 	cmd := servecmd.NewCommand(env, nil)
 	cmd.Use = "rgt-vault-server"
 	cmd.Short = "DEPRECATED: use `rgt-vault serve`"

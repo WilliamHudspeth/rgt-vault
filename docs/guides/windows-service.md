@@ -177,6 +177,16 @@ was not investigated and is not claimed. To see where the time goes, compare the
 delays the whole task. A client that starts at boot should retry `/healthz`. `serve.log` is appended to and never
 rotated: stop the task, move the file, start the task.
 
+**Kill switch (RGT-540).** Add `--freeze-file C:\ProgramData\rgt-vault\freeze\frozen` to the task's `serve`
+arguments; creating that file freezes every vault operation and agent call, deleting it unfreezes (Windows has no
+freeze signals). On Windows `serve` checks only that the directory exists and is not a reparse point: it does
+**not** check the ACL. Create the `freeze` folder yourself and give write access only to Administrators and
+SYSTEM (for example `icacls C:\ProgramData\rgt-vault\freeze /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F"
+"*S-1-5-18:(OI)(CI)F"`); whoever can write there can delete the file and lift the freeze. The task runs as
+`SYSTEM`, so it can still look the file up. If `serve` runs as another account, grant that account read (`RX`)
+too: a freeze file `serve` cannot check counts as present, so the vault would stay frozen. See
+[Security model](../concepts/security-model.md#kill-switch-freeze).
+
 **Back up** `vault.db`, `keychain.json` and `sealed.bin` together. The blob only opens on this machine; to be
 able to restore on another machine, seal a copy of the key yourself beforehand
 (`provider seal file --generate` gives a key file you can store offline, then `provider seal dpapi
