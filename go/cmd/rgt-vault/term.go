@@ -16,9 +16,35 @@ type terminalIO struct {
 	// readSecret prints prompt to out, reads one line from in WITHOUT echoing
 	// it and returns the line without its line ending.
 	readSecret func(in io.Reader, out io.Writer, prompt string) (string, error)
+	// readLine prints prompt to out and reads one visible line from in.
+	readLine func(in io.Reader, out io.Writer, prompt string) (string, error)
 }
 
-var term = terminalIO{isTerminal: stdinIsTerminal, readSecret: readSecretNoEcho}
+var term = terminalIO{isTerminal: stdinIsTerminal, readSecret: readSecretNoEcho, readLine: readLineVisible}
+
+// readLineVisible reads one line a byte at a time, so it never consumes what
+// a following no-echo prompt (the TOTP code) is going to read.
+func readLineVisible(in io.Reader, out io.Writer, prompt string) (string, error) {
+	_, _ = io.WriteString(out, prompt)
+	var sb strings.Builder
+	var b [1]byte
+	for sb.Len() <= maxSecretLine {
+		n, err := in.Read(b[:])
+		if n == 1 {
+			if b[0] == '\n' {
+				return strings.TrimRight(sb.String(), "\r"), nil
+			}
+			sb.WriteByte(b[0])
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && sb.Len() > 0 {
+				return sb.String(), nil
+			}
+			return "", err
+		}
+	}
+	return "", errors.New("input too long")
+}
 
 // maxSecretLine bounds what a prompt accepts (a TOTP code is 6-8 digits).
 const maxSecretLine = 128

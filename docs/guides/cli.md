@@ -302,7 +302,7 @@ reaches the CLI. The built-in actions are `http_get_with_auth`, `http_post_with_
 rgt-vault requests list                    # id, agent, namespace/secret, action, purpose, 2fa, created
 rgt-vault requests approve REQUEST_ID      # asks for the TOTP code when the secret needs one
 rgt-vault requests deny REQUEST_ID --reason "not during the freeze"
-rgt-vault requests approve --latest        # the only pending request; refuses unless exactly one is pending
+rgt-vault requests approve --latest        # terminal only: shows the one pending request, asks y/N; refuses unless exactly one is pending
 ```
 
 These commands need an operator token (`--token`, `$RGT_VAULT_TOKEN`, `$RGT_VAULT_TOKEN_FILE`, or the

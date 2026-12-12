@@ -48,7 +48,7 @@ tell "I see who is asking, for which secret and why."
 cmd operator ok "requests list" requests list
 pause
 tell "I approve."
-cmd operator ok "approve" requests approve --latest
+cmd operator ok "approve" requests approve "$ID"
 agent_use_wait
 show_out
 [ "$RC" -eq 0 ] || die "the approved call failed (exit $RC)"
@@ -78,14 +78,14 @@ cmd coder fail "an agent cannot see or approve requests" requests list
 cmd operator ok "requests list" requests list
 assert_has "the list marks the 2FA request" "2fa" "$OUT"
 tell "A wrong code first (this is what a stolen operator token without the phone looks like)."
-cmd operator fail "wrong code" requests approve --latest --totp-code 000000
+cmd operator fail "wrong code" requests approve "$ID" --totp-code 000000
 assert_has "bad code refused" "invalid or missing 2FA code" "$OUT"
 if [ -n "$AUTO" ]; then
-  cmd operator ok "good code" requests approve --latest --totp-code "$(totp_code 0)"
+  cmd operator ok "good code" requests approve "$ID" --totp-code "$(totp_code 0)"
 else
   tell "Now the right one: type the 6 digits from your authenticator (they are not echoed)."
-  printf '%s[operator] $ rgt-vault requests approve --latest%s\n' "$_B" "$_0"
-  as operator requests approve --latest || die "the approval with the typed code failed"
+  printf '%s[operator] $ rgt-vault requests approve %s%s\n' "$_B" "$ID" "$_0"
+  as operator requests approve "$ID" || die "the approval with the typed code failed"
 fi
 agent_use_wait
 [ "$RC" -eq 0 ] || die "the admin call failed after approval: $OUT"
@@ -97,7 +97,7 @@ tell "The human approves: they see who, which secret, why. The vault still refus
 API_CONN_BEFORE=$(count_lines "$ULOG" 'conn listener=api')
 agent_use_start coder GITHUB_TOKEN ci-check "$RGT_DEMO_OTHER_URL/user"
 ID=$(wait_pending coder github/GITHUB_TOKEN); [ -n "$ID" ] || die "no approval request appeared"
-cmd operator ok "approve" requests approve --latest
+cmd operator ok "approve" requests approve "$ID"
 agent_use_wait
 show_out
 [ "$RC" -ne 0 ] || die "a call to an unlisted host succeeded"

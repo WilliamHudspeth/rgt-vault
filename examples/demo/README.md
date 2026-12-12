@@ -20,7 +20,7 @@ Everything is a plain `rgt-vault` command (no `curl`, no hand-edited JSON). Thre
 
 | | Command | Takes |
 |---|---|---|
-| **Check it works** (no person, CI runs this) | `./run-all.sh` (5-minute story) or `./run-all.sh --full` (adds the 15-minute extras) | about 5 s / 12 s |
+| **Check it works** (no person, CI runs this) | `./run-all.sh` (5-minute story) or `./run-all.sh --full` (adds the 15-minute extras) | about 5 to 15 s / 12 to 30 s (more on a loaded machine; the floor is the Argon2id key derivation and one approval handshake per beat) |
 | **Present it with a script** | `./stage.sh`, then `./live.sh` (narration, ENTER between beats, each command shown before it runs) | 5 minutes |
 | **Present it by hand** | `./stage.sh`, then type the commands of the tables below (`use-github` and `approve-next` shorten the two long ones) | 5 or 15 minutes |
 
@@ -103,8 +103,11 @@ upstream) and `$RGT_DEMO_OTHER_URL` (a host that is not on the allow-list), and 
 - `rgt-vault`: a one-line function that only adds `--host` (the server port is random);
 - `use-github [SECRET] [PURPOSE] [URL]`: **prints the full `rgt-vault use ...` command**, runs it, and shows the
   status and body only (not the header block);
-- `approve-next`, `deny-next`: **print and run** `rgt-vault requests approve --latest` / `deny --latest`,
-  which act on the one pending request and refuse unless exactly one is pending;
+- `approve-next`, `deny-next`: **print and run** `rgt-vault requests approve --latest` / `deny --latest`.
+  They are for a person at a terminal: the command shows the one pending request (agent, secret, action,
+  purpose, 2FA, how long it has waited) and asks `[y/N]`; it acts on the id it showed, refuses unless exactly
+  one request is pending, and refuses without a terminal (scripts pass the id). The request does not carry
+  the destination (the server checks it later; RGT-543 tracks showing it), and the prompt says so;
 - `claude-demo`: Claude Code with only the vault's tools (below).
 
 **It changes `$HOME` in that pane** (to `$DEMO/home`). Use a dedicated pane, and start nothing else from it
@@ -120,11 +123,11 @@ the prompt). The table is the same story by hand. In the commands, `$U` is `$RGT
 |---|---|---|---|
 | 0:00 | operator | `rgt-vault token list` | "Three identities: me, the coding agent, an intern bot. The agents hold a vault token, not a GitHub token." |
 | 0:30 | agent | `use-github` (= `rgt-vault use GITHUB_TOKEN --namespace github --action http_get_with_auth --purpose ci-check --param url=$U/user`) | "The agent asks the vault to call the API for it. Nothing happens yet: the command waits." |
-| 1:00 | operator | `rgt-vault requests list`, then `approve-next` | "I see who is asking, for which secret and why. I approve." (The TUI also works: `rgt-vault tui --namespace github`.) |
+| 1:00 | operator | `rgt-vault requests list`, then `approve-next` | "I see who is asking, for which secret and why. I approve." (type `y` at the prompt; the TUI also works: `rgt-vault tui --namespace github`.) |
 | 1:15 | agent | the call returns `HTTP 200  {"login":"octo-demo",...}` | "The agent has the answer. The token went from the vault to the API and nowhere else." |
 | 1:45 | agent | `rgt-vault get GITHUB_TOKEN --namespace github` | "Can it just read the token? Its vault token has no lease scope: refused." |
 | 2:15 | agent | `use-github GITHUB_TOKEN billing` | "Same secret, a purpose the policy does not allow: denied up front, and logged." |
-| 2:45 | agent, then operator | `use-github GITHUB_ADMIN_TOKEN`; operator: `approve-next` and **type** the 6-digit code at the prompt | "The admin token is marked 2FA. My approval needs a code from my phone." |
+| 2:45 | agent, then operator | `use-github GITHUB_ADMIN_TOKEN`; operator: `approve-next`, type `y`, then **type** the 6-digit code at the prompt | "The admin token is marked 2FA. My approval needs a code from my phone." |
 | 3:15 | agent | `use-github GITHUB_TOKEN ci-check $RGT_DEMO_OTHER_URL/user`; operator: `approve-next` | "I approved. The vault still refuses: that name is not on this secret's list. Same machine, same port, different name, and the mock saw no connection." |
 | 3:30 | intern | `source "$DEMO/intern.env"`, then `rgt-vault use AWS_ROOT_PRODUCTION --namespace aws --action echo --purpose explore` | "The intern bot goes looking and touches a decoy. It is told no, and the vault has just raised a critical event." |
 | 3:45 | log pane | optional, through MCP: `execute_capability` on `aws.admin.full` (see below); `HONEY_CAPABILITY_TRIGGERED` appears in the log pane | "That name is a decoy too. Nobody legitimate asks for it." |
@@ -305,8 +308,10 @@ Revoke the token after the demo, and delete `gh.pat` (a copy is kept at `$DEMO/u
 | The terminal approval prompt misbehaves | `rgt-vault requests list`, `requests approve <id> --totp-code <code>` (use `"$DEMO/bin/demotool" totp --secret-file "$DEMO/totp.secret"` if the phone is not at hand). The TUI also works, but `run-all.sh` does not exercise it: rehearse it. |
 | The TOTP code is refused | Wait for the next 30-second step (a code is single use). Bad codes are counted (`attempt=1/5` in the audit); do not burn five. |
 | An approval times out | The server denies it after its approval timeout (the demo sets 90 s) and the agent's command prints `approval timed out after 1m30s`. Say "it fails closed", and ask again. The CLI itself waits up to 2m10s (`--timeout`, or `RGT_VAULT_TIMEOUT`); a client timeout instead of the server's message means you set it lower. |
-| `approve-next` says there are several pending requests | Something is still waiting from an earlier beat: `rgt-vault requests list`, then `requests deny <id>` for the leftovers, or approve by id. |
-| The mock or the server is gone | `./status.sh` says which. `./teardown.sh && ./stage.sh` (it picks new random ports). |
+| `approve-next` says there are several pending requests, or "not confirmed" | Something is still waiting from an earlier beat: `rgt-vault requests list`, then `requests deny <id>` for the leftovers, or approve by id. |
+| The mock or the server is gone | `./status.sh` says which. `./teardown.sh && ./stage.sh` (stage.sh replaces what it staged before, in the same `$DEMO`, and picks new random ports). |
+| Ctrl-C while a `use` waits for approval | The command stops at once (exit 130, "the request may still be pending approval"); the request stays queued until it is denied or times out: `rgt-vault requests deny <id>`. |
+| Every command pauses about 5 s on your terminal | The binary asks the terminal for its background colour at start-up (a bubbletea default) and your terminal does not answer. The `rgt-vault` function in `env.sh` and the scripts set `TERM=dumb` for every command except `tui`, which avoids it; if you call the binary directly, do the same (tracked as RGT-554). |
 | The server did not start / a port is taken | `./teardown.sh`, then `./stage.sh` again, or `DEMO_PORT=18765 ./stage.sh` to pin the server port. |
 | Something is half-staged | `./teardown.sh --purge` and stage again; nothing outside `$DEMO` needs cleaning. |
 | `run-all.sh` fails in CI | The failing line names the step; the last lines of the server log are printed. Run `./run-all.sh --keep` locally to keep the directory and its logs. |

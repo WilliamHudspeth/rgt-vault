@@ -115,7 +115,7 @@ printf '%s[lead-dev] $ rgt-vault get GITHUB_TOKEN --namespace github --purpose c
 LEASE_PID=$!
 USE_PID=$LEASE_PID
 ID=$(wait_pending lead-dev github/GITHUB_TOKEN); [ -n "$ID" ] || die "no approval request for the lease"
-cmd operator ok "approve" requests approve --latest
+cmd operator ok "approve" requests approve "$ID"
 wait "$LEASE_PID" || true
 [ "$(cat "$DEMO/.lease.rc")" -eq 0 ] || die "the lease failed: $(cat "$DEMO/.lease.out")"
 [ "$(tr -d '\n' < "$DEMO/.lease.out")" = "$(cat "$DEMO/upstream.token")" ] || die "the lease did not return the stored value"

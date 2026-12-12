@@ -29,7 +29,9 @@ mask() {
 }
 
 # rv: run the product's CLI against the demo server.
-rv() { command rgt-vault --host "$RGT_DEMO_HOST" "$@"; }
+# (TERM=dumb: bubbletea, linked into the binary, asks the terminal for its background colour at start-up and
+# waits 5 s if the terminal never answers.)
+rv() { TERM=dumb command rgt-vault --host "$RGT_DEMO_HOST" "$@"; }
 # as WHO ARGS...: the same, with that identity's token file ($DEMO/WHO.token).
 as() { local who=$1; shift; RGT_VAULT_TOKEN_FILE="$DEMO/$who.token" rv "$@"; }
 as_operator() { as operator "$@"; }
@@ -193,7 +195,7 @@ wait_pending() {
 
 # use_approved AGENT SECRET PURPOSE URL [2fa]
 # The agent asks the vault to call URL with SECRET; the operator approves with
-# `requests approve --latest` (with a TOTP code when the 5th argument is "2fa").
+# `requests approve ID` (with a TOTP code when the 5th argument is "2fa").
 # Result: $OUT (the agent's output) and $RC. For the live demo the human does this
 # in a second pane; this is the same thing.
 use_approved() {
@@ -203,11 +205,11 @@ use_approved() {
   if [ -n "$id" ]; then
     note "the request waits for the human: $agent / github/$secret / $purpose$([ "$tfa" = 2fa ] && echo ' / needs a TOTP code')"
     if [ "$tfa" = 2fa ]; then
-      printf '%s[operator] $ rgt-vault requests approve --latest --totp-code <code from the authenticator>%s\n' "$_B" "$_0"
-      as_operator requests approve --latest --totp-code "$(totp_code 0)" 2>&1 | fit | sed 's/^/   /'
+      printf '%s[operator] $ rgt-vault requests approve %s --totp-code <code from the authenticator>%s\n' "$_B" "$id" "$_0"
+      as_operator requests approve "$id" --totp-code "$(totp_code 0)" 2>&1 | fit | sed 's/^/   /'
     else
-      printf '%s[operator] $ rgt-vault requests approve --latest%s\n' "$_B" "$_0"
-      as_operator requests approve --latest 2>&1 | fit | sed 's/^/   /'
+      printf '%s[operator] $ rgt-vault requests approve %s%s\n' "$_B" "$id" "$_0"
+      as_operator requests approve "$id" 2>&1 | fit | sed 's/^/   /'
     fi
   fi
   agent_use_wait

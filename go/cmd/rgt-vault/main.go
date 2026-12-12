@@ -167,11 +167,17 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 	var host, token string
 	var tf clientTLSFlags
+	// rootCtx is the command's context (cancelled by Ctrl-C / SIGTERM in main):
+	// every client call is made with it.
+	var rootCtx context.Context
 
 	rootCmd := &cobra.Command{
 		Use:     "rgt-vault",
 		Short:   "rgt-vault — encrypted secrets manager for AI agents",
 		Version: buildinfo.String(),
+		PersistentPreRun: func(cmd *cobra.Command, args []string) {
+			rootCtx = cmd.Context()
+		},
 		Run: func(cmd *cobra.Command, args []string) {
 			_ = cmd.Help()
 		},
@@ -210,7 +216,7 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 		if err == nil {
 			err = terr // the token is never sent over an unsafe channel
 		}
-		return &cli{err: err, host: base, token: t, stdin: stdin, stdout: stdout, client: newHTTPClient(tr)}
+		return &cli{err: err, host: base, token: t, stdin: stdin, stdout: stdout, client: newHTTPClient(tr), ctx: rootCtx}
 	}
 	newCLI := func() *cli { return mkCLI(agentCmd) }
 	newOperatorCLI := func() *cli { return mkCLI(operatorCmd) }

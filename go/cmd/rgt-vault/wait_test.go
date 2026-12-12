@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -134,14 +138,23 @@ func TestWaitFlagOnApprovalCommands(t *testing.T) {
 	}
 }
 
-// requests approve|deny --latest acts on the one pending request, and refuses
-// when there are none or several (it never chooses between requests).
+// requests approve|deny --latest is for a person at a terminal: it shows the one
+// pending request and acts on THAT id only after y; without a terminal, with no
+// request, with several, or with any answer but y it changes nothing.
 func TestRequestsLatest(t *testing.T) {
 	s := startRealStack(t, stackOpts{approval: true})
 	if code, _, e := s.agent(t, "v\n", "set", "k", "--namespace", "prod", "--purpose", "setup"); code != 0 {
 		t.Fatalf("set: %d %s", code, e)
 	}
+	// No terminal: refused before anything is read or sent.
+	(&fakeTerminal{isTerm: false}).install(t)
 	code, _, stderr := s.operator(t, "", "requests", "approve", "--latest")
+	if code != 1 || !strings.Contains(stderr, "needs a terminal") {
+		t.Fatalf("no terminal: exit %d err %q", code, stderr)
+	}
+	ft := &fakeTerminal{isTerm: true}
+	ft.install(t)
+	code, _, stderr = s.operator(t, "", "requests", "approve", "--latest")
 	if code != 1 || !strings.Contains(stderr, "no pending request") {
 		t.Fatalf("none pending: exit %d err %q", code, stderr)
 	}
@@ -154,7 +167,7 @@ func TestRequestsLatest(t *testing.T) {
 		t.Fatalf("id and --latest: exit %d err %q", code, stderr)
 	}
 
-	// Two pending requests: refuse, list them, change nothing.
+	// Two pending requests: refuse, list them, ask nothing, change nothing.
 	wait1 := startUse(t, s, "prod", "k")
 	pendingID(t, s)
 	wait2 := startUse(t, s, "prod", "k")
@@ -170,10 +183,9 @@ func TestRequestsLatest(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	code, out, stderr := s.operator(t, "", "requests", "approve", "--latest")
-	if code != 1 || !strings.Contains(stderr, "exactly one pending request but there are 2") || strings.Count(out, "\n") != 2 {
-		t.Fatalf("two pending: exit %d out %q err %q", code, out, stderr)
+	if code != 1 || !strings.Contains(stderr, "exactly one pending request but there are 2") || strings.Count(out, "\n") != 2 || len(ft.asked) != 0 {
+		t.Fatalf("two pending: exit %d out %q err %q asked %q", code, out, stderr, ft.asked)
 	}
-	// Deny both by id, then a single one with --latest.
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		id := strings.Split(line, "\t")[0]
 		if code, _, e := s.operator(t, "", "requests", "deny", id, "--reason", "test"); code != 0 {
@@ -183,23 +195,118 @@ func TestRequestsLatest(t *testing.T) {
 	wait1()
 	wait2()
 
+	// One pending request, answer "n" (and an empty answer): shown, not approved.
 	wait := startUse(t, s, "prod", "k")
-	pendingID(t, s)
+	id := pendingID(t, s)[0]
+	for _, ans := range []string{"n", ""} {
+		ft.lines = []string{ans}
+		code, out, stderr = s.operator(t, "", "requests", "approve", "--latest")
+		if code != 1 || out != "" || !strings.Contains(stderr, "not confirmed") ||
+			!strings.Contains(stderr, "agent:        bot") || !strings.Contains(stderr, "prod/k") || !strings.Contains(stderr, "waiting:") ||
+			!strings.Contains(stderr, "destination:") || !strings.Contains(stderr, id) {
+			t.Fatalf("answer %q: exit %d out %q err %q", ans, code, out, stderr)
+		}
+	}
+	if _, lst, _ := s.operator(t, "", "requests", "list"); !strings.Contains(lst, id) {
+		t.Fatal("the request was changed by a refused confirmation")
+	}
+	// "y": approved, and it is the id that was shown.
+	ft.lines = []string{"y"}
 	code, out, stderr = s.operator(t, "", "requests", "approve", "--latest")
-	if code != 0 || !strings.Contains(out, "approved.") || !strings.Contains(stderr, "approving ") || !strings.Contains(stderr, "bot wants prod/k") {
+	if code != 0 || out != "Request "+id+" approved.\n" || !strings.Contains(stderr, "Approve this request? [y/N]") {
 		t.Fatalf("approve --latest: exit %d out %q err %q", code, out, stderr)
 	}
 	if ucode, uout, uerr := wait(); ucode != 0 {
 		t.Fatalf("use after --latest approval: %d %q %q", ucode, uout, uerr)
 	}
 
-	wait = startUse(t, s, "prod", "k")
-	pendingID(t, s)
+	// The swap: the request that was shown goes away (its client gave up, here:
+	// the operator denies it) and another arrives before the answer. The answer
+	// "y" applies to the request that was shown, never to the newcomer.
+	waitA := startUse(t, s, "prod", "k")
+	idA := pendingID(t, s)[0]
+	var waitB func() (int, string, string)
+	ft.lines = []string{"y"}
+	ft.onLine = func() {
+		if c, _, e := s.operator(t, "", "requests", "deny", idA, "--reason", "gone"); c != 0 {
+			t.Errorf("deny A: %d %s", c, e)
+		}
+		waitA()
+		waitB = startUse(t, s, "prod", "k")
+		for {
+			if f := pendingID(t, s); f[0] != idA {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	code, _, stderr = s.operator(t, "", "requests", "approve", "--latest")
+	ft.onLine = nil
+	if code != 1 || !strings.Contains(stderr, idA) {
+		t.Fatalf("swap: exit %d err %q", code, stderr)
+	}
+	idB := pendingID(t, s)[0]
+	if idB == idA {
+		t.Fatal("B is not pending")
+	}
+	// B is still waiting: --latest approved nothing. Deny it by the same route, with a "y".
+	ft.lines = []string{"yes"}
 	code, out, _ = s.operator(t, "", "requests", "deny", "--latest", "--reason", "not now")
 	if code != 0 || !strings.Contains(out, "denied.") {
 		t.Fatalf("deny --latest: exit %d out %q", code, out)
 	}
-	if ucode, _, uerr := wait(); ucode == 0 || !strings.Contains(uerr, "not now") {
+	if ucode, _, uerr := waitB(); ucode == 0 || !strings.Contains(uerr, "not now") {
 		t.Fatalf("use after deny: %d %q", ucode, uerr)
+	}
+}
+
+// readLineVisible takes exactly one line from the input and leaves the rest.
+func TestReadLineVisible(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	_, _ = w.WriteString("yes\r\n123456\n")
+	w.Close()
+	var out strings.Builder
+	got, err := readLineVisible(r, &out, "Approve? ")
+	if err != nil || got != "yes" || out.String() != "Approve? " {
+		t.Fatalf("got %q, %v, prompt %q", got, err, out.String())
+	}
+	rest, _ := io.ReadAll(r)
+	if string(rest) != "123456\n" {
+		t.Fatalf("the next prompt would read %q", rest)
+	}
+}
+
+// Ctrl-C (a cancelled context) ends a call that is waiting for the server at
+// once, with exit code 130 and a message that says the request may be pending.
+func TestCancelStopsAWaitingCall(t *testing.T) {
+	isolateEnv(t)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	for _, args := range [][]string{
+		{"use", "k", "--action", "echo", "--purpose", "p"},
+		{"list"},
+		{"requests", "list"},
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+		var out, errb bytes.Buffer
+		start := time.Now()
+		code := runContext(ctx, append([]string{"--host", srv.URL, "--token", "t"}, args...), strings.NewReader(""), &out, &errb)
+		if el := time.Since(start); code != 130 || el > 3*time.Second ||
+			!strings.Contains(errb.String(), "cancelled; the request may still be pending approval") {
+			t.Errorf("%v: exit %d after %v, stderr %q", args, code, el, errb.String())
+		}
 	}
 }

@@ -37,7 +37,15 @@ for forbidden in "$REAL_HOME" "$REAL_HOME/.secure-vault" "$REAL_HOME/.config" "$
 done
 case $DEMO in "$REAL_HOME/.secure-vault"/*|"$REAL_HOME/.config/rgt-vault"/*) die "refusing to stage inside the real vault or config: $DEMO" ;; esac
 chmod 700 "$DEMO"
-[ ! -s "$DEMO/serve.pid" ] || die "$DEMO is already staged and may be running; run ./teardown.sh first (or pick another DEMO)"
+if [ -f "$DEMO/.kit" ]; then
+  # A directory this kit staged earlier: stop it first, then stage over it from scratch
+  # (so "./teardown.sh && ./stage.sh" always works). Only the kit's own marker allows this.
+  if [ -s "$DEMO/serve.pid" ] || [ -s "$DEMO/upstream.pid" ]; then
+    die "$DEMO is staged and may be running; run ./teardown.sh first (or pick another DEMO)"
+  fi
+  find "$DEMO" -mindepth 1 -maxdepth 1 ! -name .kit ! -name .stamp ! -name transcript.log -exec rm -rf {} +
+fi
+: > "$DEMO/.kit"
 
 mkdir -p "$DEMO"/{bin,home,vault,upstream}
 chmod 700 "$DEMO"/{bin,home,vault,upstream}
@@ -111,7 +119,8 @@ command rgt-vault init --operator-token-file "$DEMO/operator.token" --harness-ke
 mask "$(cat "$DEMO/operator.token")"
 mask "$(cat "$DEMO/harness.key")"
 # The second factor for the admin secret.
-command rgt-vault enroll-2fa --out "$DEMO/totp.secret" --account "rgt-demo" | sed 's/^/   /'
+# (only its first line is kept: the rest says the URI was not printed, which is not what this script does next)
+command rgt-vault enroll-2fa --out "$DEMO/totp.secret" --account "rgt-demo" | awk 'NR == 1 { print "   " $0 }'
 mask "$(cat "$DEMO/totp.secret")"
 # enroll-2fa shows the provisioning URI only on a terminal and this output is piped, so show it here
 # (once, on the terminal only, never in a log) for the authenticator app.
@@ -157,7 +166,9 @@ export RGT_VAULT_MASTER_KEY_FILE="$DEMO/master.key"
 export RGT_VAULT_TOKEN_STORE="$DEMO/tokens.json"
 export RGT_VAULT_TOKEN_FILE="$DEMO/operator.token"   # the operator pane; the agent pane: source "$DEMO/agent.env"
 # Type \`rgt-vault ...\` as usual: this function only adds --host (the demo port is random).
-rgt-vault() { command rgt-vault --host "$RGT_DEMO_HOST" "\$@"; }
+# (TERM=dumb: bubbletea, linked into the binary, asks the terminal for its background colour when the
+# program starts and waits 5 s if the terminal never answers; the TUI keeps the real TERM.)
+rgt-vault() { if [ "\${1:-}" = tui ]; then command rgt-vault --host "$RGT_DEMO_HOST" "\$@"; else TERM=dumb command rgt-vault --host "$RGT_DEMO_HOST" "\$@"; fi; }
 # Short forms for the stage. Each PRINTS the real command first, then runs it.
 use-github() {   # use-github [SECRET] [PURPOSE] [URL]  (agent pane)
   local secret=\${1:-GITHUB_TOKEN} purpose=\${2:-ci-check} url=\${3:-\$RGT_DEMO_API_URL/user} rc
