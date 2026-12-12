@@ -17,6 +17,11 @@ type fakeTerminal struct {
 	isTerm  bool
 	codes   []string // returned by successive prompts
 	prompts []string
+	// lines answers readLine (the y/N confirmation); onLine, when set, runs
+	// first (a hook to change the world between the question and the answer).
+	lines   []string
+	onLine  func()
+	asked   []string
 	readErr error
 }
 
@@ -25,6 +30,24 @@ func (f *fakeTerminal) install(t *testing.T) {
 	old := term
 	term = terminalIO{
 		isTerminal: func(io.Reader) bool { return f.isTerm },
+		readLine: func(_ io.Reader, out io.Writer, prompt string) (string, error) {
+			f.mu.Lock()
+			f.asked = append(f.asked, prompt)
+			hook := f.onLine
+			f.mu.Unlock()
+			_, _ = io.WriteString(out, prompt)
+			if hook != nil {
+				hook()
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.lines) == 0 {
+				return "", errors.New("no more answers")
+			}
+			l := f.lines[0]
+			f.lines = f.lines[1:]
+			return l, nil
+		},
 		readSecret: func(_ io.Reader, out io.Writer, prompt string) (string, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()

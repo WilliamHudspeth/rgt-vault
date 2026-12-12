@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,8 +44,24 @@ type cli struct {
 	stdin  io.Reader
 	stdout io.Writer
 	client *http.Client
+	// ctx is cancelled by Ctrl-C / SIGTERM (main installs the handler); nil
+	// means context.Background (tests).
+	ctx context.Context
 	// retryAfter is the Retry-After header of the last answer.
 	retryAfter string
+}
+
+// errCancelled is the answer to Ctrl-C or SIGTERM while a request is in
+// flight: exit code 130, like a shell's interrupted command. A waiting `use`
+// leaves its request on the server until the approval times out or the
+// server notices the client is gone.
+var errCancelled = &exitError{code: 130, msg: "cancelled; the request may still be pending approval on the server (rgt-vault requests list)"}
+
+func (c *cli) context() context.Context {
+	if c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
 }
 
 // maxResponseBytes caps a server answer (16 MiB); a larger one is an error,
@@ -88,7 +105,7 @@ func (c *cli) do(method, reqURL string, body any) ([]byte, int, error) {
 		bodyReader = strings.NewReader(string(b))
 	}
 
-	req, err := http.NewRequest(method, reqURL, bodyReader)
+	req, err := http.NewRequestWithContext(c.context(), method, reqURL, bodyReader)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -101,7 +118,10 @@ func (c *cli) do(method, reqURL string, body any) ([]byte, int, error) {
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		if c.context().Err() != nil {
+			return nil, 0, errCancelled
+		}
+		return nil, 0, c.timeoutHint(err)
 	}
 	defer resp.Body.Close()
 

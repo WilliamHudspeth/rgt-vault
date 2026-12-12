@@ -1,0 +1,27 @@
+# Policy of the rgt-vault demo kit. stage.sh renders this file into
+# $DEMO/policy.yaml: __API_HOST__ becomes the host:port of the mock upstream
+# (offline, the default) or api.github.com (online variant, ./stage.sh --online).
+#
+# Deny by default: anything not allowed below is refused.
+
+# Decoy capability names. Nobody legitimate asks for them, so a call is a
+# signal. "aws.admin.full" is a built-in decoy too; this one is ours.
+honey_capabilities:
+  - payments.wire.unrestricted
+
+rules:
+  # The human operator may do anything (set secrets, approve requests, read the audit log).
+  - {effect: allow, agent: operator, namespace: "*", action: "*"}
+  # The coding agent may use GitHub secrets, but only for CI purposes ("ci-check", "ci-build", ...).
+  - {effect: allow, agent: coder, namespace: github, purpose: "ci*", action: read}
+  # A lead developer whose token also carries the lease scope (the 15-minute story shows what that means).
+  - {effect: allow, agent: lead-dev, namespace: github, purpose: "ci*", action: read}
+  # The intern bot gets nothing in the github namespace. An explicit deny always wins.
+  - {effect: deny, agent: intern-bot, namespace: github}
+
+# Where each secret may be SENT. Without an entry a secret cannot be used with an
+# HTTP action at all, and a host that is not listed is refused before any
+# connection is made. IP literals match only when listed exactly, with the port.
+destinations:
+  github/GITHUB_TOKEN: ["__API_HOST__"]
+  github/GITHUB_ADMIN_TOKEN: ["__API_HOST__"]

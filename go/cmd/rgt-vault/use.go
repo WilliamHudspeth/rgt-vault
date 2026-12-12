@@ -10,6 +10,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -108,6 +109,7 @@ func (c *cli) runUse(name, namespace, agent, purpose, action string, params map[
 func newUseCmd(newCLI func() *cli) *cobra.Command {
 	var namespace, agent, purpose, action, paramsJSON string
 	var pairs []string
+	var wait time.Duration
 	cmd := &cobra.Command{
 		Use:   "use <name> --action ACTION --purpose P [--param k=v ...] [--params-json FILE|-]",
 		Short: "Run an action with a secret (the server uses it; you never see it)",
@@ -118,7 +120,8 @@ func newUseCmd(newCLI func() *cli) *cobra.Command {
 			"Parameters: --param key=value (repeatable, the value is always a string) and/or --params-json\n" +
 			"FILE (or - for stdin), a JSON object for values that are not strings (messages, headers, ...).\n" +
 			"A key given twice is an error. --action and --purpose are required. The token needs the agent scope; a refusal prints the server's reason\n" +
-			"and incident id.\n\n" +
+			"and incident id. On a server that requires approval the command waits for the operator, up to\n" +
+			"--timeout (default 2m10s: the server's default approval timeout plus a margin).\n\n" +
 			"Examples:\n" +
 			"  rgt-vault use GITHUB_TOKEN --namespace ci --action http_get_with_auth \\\n" +
 			"      --purpose ci-build --param url=https://api.github.com/user\n" +
@@ -131,6 +134,11 @@ func newUseCmd(newCLI func() *cli) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			stop, err := c.waitFor(cmd, wait)
+			if err != nil {
+				return err
+			}
+			defer stop()
 			return c.runUse(args[0], namespace, agent, purpose, action, params)
 		},
 	}
@@ -140,6 +148,7 @@ func newUseCmd(newCLI func() *cli) *cobra.Command {
 	cmd.Flags().StringVar(&agent, "agent", "", "agent label: with per-agent tokens the server uses the token's agent and refuses a different one (only legacy shared-token servers use it)")
 	cmd.Flags().StringArrayVar(&pairs, "param", nil, "action parameter key=value (repeatable; string values)")
 	cmd.Flags().StringVar(&paramsJSON, "params-json", "", "JSON object of action parameters from FILE, or - for stdin")
+	addWaitFlag(cmd, &wait)
 	_ = cmd.MarkFlagRequired("action")
 	_ = cmd.MarkFlagRequired("purpose")
 	return cmd

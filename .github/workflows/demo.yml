@@ -1,0 +1,51 @@
+name: demo
+
+# Runs the demo kit (examples/demo) end to end against a mock upstream on
+# loopback, with the file master-key provider and a throw-away HOME. It fails
+# when a command, a message or a behaviour the demo shows drifts. Nothing
+# leaves the runner: the only network traffic is 127.0.0.1.
+
+on:
+  pull_request:
+    branches: [main, master]
+    paths:
+      - "go/**"
+      - "examples/demo/**"
+      - ".github/workflows/demo.yml"
+  push:
+    branches: [main, master]
+    paths:
+      - "go/**"
+      - "examples/demo/**"
+      - ".github/workflows/demo.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    name: demo (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Ubuntu only: the offline variant makes the server trust the mock's CA with
+        # SSL_CERT_FILE, which Go honours on Linux but ignores on macOS and Windows
+        # (they use the OS trust store). See examples/demo/README.md, "Platforms".
+        os: [ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Lint the scripts and vet the helpers
+        run: |
+          shellcheck -x -P SCRIPTDIR examples/demo/*.sh
+          cd examples/demo && go vet ./...
+      - name: Five-minute story (the one on stage)
+        run: bash examples/demo/run-all.sh
+      - name: Fifteen-minute story (five-minute story plus the technical extras)
+        run: bash examples/demo/run-all.sh --full
