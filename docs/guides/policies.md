@@ -82,13 +82,14 @@ runs: `403 PolicyDeniedError`, audited as `CAPABILITY_DENIED` with the reason
 
 | Cause | Status | `error` |
 | --- | --- | --- |
-| The policy denies the lease (or a hook or approval denies it) | 403 | `PolicyDeniedError` |
+| The policy denies the lease (or a hook or approval denies it) | 403 | `PolicyDeniedError` (for `secrets.use` the message names the purpose to write; any other capability gets "denied by policy") |
 | The destination is not on the secret's list | 403 | `DestinationRefusedError` |
 | A bad action parameter, or the SSRF guard refuses the URL (`http://`, private or internal address, credentials in the URL) | 422 | `ActionRejectedError` |
-| A field of the payload has the wrong type or value | 400 | `ValidationError` |
+| A payload field of `secrets.use` is missing or has the wrong type (`secret_name`, `action`, `namespace`, `params`) | 400 | `ValidationError` (fixed text naming the field) |
 | The named action or secret does not exist | 404 | `ActionNotFoundError`, `SecretNotFoundError` |
 | The agent's rate limit is used up | 429 | `PermissionError` |
-| The handler failed (an upstream error, a panic, a DNS failure, an audit failure) | 500 | `ActionExecutionError` (the text is only logged) |
+| The request was sent but its audit row could not be written | 500 | `AuditFailureAfterSendError` (fixed text: do not retry) |
+| The handler failed (an upstream error, a panic, a DNS failure, a refusal after the request went out) | 500 | `ActionExecutionError` (the text is only logged) |
 
 The HTTP actions answer the same way on `POST /v1/secrets/{namespace}/{name}/use`.
 
@@ -101,9 +102,12 @@ list runs and one that is not, does not:
   unless a `deny` rule refuses it by name (above);
 - `secrets.use` is listed only when the policy lets the agent lease under the
   purpose `capability:secrets.use` (action `read`). With `?namespace=ns` the
-  answer is for that namespace; without it, it is for at least one namespace
-  (some `allow` rule matches and no `deny` rule that covers every namespace
-  does). The lease still has the last word on each secret.
+  answer is for that namespace. Without it, it is for at least one namespace:
+  an `allow` rule for one named namespace counts when the policy allows that
+  namespace (a `deny` for it removes it); an `allow` rule with a glob namespace
+  (`*`, `team-*`) counts unless a `deny` rule with the same pattern, or one that
+  covers every namespace, matches. A narrower `deny` inside a glob does not
+  remove it. The lease still has the last word on each secret.
 
 The `purpose` query parameter is accepted and checked, but it does not change the
 answer, since a capability's purpose is fixed. The list does not say whether the

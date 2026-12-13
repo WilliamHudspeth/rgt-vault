@@ -23,7 +23,6 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks/pyfmt"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/policy"
 )
 
 var (
@@ -538,41 +537,8 @@ func (v *Vault) Capabilities() CapabilityRegistry { return v.capabilities }
 func (v *Vault) CapabilityDenied(agent, name string) bool {
 	denied := false
 	_ = v.withR(func() error {
-		for _, r := range v.engine.Rules() {
-			if effect, _ := r.Get("effect"); !strings.EqualFold(strAttr(effect), "deny") {
-				continue
-			}
-			if !ruleMatches(r, "agent", agent) || !ruleMatches(r, "action", name) {
-				continue
-			}
-			if blanket(r, "namespace") && blanket(r, "purpose") {
-				denied = true
-				return nil
-			}
-		}
+		denied = v.engine.DeniesAll(agent, name)
 		return nil
 	})
 	return denied
-}
-
-func strAttr(v any) string {
-	s, _ := v.(string)
-	return s
-}
-
-// ruleMatches is the policy's own matching for one attribute of a rule; an
-// absent attribute is "*".
-func ruleMatches(r policy.Rule, key, value string) bool {
-	v, has := r.Get(key)
-	if !has {
-		return true
-	}
-	ok, err := policy.Match(value, strAttr(v))
-	return err == nil && ok
-}
-
-// blanket reports whether a rule's attribute is absent or exactly "*".
-func blanket(r policy.Rule, key string) bool {
-	v, has := r.Get(key)
-	return !has || strAttr(v) == "*"
 }

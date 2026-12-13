@@ -55,6 +55,9 @@ func newCapErrEnv(t *testing.T) *testEnv {
 	reg("test.panic", func(context.Context, map[string]any, vault.CapabilityContext) (any, error) {
 		panic("sk-LEAKED-IN-PANIC")
 	})
+	reg("test.wrapped-validation", func(context.Context, map[string]any, vault.CapabilityContext) (any, error) {
+		return nil, fmt.Errorf("%w: upstream said sk-LEAKED-IN-VALIDATION", vault.ErrValidation)
+	})
 	reg("test.denied", func(context.Context, map[string]any, vault.CapabilityContext) (any, error) {
 		return nil, fmt.Errorf("%w: sk-LEAKED-IN-DENIAL", vault.ErrPolicyDenied)
 	})
@@ -82,7 +85,19 @@ func TestCapabilityHandlerErrorMapping(t *testing.T) {
 		{"policy denial in secrets.use", use("locked", "k", "echo", nil), 403, "PolicyDeniedError",
 			[]string{"capability:secrets.use", "docs/guides/policies.md"}},
 		{"policy denial inside a custom handler", map[string]any{"capability": "test.denied"}, 403, "PolicyDeniedError",
-			[]string{"capability:test.denied"}},
+			[]string{"capability 'test.denied' was denied by policy"}},
+		{"wrapped validation text is not echoed", map[string]any{"capability": "test.wrapped-validation"}, 400, "ValidationError",
+			[]string{"the payload is not valid for this capability"}},
+		{"missing secret_name", map[string]any{"capability": "secrets.use", "payload": map[string]any{"action": "echo"}},
+			400, "ValidationError", []string{"'secret_name' is required"}},
+		{"secret_name of the wrong type", map[string]any{"capability": "secrets.use", "payload": map[string]any{"secret_name": 5, "action": "echo"}},
+			400, "ValidationError", []string{"'secret_name' is required"}},
+		{"missing action", map[string]any{"capability": "secrets.use", "payload": map[string]any{"secret_name": "k"}},
+			400, "ValidationError", []string{"'action' is required"}},
+		{"action of the wrong type", map[string]any{"capability": "secrets.use", "payload": map[string]any{"secret_name": "k", "action": []any{"echo"}}},
+			400, "ValidationError", []string{"'action' is required"}},
+		{"params of the wrong type", map[string]any{"capability": "secrets.use", "payload": map[string]any{"secret_name": "k", "action": "echo", "params": "x"}},
+			400, "ValidationError", []string{"'params' must be a dict"}},
 		// Refusals that are the caller's doing: 422 / 400.
 		{"SSRF: private address", use("open", "k", "http_get_with_auth", map[string]any{"url": "https://127.0.0.1/x"}),
 			422, "ActionRejectedError", []string{"private/internal address"}},
@@ -199,7 +214,7 @@ func TestCapabilityListMeaning(t *testing.T) {
 		return fmt.Sprint(capNames(e.mustOK("GET", "/v1/capabilities/list?agent=bot"+query, nil)))
 	}
 	// test.* capabilities lease nothing, so they are listed with echo.
-	const base = "secrets.echo secrets.use test.boom test.panic test.denied"
+	const base = "secrets.echo secrets.use test.boom test.panic test.wrapped-validation test.denied"
 	if got := names(""); got != "["+base+"]" {
 		t.Errorf("any namespace: %s", got)
 	}
@@ -207,7 +222,7 @@ func TestCapabilityListMeaning(t *testing.T) {
 		t.Errorf("namespace open: %s", got)
 	}
 	// "locked" has no capability rule: secrets.use is not available there.
-	if got := names("&namespace=locked"); got != "[secrets.echo test.boom test.panic test.denied]" {
+	if got := names("&namespace=locked"); got != "[secrets.echo test.boom test.panic test.wrapped-validation test.denied]" {
 		t.Errorf("namespace locked: %s", got)
 	}
 
@@ -330,5 +345,52 @@ func TestCorruptRowIsServerFaultOnCapabilityPath(t *testing.T) {
 		"payload": map[string]any{"secret_name": "k", "namespace": "open", "action": "echo"}})
 	if code != 500 || m["error"] != "ActionExecutionError" || strings.Contains(rec.Body.String(), "DEK") {
 		t.Errorf("got %d %s", code, rec.Body.String())
+	}
+}
+
+// A denial inside a custom handler does not send the caller to the
+// secrets.use purpose rule; the built-in one does.
+func TestPolicyDeniedHintOnlyForSecretsUse(t *testing.T) {
+	e := newCapErrEnv(t)
+	ask := func(name string, payload map[string]any) string {
+		_, m, _ := e.call("POST", "/v1/capabilities/execute", e.agentTok, map[string]any{
+			"capability": name, "agent_id": "bot", "capability_token": e.sign("bot", name, 1), "payload": payload})
+		return fmt.Sprint(m["detail"])
+	}
+	if d := ask("test.denied", nil); strings.Contains(d, "purpose") {
+		t.Errorf("custom handler denial carries the purpose hint: %q", d)
+	}
+	if d := ask("secrets.use", map[string]any{"secret_name": "k", "namespace": "locked", "action": "echo"}); !strings.Contains(d, "capability:secrets.use") {
+		t.Errorf("secrets.use denial lacks the purpose hint: %q", d)
+	}
+}
+
+// With no namespace asked about, a deny for the very namespace an allow rule
+// grants removes secrets.use; a glob allow survives a narrower deny.
+func TestCapabilityListAnyNamespaceScopedDenies(t *testing.T) {
+	list := func(policy string) string {
+		e := newEnv(t, envOpts{harness: true, policy: policy})
+		return fmt.Sprint(capNames(e.mustOK("GET", "/v1/capabilities/list?agent=bot", nil)))
+	}
+	rules := func(a ...string) string {
+		out := "rules:\n"
+		for i := 0; i < len(a); i += 2 {
+			out += "  - {effect: " + a[i] + `, agent: "*", namespace: "` + a[i+1] +
+				`", purpose: "capability:secrets.use", action: read}` + "\n"
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name, policy, want string
+	}{
+		{"allow and deny the same namespace", rules("allow", "open", "deny", "open"), "[secrets.echo]"},
+		{"allow one namespace, deny another", rules("allow", "open", "deny", "locked"), "[secrets.echo secrets.use]"},
+		{"glob allow, narrower deny", rules("allow", "team-*", "deny", "team-a"), "[secrets.echo secrets.use]"},
+		{"glob allow, same glob denied", rules("allow", "team-*", "deny", "team-*"), "[secrets.echo]"},
+		{"glob allow, everything denied", rules("allow", "team-*", "deny", "*"), "[secrets.echo]"},
+	} {
+		if got := list(c.policy); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
 	}
 }

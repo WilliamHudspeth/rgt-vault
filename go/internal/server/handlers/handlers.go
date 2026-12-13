@@ -1291,17 +1291,37 @@ func handlerRefusal(capability string, err error) *AppError {
 	case errors.Is(err, capabilities.ErrActionNotFound), errors.Is(err, actions.ErrActionNotFound):
 		return newAppError(http.StatusNotFound, "ActionNotFoundError", "the action named in the payload is not registered")
 	case errors.Is(err, vault.ErrValidation):
-		return newAppError(http.StatusBadRequest, "ValidationError", err.Error())
+		// Only the text of a typed validation error is returned: the
+		// vault's own (validation.Error) or a capability's payload error
+		// (fixed in the capabilities package). The wrapper's text is the
+		// handler's own error text and is never echoed, so a handler that
+		// wraps the bare sentinel with upstream or secret text gets the
+		// fixed message.
+		var ve *validation.Error
+		var ce *capabilities.Error
+		switch {
+		case errors.As(err, &ve):
+			return newAppError(http.StatusBadRequest, "ValidationError", ve.Error())
+		case errors.As(err, &ce) && errors.Is(ce, vault.ErrValidation):
+			return newAppError(http.StatusBadRequest, "ValidationError", ce.Error())
+		}
+		return newAppError(http.StatusBadRequest, "ValidationError", "the payload is not valid for this capability")
 	}
 	return nil
 }
 
-// policyDeniedMessage tells a policy author what to write. The secret access
-// of a capability uses the fixed purpose "capability:<name>"
+// policyDeniedMessage is the answer to every denial inside a handler (policy,
+// hook, approval, decoy secret): the same text, so none can be told apart. For
+// the built-in secrets.use, whose lease uses the fixed purpose
+// "capability:secrets.use", it also tells a policy author what to write
 // (docs/guides/policies.md, "Purposes used by capabilities").
 func policyDeniedMessage(capability string) string {
-	return "capability " + pyfmt.Repr(capability) + " was denied by policy: its secret access uses the purpose " +
-		pyfmt.Repr("capability:"+capability) + "; see docs/guides/policies.md (Purposes used by capabilities)"
+	msg := "capability " + pyfmt.Repr(capability) + " was denied by policy"
+	if capability == capabilities.UseCapability {
+		msg += ": its secret access uses the purpose " + pyfmt.Repr(capabilities.CapabilityPurpose(capability)) +
+			"; see docs/guides/policies.md (Purposes used by capabilities)"
+	}
+	return msg
 }
 
 type capabilityView struct {
