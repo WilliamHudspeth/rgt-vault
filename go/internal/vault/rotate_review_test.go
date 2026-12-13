@@ -358,3 +358,37 @@ func TestRotationErrorsDoNotCarryThePath(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// A RotateDEK must read the master secret with the database write lock held.
+// Here another handle's RotateMaster switches the provider and is killed before
+// its commit (its .new, under the new master, is the only wrap of the vault
+// under it) between this handle's start and its transaction: a master read
+// earlier would be the old one, would pass the keychain check, and the leftover
+// .new would be discarded and the vault re-keyed under the old master, leaving
+// a vault that does not open with the current key (found by the kill torture
+// under load).
+func TestRotateDEKReadsTheMasterUnderTheLock(t *testing.T) {
+	for _, k := range realProviders() {
+		t.Run(k.name, func(t *testing.T) {
+			dir := t.TempDir()
+			z := mustOpenReal(t, dir, k) // the long-lived handle, same epoch as x
+			set(t, z, "ns", "s1", "value-1")
+			x := mustOpenReal(t, dir, k)
+			z.testBeforeDEKTx = func() {
+				x.testMasterPreCommit = func() error { return errors.New("X killed before its commit") }
+				_ = x.RotateMaster(context.Background()) // switched, .new written, uncommitted
+				_ = x.Close()
+			}
+			newPath := z.KeychainPath() + ".new"
+			err := z.RotateDEK(context.Background())
+			if err == nil || !errors.Is(err, ErrRotationPending) {
+				t.Fatalf("RotateDEK over a half-done master rotation: want ErrRotationPending, got %v", err)
+			}
+			if _, serr := os.Stat(newPath); serr != nil {
+				t.Fatalf("the other rotation's .new was discarded: %v", serr)
+			}
+			_ = z.Close()
+			checkNoLoss(t, dir, k, map[string]string{"s1": "value-1"})
+		})
+	}
+}

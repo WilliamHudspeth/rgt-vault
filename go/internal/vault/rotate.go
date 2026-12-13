@@ -348,11 +348,17 @@ func (v *Vault) rotateDEK(ctx context.Context, onlyIfOver bool) error {
 	if err := v.usable(); err != nil {
 		return err
 	}
-	master, err := v.provider.GetMasterSecret()
-	if err != nil {
-		return err
+	// The master is read INSIDE the transaction (below), with the database
+	// write lock held: a master rotation switches the provider only inside its
+	// own write transaction, so none can be mid-switch then. Read before the
+	// lock, a master that a rotation switched in between would be stale, and
+	// the leftover .new of that rotation (the only wrap under the new master)
+	// would be discarded and the vault re-keyed under the old master (RGT-562).
+	var master []byte
+	defer func() { keychain.Wipe(master) }()
+	if v.testBeforeDEKTx != nil {
+		v.testBeforeDEKTx()
 	}
-	defer keychain.Wipe(master)
 
 	newPath := v.keychainPath + ".new"
 	pending := keychain.New(newPath)
@@ -366,6 +372,10 @@ func (v *Vault) rotateDEK(ctx context.Context, onlyIfOver bool) error {
 		// handle's: a pending .new of a committed rotation cannot be here
 		// (that would have been a stale handle); a leftover of a rotation
 		// that never committed is replaced, anything else is refused.
+		var merr error
+		if master, merr = v.provider.GetMasterSecret(); merr != nil {
+			return merr
+		}
 		if err := v.requireKeychainOpens(newPath, master); err != nil {
 			return err
 		}

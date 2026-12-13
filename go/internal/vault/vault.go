@@ -155,6 +155,7 @@ type Vault struct {
 	testAfterNewWritten func() error // RotateMaster: keychain.json.new written, provider not yet switched
 	testAfterRename     func()       // after installPending renamed .new over keychain.json
 	testAfterDiscard    func()       // after a rotation removed a leftover .new
+	testBeforeDEKTx     func()       // RotateDEK: before its transaction begins
 }
 
 // testRecoverBeforeInstall runs in recoverRotation just before the rename of
