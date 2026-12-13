@@ -514,7 +514,7 @@ binary there is no build step.
 ## How CI runs this page
 
 `scripts/quickstart-check.sh` extracts every code block whose info string is `bash quickstart`
-from this file and from the Quick start of [`go/README.md`](../../go/README.md), and runs them,
+from this file and from the Quick start of the top-level [`README.md`](../../README.md), and runs them,
 in order, in one shell, in a throwaway home directory against a freshly built binary. The README's
 blocks must be a verbatim part of this page's, so the two cannot drift apart. A block with the
 info string `text expect` is the documented output of the block before it; the script compares it

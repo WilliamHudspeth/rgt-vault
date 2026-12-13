@@ -79,7 +79,8 @@ assert_has() {
 }
 assert_lacks() {
   local label=$1 needle=$2 text=${3-$OUT}
-  case $text in *"$needle"*) die "$label: must not contain: $needle" ;; *) ok "$label" ;; esac
+  # The needle is often a credential: never print it.
+  case $text in *"$needle"*) die "$label: forbidden text found (value withheld)" ;; *) ok "$label" ;; esac
 }
 
 # count_lines FILE PATTERN: number of lines matching a fixed string (0 if no file).
@@ -93,6 +94,91 @@ wait_for() {
     i=$((i + 1)); [ "$i" -le "$max" ] || die "timed out waiting for $label"
     sleep 0.1
   done
+}
+
+# ---- the demo directory guard ----------------------------------------------------
+
+# squash_slashes PATH: collapse runs of / into one and drop a trailing / (the root stays /).
+squash_slashes() {
+  local p=$1
+  while case $p in *//*) true ;; *) false ;; esac; do p=${p//\/\//\/}; done
+  [ "$p" = / ] || p=${p%/}
+  printf '%s' "${p:-/}"
+}
+
+# physical_path PATH: the physical (symlink-free) absolute path of an ABSOLUTE path that need not exist
+# yet: the nearest existing ancestor is resolved, the missing rest is appended unchanged (guard_demo_dir
+# has already refused . and .. in DEMO, so the rest cannot climb out). Dies on a relative path.
+physical_path() {
+  local p rest="" base up
+  p=$(squash_slashes "$1")
+  case $p in /*) ;; *) die "not an absolute path: $1" ;; esac
+  while [ ! -d "$p" ]; do
+    base=${p##*/}; rest="/$base$rest"; up=${p%/*}
+    [ -n "$up" ] || up=/
+    [ "$up" != "$p" ] || die "cannot resolve $1"
+    p=$up
+  done
+  p=$(cd "$p" && pwd -P) || die "cannot read $p (cannot enter it): not touching it"
+  if [ "$p" = / ] && [ -z "$rest" ]; then printf '/'; return 0; fi
+  if [ "$p" = / ]; then p=""; fi
+  printf '%s%s' "$p" "$rest"
+}
+
+# kit_marker_ok DIR: DIR/.kit is a regular file (not a symlink) holding exactly the line stage.sh
+# writes for THIS physical path. An empty file, a symlink, or a marker copied from another directory
+# does not make a directory ours.
+KIT_MAGIC="rgt-vault-demo-kit v1"
+kit_marker_ok() {
+  local f=$1/.kit
+  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(head -c 4096 "$f")" = "$KIT_MAGIC $1" ]
+}
+
+# guard_demo_dir: check $DEMO before anything creates, chmods or deletes in it, and set DEMO to
+# its physical path. Dies when
+#   - DEMO, HOME or RGT_DEMO_REAL_HOME is not absolute, or DEMO has a . or .. component (a path that
+#     does not exist yet cannot be resolved, and mkdir -p would then create what .. points at);
+#   - DEMO is /, the home directory, ~/.config, ~/.secure-vault, ~/.config/rgt-vault or anything
+#     inside the last two (home directories are resolved, so a symlinked $HOME does not get around
+#     this; the raw and the resolved spellings are both checked);
+#   - .stamp or transcript.log exists and is not a regular file (tee would write through a symlink);
+#   - DEMO exists and was not staged by this kit (kit_marker_ok) and holds anything but the two files
+#     run-all.sh creates before it calls stage.sh (.stamp, transcript.log): stage.sh and
+#     teardown.sh --purge delete what is in a directory they staged, never in one a person owns.
+# stage.sh calls it again after mkdir -p.
+guard_demo_dir() {
+  case ${DEMO:-} in /*) ;; *) die "DEMO must be an absolute path (got: ${DEMO:-<unset>})" ;; esac
+  DEMO=$(squash_slashes "$DEMO")
+  case "$DEMO/" in */../*|*/./*) die "DEMO must not contain . or .. components (got: $DEMO)" ;; esac
+  DEMO=$(physical_path "$DEMO") || exit 1
+  [ "$DEMO" != / ] || die "refusing to use / as DEMO"
+  local h home forbidden
+  for h in "${HOME:?HOME is not set}" "${RGT_DEMO_REAL_HOME:-$HOME}"; do
+    case $h in /*) ;; *) die "HOME must be an absolute path (got: $h)" ;; esac
+    h=$(squash_slashes "$h")
+    home=$(physical_path "$h") || exit 1
+    for forbidden in "$h" "$home" "$h/.secure-vault" "$home/.secure-vault" "$h/.config" "$home/.config" \
+        "$h/.config/rgt-vault" "$home/.config/rgt-vault"; do
+      [ "$DEMO" != "$(physical_path "$forbidden")" ] || die "refusing to use $DEMO (the home directory or the real vault/config)"
+    done
+    case $DEMO in
+      "$home/.secure-vault"/*|"$home/.config/rgt-vault"/*|"$(physical_path "$h/.secure-vault")"/*|"$(physical_path "$h/.config/rgt-vault")"/*)
+        die "refusing to use $DEMO (inside the real vault or config)" ;;
+    esac
+  done
+  local f
+  for f in .stamp transcript.log; do
+    if [ -e "$DEMO/$f" ] || [ -L "$DEMO/$f" ]; then
+      { [ -f "$DEMO/$f" ] && [ ! -L "$DEMO/$f" ]; } || die "$DEMO/$f is not a regular file"
+    fi
+  done
+  if [ -d "$DEMO" ] && ! kit_marker_ok "$DEMO"; then
+    local stray frc=0
+    # fail closed: a find that cannot read the directory says nothing, which is not "empty"
+    stray=$(find "$DEMO" -mindepth 1 -maxdepth 1 ! \( -type f -name .stamp \) ! \( -type f -name transcript.log \) -print -quit 2>/dev/null) || frc=$?
+    [ "$frc" -eq 0 ] || die "cannot read $DEMO (find failed): not touching it"
+    [ -z "$stray" ] || die "$DEMO was not staged by this kit and is not empty (found $stray): pick an empty or new directory for DEMO"
+  fi
 }
 
 # ---- the server and the approval flow ------------------------------------------

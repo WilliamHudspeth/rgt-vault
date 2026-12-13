@@ -3,7 +3,7 @@
 #
 # Two pages are checked, each in its own throwaway HOME against a freshly built
 # binary:
-#   go/README.md                          its "Quick start" (a short copy of the first steps)
+#   README.md                             its "Quick start" (a short copy of the first steps)
 #   docs/getting-started/quickstart.md    the full quickstart
 #
 # From each page the script extracts every fenced block whose info string is
@@ -39,14 +39,14 @@
 # Usage: scripts/quickstart-check.sh [--keep] [--dump DIR]
 #   RGT_VAULT_BIN=/path/to/rgt-vault   use this binary instead of building one
 #   QS_DOC=/path/to/quickstart.md      check another copy of the full quickstart
-#   QS_README=/path/to/go/README.md    check another copy of the README
+#   QS_README=/path/to/README.md       check another copy of the README
 #   --keep                             keep the temp directory (it is printed)
 #   --dump DIR                         write each block's raw output to DIR/quickstart-N.out
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 DOC=${QS_DOC:-$ROOT/docs/getting-started/quickstart.md}
-README=${QS_README:-$ROOT/go/README.md}
+README=${QS_README:-$ROOT/README.md}
 KEEP=0
 DUMP=
 while [ "$#" -gt 0 ]; do
@@ -351,7 +351,7 @@ run_doc() {
 
 # --- the README must be a verbatim part of the quickstart --------------------
 check_readme_subset() {
-  python3 -I - "$WORK/readme/plain.txt" "$WORK/full/plain.txt" <<'PY' || die "go/README.md has a quickstart block that is not a verbatim part of docs/getting-started/quickstart.md (keep them in sync)"
+  python3 -I - "$WORK/readme/plain.txt" "$WORK/full/plain.txt" <<'PY' || die "README.md has a quickstart block that is not a verbatim part of docs/getting-started/quickstart.md (keep them in sync)"
 import sys
 readme = open(sys.argv[1]).read()
 full = open(sys.argv[2]).read()

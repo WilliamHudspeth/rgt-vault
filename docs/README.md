@@ -1,6 +1,6 @@
 # RGT Vault Documentation
 
-Welcome to the RGT Vault documentation. This hub points to the resources for understanding, adopting, and maintaining RGT Vault. The Go binary (`rgt-vault`) is the supported line; the Python line is end-of-life and its pages are labelled as such.
+Welcome to the RGT Vault documentation. This hub points to the resources for understanding, adopting, and maintaining RGT Vault. The Go binary (`rgt-vault`) is the only developed line; the Python line is end-of-life (see the [top-level README](../README.md)) and its pages are labelled as such. The project is a **security preview**: read [Trust Boundary](concepts/trust-boundary.md) and the [Threat Model](security/threat-model.md) before relying on it.
 
 ## Navigation
 
@@ -8,6 +8,7 @@ Welcome to the RGT Vault documentation. This hub points to the resources for und
   * [Installation](getting-started/installation.md)
   * [Quickstart (Go)](getting-started/quickstart.md): from `init` to an agent using a secret it never sees, approvals, audit, backup, honeytokens and MCP; run in CI
   * [Quickstart (Python line, end-of-life)](getting-started/quickstart-python.md)
+  * [Demo kit](../examples/demo/README.md): a five- and a fifteen-minute demo you can run; `run-all.sh` checks it in CI
 
 * **Concepts**
   * [Capabilities](concepts/capabilities.md)
@@ -28,6 +29,7 @@ Welcome to the RGT Vault documentation. This hub points to the resources for und
   * [Providers (master-key storage)](guides/providers.md)
   * [TLS](guides/tls.md)
   * [Logging (operations)](guides/logging.md)
+  * [Windows service (SYSTEM task, DPAPI)](guides/windows-service.md)
   * [Python API guide (Python line, end-of-life)](guides/api.md)
   * [Capability tokens](guides/capabilities.md)
   * [MCP Server](guides/mcp.md)
@@ -42,10 +44,12 @@ Welcome to the RGT Vault documentation. This hub points to the resources for und
   * [Asymmetric tokens](design/asymmetric-tokens.md)
   * [Honey capabilities](design/honey-capabilities.md)
   * [Intent verification and risk scoring](design/intent-verification-risk-scoring.md) (design only, not implemented)
+  * [Go memory hygiene (research)](research/go-memory-hygiene.md)
 
 * **Project**
   * [Roadmap](ROADMAP.md)
   * [Governance](governance/GOVERNANCE.md)
+  * [Security assessment of 2026-11-27](assessment/2026-11-27/ASSESSMENT.md)
 
 * **Archive**
   * [Historical audits, reviews, and program management docs](archive/)
