@@ -11,8 +11,8 @@ import (
 
 // runPostrotate executes the postrotate body of deploy/logrotate.d/rgt-vault
 // with stub systemctl and logger commands. active lists the units that
-// `systemctl is-active` reports active; killFails makes `systemctl kill` fail.
-func runPostrotate(t *testing.T, active []string, killFails bool) (exit int, stubLog string) {
+// `systemctl is-active` reports active; failing lists the units whose `systemctl kill` fails.
+func runPostrotate(t *testing.T, active []string, failing []string) (exit int, stubLog string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("needs /bin/sh")
@@ -34,10 +34,7 @@ func runPostrotate(t *testing.T, active []string, killFails bool) (exit int, stu
 			t.Fatal(err)
 		}
 	}
-	kill := "exit 0"
-	if killFails {
-		kill = "exit 1"
-	}
+	kill := `for u in ` + strings.Join(failing, " ") + `; do [ "$5" = "$u" ] && exit 1; done; exit 0`
 	stub("systemctl", `echo "systemctl $*" >> "`+logFile+`"
 case "$1" in
   is-active) for u in `+strings.Join(active, " ")+`; do [ "$3" = "$u" ] && exit 0; done; exit 3 ;;
@@ -68,7 +65,7 @@ esac
 // writing to the rotated file, which is compressed and deleted (RGT-512 review).
 func TestLogrotatePostrotateSignalsOrComplains(t *testing.T) {
 	t.Run("one unit active", func(t *testing.T) {
-		exit, log := runPostrotate(t, []string{"rgt-vault-go-file.service"}, false)
+		exit, log := runPostrotate(t, []string{"rgt-vault-go-file.service"}, nil)
 		if exit != 0 || !strings.Contains(log, "systemctl kill -s HUP --kill-whom=main rgt-vault-go-file.service") || strings.Contains(log, "logger") {
 			t.Errorf("exit %d, calls:\n%s", exit, log)
 		}
@@ -77,19 +74,25 @@ func TestLogrotatePostrotateSignalsOrComplains(t *testing.T) {
 		}
 	})
 	t.Run("both active", func(t *testing.T) {
-		exit, log := runPostrotate(t, []string{"rgt-vault-go.service", "rgt-vault-go-file.service"}, false)
+		exit, log := runPostrotate(t, []string{"rgt-vault-go.service", "rgt-vault-go-file.service"}, nil)
 		if exit != 0 || strings.Count(log, "systemctl kill") != 2 {
 			t.Errorf("exit %d, calls:\n%s", exit, log)
 		}
 	})
 	t.Run("none active", func(t *testing.T) {
-		exit, log := runPostrotate(t, nil, false)
+		exit, log := runPostrotate(t, nil, nil)
 		if exit == 0 || !strings.Contains(log, "logger -t rgt-vault-logrotate -p daemon.err") || !strings.Contains(log, "no rgt-vault unit was signalled") {
 			t.Errorf("exit %d, calls:\n%s", exit, log)
 		}
 	})
+	t.Run("one signalled, one fails", func(t *testing.T) {
+		exit, log := runPostrotate(t, []string{"rgt-vault-go.service", "rgt-vault-go-file.service"}, []string{"rgt-vault-go-file.service"})
+		if exit == 0 || !strings.Contains(log, "SIGHUP to rgt-vault-go-file.service failed") || strings.Count(log, "systemctl kill") != 2 {
+			t.Errorf("a partial failure passed: exit %d, calls:\n%s", exit, log)
+		}
+	})
 	t.Run("signal fails", func(t *testing.T) {
-		exit, log := runPostrotate(t, []string{"rgt-vault-go.service"}, true)
+		exit, log := runPostrotate(t, []string{"rgt-vault-go.service"}, []string{"rgt-vault-go.service"})
 		if exit == 0 || !strings.Contains(log, "daemon.err") {
 			t.Errorf("a failed signal passed silently: exit %d, calls:\n%s", exit, log)
 		}

@@ -847,14 +847,7 @@ func safeTruncationPrefix(s string, limit int) string {
 			cut--
 		}
 	}
-	kept := s[:cut]
-	if i := strings.LastIndex(kept, "-----BEGIN "); i >= 0 {
-		tail := kept[i:]
-		if strings.Contains(tail, "PRIVATE KEY-----") && !strings.Contains(tail, "-----END ") {
-			kept = kept[:i]
-		}
-	}
-	return kept
+	return s[:dropUnfinishedPEM(s, cut)]
 }
 
 // slowTriggers are the substrings (lower case) without which none of the
@@ -1060,6 +1053,7 @@ func scrubBareVaultTokens(s string) string {
 	if len(s) < 43 {
 		return s
 	}
+	s = scrubPaddedTokens(s)
 	idxs := reBareTokenCandidate.FindAllStringIndex(s, -1)
 	if len(idxs) == 0 {
 		return s
@@ -1287,4 +1281,23 @@ func isUnsafeUnicodeControl(r rune) bool {
 	default:
 		return false
 	}
+}
+
+// rePaddedToken is a 43-character base64url run followed by '=': the shape of
+// every token the vault issues (base64.URLEncoding of 32 bytes), wherever it
+// sits, whatever surrounds it ("tok.<token>", "<token>.json", "x<token>"). The
+// boundary rules of scrubBareVaultTokens, which keep file paths readable, would
+// let those through. A name or a path segment cannot contain '='.
+var rePaddedToken = regexp.MustCompile(`[A-Za-z0-9_-]{43}=+`)
+
+func scrubPaddedTokens(s string) string {
+	if !strings.Contains(s, "=") {
+		return s
+	}
+	return rePaddedToken.ReplaceAllStringFunc(s, func(m string) string {
+		if looksLikeBareVaultToken(m[:44]) {
+			return RedactedPlaceholder
+		}
+		return m
+	})
 }

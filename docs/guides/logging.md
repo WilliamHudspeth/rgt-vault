@@ -41,15 +41,26 @@ With `--log-file`:
   through it), and a missing directory is created 0700. A path that is a directory, a FIFO or a device is refused. An
   existing file with a looser mode is tightened to 0600, but a file **owned by another user** is refused (it would
   stay readable by its owner whatever its mode).
-- The log **directory** must be owned by the daemon user or root and must not be group- or world-writable (checked on
-  open and again on every reopen). Its **parents** must be owned by the daemon user or root, and may be writable by
-  others only if the writer is a system group (gid below 1000, such as `root:syslog` 0775 on `/var/log`) or the
-  directory is a root-owned sticky one (`/tmp`); a symlink on the path must be owned by the daemon user or root, and
-  the file is opened through the resolved path. `/var/log/rgt-vault` from `LogsDirectory=` (0750, owned by the service
-  user) passes. A refused directory gets an error naming it: for the log directory itself, `chmod go-w DIR` (or
-  `chown` it to the daemon user, or let systemd make it with `LogsDirectory=`); a refused parent is never "fixed" by
-  changing a system directory: log below a directory only root or the daemon user can write. Your own `~/logs` with a
-  umask of 002 (mode 0775) is refused; `chmod 750 ~/logs`.
+- The log **directory** must be owned by the daemon user or root, must not be group- or world-writable, and must not
+  carry a POSIX ACL (Linux; an ACL grants write access the mode bits do not show). Its **parents** must be owned by
+  the daemon user or root and not group- or world-writable, with two exceptions: a root-owned *sticky* directory
+  (`/tmp`), and, for the **immediate parent only**, exactly `/var/log` (root-owned, group below gid 1000, not
+  world-writable: `root:syslog 0775` on Ubuntu). Symlinks on the path, including those met while resolving another
+  link, must be owned by the daemon user or root. `/var/log/rgt-vault` from `LogsDirectory=` (0750, owned by the
+  service user) passes.
+- The check and the open are one decision: the directory is opened by handle, must be the very directory that was
+  checked (same device and inode) and still pass the owner and mode rules, and the file is created relative to that
+  handle (`O_NOFOLLOW`). A directory swapped in after the check is refused; one swapped in later cannot redirect the open.
+  The same happens on every reopen.
+- **Residual risk, stated plainly:** the group that can write `/var/log` is *not* a trust boundary (ordinary users are
+  in `adm`, `plugdev`, `docker`, and on macOS `staff`). Its members can rename `/var/log/rgt-vault` away or put
+  another directory in its place: logging then stops at the next reopen (the stranger's directory is refused), but
+  they cannot read the log, which stays 0600 in a 0750 directory owned by the daemon. If that matters, point
+  `--log-file` into a directory below one only root can write, or ship logs off-host. On macOS and the BSDs ACLs are
+  not checked.
+- A refused directory gets an error naming it: for the log directory itself, `chmod go-w DIR` (or `chown` it to the
+  daemon user, or let systemd make it with `LogsDirectory=`); a refused parent is never "fixed" by changing a system
+  directory. Your own `~/logs` with a umask of 002 (mode 0775) is refused: `chmod 750 ~/logs`.
 - Records are single-line JSON with `time` (UTC, RFC 3339 nano), `level`, `msg` and typed fields (`component`,
   `http_method`, `http_path`, `http_status`, `duration_ms`, `incident_id`, `event`, `agent`, …).
 - **SIGHUP reopens the file** (`logging.FileWriter.Reopen`): rename or remove the active file, send SIGHUP, and the

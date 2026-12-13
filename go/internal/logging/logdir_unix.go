@@ -15,119 +15,160 @@ import (
 // ErrUnsafeLogDir is wrapped by every refusal of a log directory.
 var ErrUnsafeLogDir = errors.New("unsafe log directory")
 
-// systemGIDMax: a group below it is a system group (adm, syslog, root, ...);
-// /var/log is root:syslog 0775 on Ubuntu and root:root 0775 elsewhere. Only
-// root can put somebody in such a group, so a directory writable by it is not
-// writable by an unprivileged attacker.
-const systemGIDMax = 1000
+// systemLogDir is the one system directory that may be group-writable and still
+// hold the log directory: /var/log is root:syslog 0775 on Ubuntu and root:root
+// 0775 elsewhere, and rsyslog needs it that way. It is an exact path, not "any
+// group below gid 1000": ordinary users belong to adm, cdrom, sudo, dip, video,
+// plugdev, lxd, docker, render (and macOS staff/admin), so a system group is
+// not a trust boundary.
+const systemLogDir = "/var/log"
 
 // dirFS is the part of the file system the directory check looks at (a seam for
-// tests that simulate /var/log without being root).
+// tests that simulate /var/log, an ACL or a symlink without being root).
 type dirFS interface {
 	Lstat(name string) (fs.FileInfo, error)
-	EvalSymlinks(name string) (string, error)
+	Readlink(name string) (string, error)
+	// HasACL reports whether name carries an extended POSIX ACL (Linux only;
+	// other systems report false). The mode bits of such a directory do not show
+	// who can write to it.
+	HasACL(name string) bool
 }
 
 type osDirFS struct{}
 
 func (osDirFS) Lstat(name string) (fs.FileInfo, error) { return os.Lstat(name) }
-func (osDirFS) EvalSymlinks(name string) (string, error) {
-	return filepath.EvalSymlinks(name)
-}
+func (osDirFS) Readlink(name string) (string, error)   { return os.Readlink(name) }
+func (osDirFS) HasACL(name string) bool                { return hasExtendedACL(name) }
 
-func ownerOf(fi fs.FileInfo) (uid, gid uint32, err error) {
+// dirID identifies a directory (device and inode) so that the directory that was
+// checked can be told from one swapped in afterwards.
+type dirID struct{ dev, ino uint64 }
+
+func ownerOf(fi fs.FileInfo) (uid, gid uint32, id dirID, err error) {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
-		return 0, 0, errors.New("cannot read the owner")
+		return 0, 0, dirID{}, errors.New("cannot read the owner")
 	}
-	return st.Uid, st.Gid, nil
+	return st.Uid, st.Gid, dirID{uint64(st.Dev), uint64(st.Ino)}, nil
 }
 
+const maxSymlinks = 40
+
 // checkLogDir decides whether a log file may live in dir (absolute) and returns
-// the resolved directory to open it in. The point is that nobody else can
+// the resolved directory and its identity. The point is that nobody else can
 // pre-create, swap or read the file or replace the directory:
 //
+//   - the path is resolved one component at a time, and every symlink met on the
+//     way (in the path as written or in a link's target) is owned by euid or root;
 //   - the log directory itself is owned by euid or root and is not group- or
 //     world-writable (fix: chmod go-w DIR, or chown it to the daemon user);
-//   - every parent is owned by euid or root, and is writable by others only
-//     if the writer is a system group (gid < 1000, so root controls who is in
-//     it: /var/log is root:syslog 0775) or the directory is a root-owned sticky
-//     directory (/tmp);
-//   - a symlink anywhere on the path is owned by euid or root.
+//   - every parent is owned by euid or root and is not group- or
+//     world-writable, with two exceptions: a root-owned sticky directory (/tmp),
+//     and, for the IMMEDIATE parent of the log directory only, exactly
+//     /var/log (root-owned, root or a system group below gid 1000, not
+//     world-writable). That group is NOT a trust boundary (ordinary users are
+//     members of adm, plugdev, ...): its members can rename the log directory
+//     away or put another in its place, so logging stops at the next reopen (the
+//     directory handle check refuses the stranger's directory), but they cannot
+//     read the log or write to the daemon's directory;
+//   - none of these directories carries an extended ACL (Linux), because an ACL
+//     grants write access the mode bits do not show.
 //
-// A user's own group-writable directory (umask 002) is refused, with the chmod
-// that fixes it, because its group may contain other accounts.
-func checkLogDir(dir string, fsys dirFS, euid int) (string, error) {
+// The caller must open the directory by handle and compare its identity (see
+// openLogFileOS), or the check and the open are two separate path lookups.
+func checkLogDir(dir string, fsys dirFS, euid int) (string, dirID, error) {
 	fail := func(format string, a ...any) error {
 		return fmt.Errorf("%w: "+format, append([]any{ErrUnsafeLogDir}, a...)...)
 	}
 	trusted := func(uid uint32) bool { return uid == 0 || int(uid) == euid }
 
-	// 1. Symlinks on the path as written.
-	cur := string(filepath.Separator)
-	for _, comp := range strings.Split(filepath.Clean(dir), string(filepath.Separator)) {
-		if comp == "" {
+	// 1. Resolve component by component, checking every symlink crossed.
+	resolved := string(filepath.Separator)
+	comps := strings.Split(filepath.Clean(dir), string(filepath.Separator))
+	for links := 0; len(comps) > 0; {
+		c := comps[0]
+		comps = comps[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
 			continue
 		}
-		cur = filepath.Join(cur, comp)
-		fi, err := fsys.Lstat(cur)
+		next := filepath.Join(resolved, c)
+		fi, err := fsys.Lstat(next)
 		if err != nil {
-			return "", fail("%s: %v", cur, err)
+			return "", dirID{}, fail("%s: %v", next, err)
 		}
-		if fi.Mode()&fs.ModeSymlink != 0 {
-			uid, _, err := ownerOf(fi)
-			if err != nil || !trusted(uid) {
-				return "", fail("%s is a symlink owned by uid %d, who is neither root nor this process (uid %d): "+
-					"another user could point it elsewhere; log below a path without such symlinks", cur, uid, euid)
-			}
+		if fi.Mode()&fs.ModeSymlink == 0 {
+			resolved = next
+			continue
 		}
+		if links++; links > maxSymlinks {
+			return "", dirID{}, fail("%s: too many symbolic links", dir)
+		}
+		uid, _, _, err := ownerOf(fi)
+		if err != nil || !trusted(uid) {
+			return "", dirID{}, fail("%s is a symlink owned by uid %d, who is neither root nor this process (uid %d): "+
+				"that user could point it elsewhere; log below a path without such symlinks", next, uid, euid)
+		}
+		target, err := fsys.Readlink(next)
+		if err != nil {
+			return "", dirID{}, fail("%s: %v", next, err)
+		}
+		if filepath.IsAbs(target) {
+			resolved = string(filepath.Separator)
+		}
+		comps = append(strings.Split(filepath.Clean(target), string(filepath.Separator)), comps...)
 	}
 
-	resolved, err := fsys.EvalSymlinks(dir)
-	if err != nil {
-		return "", fail("%s: %v", dir, err)
-	}
-
-	// 2. The resolved chain, the directory itself first.
-	for d, first := resolved, true; ; first = false {
+	// 2. The resolved chain, the log directory first.
+	var id dirID
+	for d, depth := resolved, 0; ; depth++ {
 		fi, err := fsys.Lstat(d)
 		if err != nil {
-			return "", fail("%s: %v", d, err)
+			return "", dirID{}, fail("%s: %v", d, err)
 		}
 		if !fi.IsDir() {
-			return "", fail("%s is not a directory", d)
+			return "", dirID{}, fail("%s is not a directory", d)
 		}
-		uid, gid, err := ownerOf(fi)
+		uid, gid, did, err := ownerOf(fi)
 		if err != nil {
-			return "", fail("%s: %v", d, err)
+			return "", dirID{}, fail("%s: %v", d, err)
+		}
+		if depth == 0 {
+			id = did
 		}
 		perm := fi.Mode().Perm()
 		if !trusted(uid) {
-			if first {
-				return "", fail("log directory %s is owned by uid %d, not by this process (uid %d) or root: chown it to the "+
+			if depth == 0 {
+				return "", dirID{}, fail("log directory %s is owned by uid %d, not by this process (uid %d) or root: chown it to the "+
 					"daemon user, or log in a directory it owns (systemd: LogsDirectory=)", d, uid, euid)
 			}
-			return "", fail("%s, a parent of the log directory, is owned by uid %d, not by this process (uid %d) or root: "+
+			return "", dirID{}, fail("%s, a parent of the log directory, is owned by uid %d, not by this process (uid %d) or root: "+
 				"that user could replace the log directory; log below directories only root or the daemon user own", d, uid, euid)
 		}
-		if first {
-			if perm&0o022 != 0 {
-				return "", fail("log directory %s is writable by group or other users (mode %04o): they could replace the log "+
-					"file; run chmod go-w %s (mode 750 is typical) or use a directory of its own (systemd: LogsDirectory=)", d, perm, d)
+		if fsys.HasACL(d) {
+			return "", dirID{}, fail("%s has an extended ACL (see getfacl): an ACL can let other users write there although its mode "+
+				"does not show it; remove it (setfacl -b) or log in a directory without one (systemd: LogsDirectory=)", d)
+		}
+		switch {
+		case perm&0o022 == 0:
+		case depth == 0:
+			return "", dirID{}, fail("log directory %s is writable by group or other users (mode %04o): they could replace the log "+
+				"file; run chmod go-w %s (mode 750 is typical) or use a directory of its own (systemd: LogsDirectory=)", d, perm, d)
+		case uid == 0 && fi.Mode()&fs.ModeSticky != 0:
+			// root-owned sticky directory such as /tmp: others cannot rename or remove entries they do not own
+		case depth == 1 && uid == 0 && gid < 1000 && perm&0o002 == 0 && d == systemLogDir:
+			// the immediate parent is /var/log
+		default:
+			who := "group"
+			if perm&0o002 != 0 {
+				who = "other users"
 			}
-		} else if perm&0o022 != 0 {
-			world := perm&0o002 != 0
-			rootSticky := uid == 0 && fi.Mode()&fs.ModeSticky != 0
-			systemGroup := perm&0o002 == 0 && uid == 0 && gid < systemGIDMax
-			if !(rootSticky || systemGroup) {
-				who := "group"
-				if world {
-					who = "other users"
-				}
-				return "", fail("%s, a parent of the log directory, is writable by %s (mode %04o, gid %d) and is not a system "+
-					"directory such as /var/log: another user could replace the log directory; put the log below a directory "+
-					"only root or the daemon user can write (systemd: LogsDirectory= gives /var/log/<name>)", d, who, perm, gid)
-			}
+			return "", dirID{}, fail("%s, a parent of the log directory, is writable by %s (mode %04o) and is not /var/log: they could "+
+				"replace the log directory; put the log below a directory only root or the daemon user can write "+
+				"(systemd: LogsDirectory= gives /var/log/<name>)", d, who, perm)
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
@@ -135,5 +176,5 @@ func checkLogDir(dir string, fsys dirFS, euid int) (string, error) {
 		}
 		d = parent
 	}
-	return resolved, nil
+	return resolved, id, nil
 }

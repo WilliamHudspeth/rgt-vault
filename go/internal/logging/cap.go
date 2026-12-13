@@ -2,6 +2,7 @@ package logging
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -28,12 +29,7 @@ func Truncate(s string, max int) string {
 	if i := strings.LastIndexAny(s[max-min(64, max):cut], "/ \t\"',;=&"); i >= 0 {
 		cut = max - min(64, max) + i + 1
 	}
-	// A PEM block whose END line falls outside the kept part would leave its
-	// base64 body behind with only the BEGIN line recognisable: drop it from the
-	// BEGIN line on (the Redactor's safeTruncationPrefix applies the same rule).
-	if i := strings.LastIndex(s[:cut], "-----BEGIN "); i >= 0 && !strings.Contains(s[i:cut], "-----END ") {
-		cut = i
-	}
+	cut = dropUnfinishedPEM(s, cut)
 	return s[:cut] + fmt.Sprintf("[TRUNCATED %d]", len(s)-cut)
 }
 
@@ -54,6 +50,7 @@ func SafePath(p string) string {
 	if len(p) < 43 {
 		return p
 	}
+	p = scrubPaddedTokens(p) // a token anywhere in a segment: "tok.<token>", "<token>.json", "x<token>=="
 	segs := strings.Split(p, "/")
 	changed := false
 	for i, seg := range segs {
@@ -100,4 +97,22 @@ func looksRandom43(s string) bool {
 		}
 	}
 	return upper && lower && digit && shannonEntropyASCII(s, &freq) >= 4.6
+}
+
+// rePEMEnd is a COMPLETE PEM END line. A cut inside it ("-----END RSA") does not
+// count: the Redactor's PEM pattern needs the whole line, so a body followed by
+// half an END line would be logged.
+var rePEMEnd = regexp.MustCompile(`-----END [A-Z0-9 ]*-----`)
+
+// dropUnfinishedPEM moves cut back to the BEGIN line of any PEM block in s[:cut]
+// that has no complete END line before cut, so that no key body is left
+// without the lines the Redactor recognises it by.
+func dropUnfinishedPEM(s string, cut int) int {
+	for {
+		i := strings.LastIndex(s[:cut], "-----BEGIN ")
+		if i < 0 || rePEMEnd.MatchString(s[i:cut]) {
+			return cut
+		}
+		cut = i
+	}
 }

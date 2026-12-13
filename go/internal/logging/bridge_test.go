@@ -2,6 +2,8 @@ package logging
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/base64"
 	"log/slog"
 	"os"
 	"strings"
@@ -311,5 +313,61 @@ func TestSafePathMarkerFitsUnder256(t *testing.T) {
 	got := SafePath("/v1/" + strings.Repeat("a:pw/", 3000))
 	if len(got) >= 256 || !strings.HasSuffix(got, "]") || !strings.Contains(got, "[TRUNCATED 1") {
 		t.Errorf("%d bytes, %q", len(got), got[len(got)-30:])
+	}
+}
+
+// Wherever the length bound cuts a PEM key, no base64 body line survives, in
+// particular not when the cut falls INSIDE the END line (review MED-2): through
+// Truncate and through the Redactor's own safeTruncationPrefix.
+func TestPEMCutAtEveryPositionLeavesNoBody(t *testing.T) {
+	line := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+	pem := "-----BEGIN RSA PRIVATE KEY-----\n" + line + "\n" + line[:30] + "\n-----END RSA PRIVATE KEY-----"
+	for _, in := range []string{pem, "text before " + pem + " and after"} {
+		for max := 1; max <= len(in); max++ {
+			if got := Scrub(Truncate(in, max)); strings.Contains(got, "MIIEvQ") || strings.Contains(got, "AAoIBAQC7") {
+				t.Fatalf("Truncate(max=%d) leaves the body: %q", max, got)
+			}
+			if max >= len(in) { // safeTruncationPrefix is only called for a string longer than its limit
+				continue
+			}
+			if got := scrubInlineCredentials(safeTruncationPrefix(in, max)); strings.Contains(got, "MIIEvQ") {
+				t.Fatalf("safeTruncationPrefix(limit=%d) leaves the body: %q", max, got)
+			}
+		}
+	}
+	// two keys, the second cut: the first (complete) is scrubbed, the second dropped.
+	two := pem + "\n" + pem
+	got := Scrub(Truncate(two, len(pem)+60))
+	if strings.Contains(got, "MIIEvQ") {
+		t.Errorf("two keys: %q", got)
+	}
+}
+
+// A vault token (44 characters ending in '=') is removed from a logged path, and
+// from free text, wherever it sits in a segment and whatever surrounds it
+// (review LOW-2): 20,000 random tokens x the shapes that slipped through.
+func TestEmbeddedPaddedTokensAreRemoved(t *testing.T) {
+	r := NewRedactor()
+	shapes := []string{"%s", "tok.%s", "%s.json", "x%s", "%sx", "%s==", "v1-%s-bak", "a_%s.b"}
+	for i := 0; i < 20000; i++ {
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			t.Fatal(err)
+		}
+		tok := base64.URLEncoding.EncodeToString(b)
+		body := tok[:43]
+		for _, shape := range shapes {
+			seg := strings.Replace(shape, "%s", tok, 1)
+			if got := SafePath("/v1/secrets/ns/" + seg + "/lease"); strings.Contains(got, body) {
+				t.Fatalf("SafePath leaks %q (shape %q): %q", tok, shape, got)
+			}
+			if got := r.ScrubString("file " + seg + " end"); strings.Contains(got, body) {
+				t.Fatalf("ScrubString leaks %q (shape %q): %q", tok, shape, got)
+			}
+		}
+	}
+	// A secret name (it cannot contain '=') is untouched.
+	if got := SafePath("/v1/secrets/prod/stripe-live-key-billing-svc-2024-eu-west-1a.json/lease"); strings.Contains(got, "REDACTED") {
+		t.Errorf("secret name redacted: %q", got)
 	}
 }

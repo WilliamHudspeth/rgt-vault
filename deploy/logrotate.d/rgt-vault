@@ -53,15 +53,20 @@
     sharedscripts
     postrotate
         signalled=0
+        failed=0
         for u in rgt-vault-go.service rgt-vault-go-file.service; do
             if systemctl is-active --quiet "$u"; then
                 if systemctl kill -s HUP --kill-whom=main "$u"; then
                     signalled=1
                 else
+                    failed=1
                     logger -t rgt-vault-logrotate -p daemon.err "SIGHUP to $u failed: the daemon keeps writing to the rotated log file"
                 fi
             fi
         done
+        if [ "$failed" -ne 0 ]; then
+            exit 1
+        fi
         if [ "$signalled" -eq 0 ]; then
             logger -t rgt-vault-logrotate -p daemon.err "no rgt-vault unit was signalled (none active, or renamed): the daemon, if running, keeps writing to the rotated log file; edit the unit names in /etc/logrotate.d/rgt-vault"
             exit 1
