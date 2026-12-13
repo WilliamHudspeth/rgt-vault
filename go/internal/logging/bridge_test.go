@@ -2,10 +2,11 @@ package logging
 
 import (
 	"bytes"
-	"crypto/rand"
 	"encoding/base64"
 	"log/slog"
+	mrand "math/rand/v2"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -345,30 +346,67 @@ func TestPEMCutAtEveryPositionLeavesNoBody(t *testing.T) {
 
 // A vault token (44 characters ending in '=') is removed from a logged path, and
 // from free text, wherever it sits in a segment and whatever surrounds it
-// (review LOW-2): 20,000 random tokens x the shapes that slipped through.
+// (review LOW-2), and whatever its characters: a random token with seven or more
+// underscores used to be taken for a snake_case identifier and logged. The
+// random tokens come from a FIXED seed, so a failure reproduces; the count is
+// 20,000 and RGT_LOGGING_FUZZ_N raises it (200,000 is a few seconds).
 func TestEmbeddedPaddedTokensAreRemoved(t *testing.T) {
 	r := NewRedactor()
 	shapes := []string{"%s", "tok.%s", "%s.json", "x%s", "%sx", "%s==", "v1-%s-bak", "a_%s.b"}
-	for i := 0; i < 20000; i++ {
-		b := make([]byte, 32)
-		if _, err := rand.Read(b); err != nil {
-			t.Fatal(err)
-		}
-		tok := base64.URLEncoding.EncodeToString(b)
+	check := func(tok string) {
+		t.Helper()
 		body := tok[:43]
 		for _, shape := range shapes {
 			seg := strings.Replace(shape, "%s", tok, 1)
 			if got := SafePath("/v1/secrets/ns/" + seg + "/lease"); strings.Contains(got, body) {
 				t.Fatalf("SafePath leaks %q (shape %q): %q", tok, shape, got)
 			}
-			if got := r.ScrubString("file " + seg + " end"); strings.Contains(got, body) {
-				t.Fatalf("ScrubString leaks %q (shape %q): %q", tok, shape, got)
+			for _, text := range []string{"file " + seg + " end", "sid=" + seg, `"` + seg + `"`, seg} {
+				if got := r.ScrubString(text); strings.Contains(got, body) {
+					t.Fatalf("ScrubString leaks %q in %q: %q", tok, text, got)
+				}
 			}
 		}
+	}
+	// The token that leaked in CI: seven underscores.
+	check("ydM8W0Ay_k_L_x3P3_Ee_C-tTggAO7hv_HhW_mdHYsc=")
+
+	n := 20000
+	if v, err := strconv.Atoi(os.Getenv("RGT_LOGGING_FUZZ_N")); err == nil && v > 0 {
+		n = v
+	}
+	rng := mrand.New(mrand.NewChaCha8([32]byte{'r', 'g', 't', '-', 'v', 'a', 'u', 'l', 't', '5', '1', '2'}))
+	for i := 0; i < n; i++ {
+		var b [32]byte
+		for j := range b {
+			b[j] = byte(rng.Uint32())
+		}
+		check(base64.URLEncoding.EncodeToString(b[:]))
+	}
+	// Shape stress: 43 base64url characters with MANY underscores and hyphens
+	// (what makes a token look like an identifier), and the ends of the alphabet.
+	const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	for i := 0; i < n/10; i++ {
+		var sb strings.Builder
+		for j := 0; j < 43; j++ {
+			switch p := rng.IntN(100); {
+			case p < 12: // a random token has about 0.7 of each; this is far beyond its tail
+				sb.WriteByte('_')
+			case p < 24:
+				sb.WriteByte('-')
+			default:
+				sb.WriteByte(alpha[rng.IntN(62)])
+			}
+		}
+		check(sb.String() + "=")
 	}
 	// A secret name (it cannot contain '=') is untouched.
 	if got := SafePath("/v1/secrets/prod/stripe-live-key-billing-svc-2024-eu-west-1a.json/lease"); strings.Contains(got, "REDACTED") {
 		t.Errorf("secret name redacted: %q", got)
+	}
+	// ... and so is a long snake_case identifier followed by '='.
+	if got := r.ScrubString("a_long_configuration_variable_identifier_ok=1"); strings.Contains(got, "REDACTED") && !strings.Contains(got, "identifier") {
+		t.Errorf("identifier redacted: %q", got)
 	}
 }
 
