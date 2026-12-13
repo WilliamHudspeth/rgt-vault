@@ -20,6 +20,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/keychain"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/policy"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/validation"
 )
@@ -84,6 +85,17 @@ type Config struct {
 	// other unregistered capability. Nil disables the traps. Open fails if
 	// a honey name is a registered capability.
 	HoneyCapabilities HoneyDetector
+	// OnHoneytoken, when set, is called after every touch of a decoy secret
+	// has been audited (HONEYTOKEN_TRIGGERED), also when that write failed.
+	// It raises the security alert; it must not block for long, panic, or
+	// call back into the vault.
+	OnHoneytoken func(ctx context.Context, trip HoneytokenTrip)
+
+	// testKeychainSeenMissing, set only by this package's tests (it is
+	// unexported, so no other package can), runs in load() right after
+	// keychain.json was seen missing, before the init lock is taken: the
+	// moment another process may create the vault (RGT-549 ordering test).
+	testKeychainSeenMissing func(keychainPath string)
 	// KDFParams are the Argon2 parameters used when a keychain is created or
 	// re-wrapped. Zero means kdf.DefaultParams() (what Python always writes).
 	// Loading always uses the parameters stored in keychain.json.
@@ -104,6 +116,8 @@ type Vault struct {
 	capabilities       CapabilityRegistry
 	honey              HoneyDetector
 	honeyLimit         *honeyLimiter
+	onHoneytoken       func(ctx context.Context, trip HoneytokenTrip)
+	seenMissingHook    func(keychainPath string) // Config.testKeychainSeenMissing
 	provider           MasterProvider
 	kdfParams          kdf.Params
 	vaultID            string
@@ -191,6 +205,8 @@ func Open(ctx context.Context, cfg Config) (*Vault, error) {
 		capabilities:       cfg.Capabilities,
 		honey:              cfg.HoneyCapabilities,
 		honeyLimit:         newHoneyLimiter(),
+		onHoneytoken:       cfg.OnHoneytoken,
+		seenMissingHook:    cfg.testKeychainSeenMissing,
 		provider:           cfg.Provider,
 		kdfParams:          cfg.KDFParams,
 		keychainPath:       filepath.Join(filepath.Dir(dbPath), keychain.FileName),
@@ -249,6 +265,29 @@ func (v *Vault) load(ctx context.Context) error {
 	switch {
 	case statErr == nil:
 	case errors.Is(statErr, fs.ErrNotExist):
+		if v.seenMissingHook != nil {
+			v.seenMissingHook(v.keychainPath)
+		}
+		// RGT-549: two processes can both see "no keychain.json" for the same
+		// new vault. Everything that decides what a missing keychain means
+		// (a rotation to recover, secrets that would be orphaned, a vault to
+		// create) is decided only while holding a per-vault lock and after
+		// looking again: the winner writes keychain.json (fsynced, complete)
+		// before it releases the lock, and so before anyone can write a
+		// secret, so a loser that gets the lock finds the keychain and takes
+		// the normal Load path. Deciding "missing, but the vault holds
+		// secrets" before the lock made a legitimate loser fail when the
+		// winner had meanwhile created the keychain AND stored a secret.
+		unlock, err := secfile.Lock(v.keychainPath + ".init.lock")
+		if err != nil {
+			return fmt.Errorf("vault: lock new-vault creation: %w", err)
+		}
+		defer unlock()
+		if _, err := os.Stat(v.keychainPath); err == nil {
+			break // the winner's keychain: load it
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("vault: stat keychain: %w", err)
+		}
 		if _, err := os.Stat(v.keychainPath + ".new"); err == nil {
 			break // a rotation died mid-rename: recover below
 		}
@@ -294,8 +333,15 @@ func (v *Vault) load(ctx context.Context) error {
 	km := keychain.New(v.keychainPath)
 	var dek []byte
 	if fresh {
-		dek, err = km.Initialize(master, v.vaultID, v.keyEpoch, v.kdfParams)
-	} else {
+		// Exclusive create: never replace a keychain.json another process
+		// wrote first (RGT-549). The init lock above makes this the only
+		// creator; the exclusive create is the backstop if it was bypassed.
+		dek, err = km.Create(master, v.vaultID, v.keyEpoch, v.kdfParams)
+		if errors.Is(err, keychain.ErrKeychainExists) {
+			fresh = false
+		}
+	}
+	if !fresh {
 		dek, err = km.Load(master, v.vaultID, v.keyEpoch)
 		if err != nil && (errors.Is(err, keychain.ErrRollback) || errors.Is(err, keychain.ErrUnwrapFailed) ||
 			errors.Is(err, fs.ErrNotExist)) {

@@ -568,3 +568,14 @@ func TestTeatest_ListErrorRendered(t *testing.T) {
 	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
 	tm.WaitFinished(t, teatest.WithFinalTimeout(3*time.Second))
 }
+
+// RGT-548: the operator sees which queue entry names a honeytoken.
+func TestRequestsView_FlagsADecoy(t *testing.T) {
+	reqs := twoRequests()
+	reqs[1].Decoy = true
+	m := loadedModel(t, &fakeApprover{reqs: reqs})
+	v := m.View()
+	if strings.Count(v, "DECOY") != 1 || !strings.Contains(v, "guarded") {
+		t.Fatalf("view:\n%s", v)
+	}
+}

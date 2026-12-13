@@ -310,3 +310,21 @@ func TestReadSecretNoEchoRefusesNonFile(t *testing.T) {
 		t.Error("a reader is not a terminal")
 	}
 }
+
+// RGT-548: `requests list` marks a queue entry that names a honeytoken (the
+// operator's view only) and leaves the other lines as they were.
+func TestRequestsListFlagsADecoy(t *testing.T) {
+	var out strings.Builder
+	c := &cli{stdout: &out}
+	err := c.runRequestsListTo([]pendingRequest{
+		{ID: "r1", Agent: "bot", Namespace: "prod", SecretName: "real", Action: "read", Purpose: "p"},
+		{ID: "r2", Agent: "bot", Namespace: "prod", SecretName: "decoy", Action: "revoke", Purpose: "p", Decoy: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 2 || strings.Contains(lines[0], "DECOY") || !strings.HasSuffix(lines[1], "\tDECOY") {
+		t.Fatalf("list output:\n%s", out.String())
+	}
+}

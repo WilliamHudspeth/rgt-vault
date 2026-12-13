@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
@@ -440,6 +442,11 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 	}
 
 	cfg := vault.Config{
+		// A touch of a decoy secret is audited by the vault and alerted here:
+		// a security event (approval.EventHoneytoken) coalesced per agent and
+		// decoy. Not Critical: a decoy-touch flood must not crowd out lockout
+		// alerts, so the event webhook gives it a budget of its own.
+		OnHoneytoken:  newHoneytokenAlerter(alerts),
 		DBPath:        dbPath,
 		Provider:      prov,
 		PolicyYAML:    policyYAML,
@@ -587,6 +594,79 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// honeytokenAlertWindow: one alert per (agent, decoy) per window; the rest
+// are counted in the next alert.
+const honeytokenAlertWindow = 10 * time.Second
+
+// maxHoneytokenAlertKeys bounds the alerter's table. When it is full of live
+// keys a new (agent, decoy) pair is alerted WITHOUT being remembered (never
+// lose an alert, never grow without bound), and the table is swept for
+// expired keys at most once per window, so an attacker who claims many agent
+// names (the legacy shared token lets the caller name its agent) cannot make
+// every touch scan it.
+const maxHoneytokenAlertKeys = 4096
+
+// newHoneytokenAlerter returns the vault.Config.OnHoneytoken callback that
+// raises a HONEYTOKEN_TRIGGERED security event (the audit row is the vault's),
+// coalesced per agent and decoy.
+func newHoneytokenAlerter(n approval.Notifier) func(context.Context, vault.HoneytokenTrip) {
+	return newHoneytokenAlerterAt(n, time.Now)
+}
+
+// newHoneytokenAlerterAt is newHoneytokenAlerter with a clock (tests).
+func newHoneytokenAlerterAt(n approval.Notifier, clock func() time.Time) func(context.Context, vault.HoneytokenTrip) {
+	type entry struct {
+		last       time.Time
+		suppressed int
+	}
+	var (
+		mu        sync.Mutex
+		m         = map[string]*entry{}
+		lastSweep time.Time
+	)
+	return func(ctx context.Context, t vault.HoneytokenTrip) {
+		key := t.Agent + "\x00" + t.Namespace + "/" + t.Name
+		now := clock()
+		mu.Lock()
+		e := m[key]
+		if e != nil && now.Sub(e.last) < honeytokenAlertWindow {
+			e.suppressed++
+			mu.Unlock()
+			return
+		}
+		suppressed := 0
+		if e != nil {
+			suppressed = e.suppressed
+		}
+		switch {
+		case e != nil:
+			m[key] = &entry{last: now}
+		case len(m) < maxHoneytokenAlertKeys:
+			m[key] = &entry{last: now}
+		default:
+			if now.Sub(lastSweep) >= honeytokenAlertWindow {
+				lastSweep = now
+				for k, old := range m {
+					if now.Sub(old.last) >= honeytokenAlertWindow {
+						delete(m, k)
+					}
+				}
+			}
+			if len(m) < maxHoneytokenAlertKeys {
+				m[key] = &entry{last: now}
+			} // else: the table is full of live keys: alert, do not remember
+		}
+		mu.Unlock()
+		detail := "honeytoken touched: secret_name=" + t.Namespace + "/" + t.Name + " purpose=" + strconv.Quote(handlers.LogSafe(t.Purpose))
+		if suppressed > 0 {
+			detail += "; " + strconv.Itoa(suppressed) + " more suppressed"
+		}
+		n.Notify(context.WithoutCancel(ctx), approval.Event{
+			Kind: approval.EventHoneytoken, Agent: t.Agent, Detail: detail, Time: now,
+		})
+	}
 }
 
 // stackLogger is the logger handed to the built-in actions.

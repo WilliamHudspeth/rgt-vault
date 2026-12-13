@@ -73,41 +73,57 @@ func TestSDKClient_HoneytokenIsIndistinguishableFromADenial(t *testing.T) {
 	s.SetLogger(extTestLogger(io.MultiWriter(logs)))
 	cs, ctx := sdkSession(t, s)
 	incident := regexp.MustCompile(`incident [0-9a-f]+`)
-	// (honeytoken in an allowed namespace), (honeytoken in a denied
-	// namespace) and (a real policy denial) must read the same, byte for
-	// byte except the incident id, for both tools.
-	targets := []struct{ label, ns, name string }{
-		{"decoy, allowed namespace", "prod", "AWS_ROOT_KEY"},
-		{"decoy, denied namespace", "secret-ns", "HONEY2"},
-		{"real denial", "secret-ns", "REAL"},
+	// Through MCP, for both tools: a decoy in a namespace the agent may use
+	// reads like a name that does not exist, a decoy in a denied namespace
+	// like a real policy denial; byte for byte except the incident id and the
+	// name.
+	pairs := []struct{ label, ns, decoy, plain string }{
+		{"allowed namespace vs missing name", "prod", "AWS_ROOT_KEY", "NO_SUCH_KEY"},
+		{"denied namespace vs real denial", "secret-ns", "HONEY2", "REAL"},
+	}
+	norm := func(txt, name string) string {
+		return strings.ReplaceAll(incident.ReplaceAllString(txt, "incident X"), name, "NAME")
 	}
 	for _, tool := range []string{"lease_secret", "execute_secret"} {
-		var first string
-		for _, tg := range targets {
-			args := map[string]any{"namespace": tg.ns, "name": tg.name}
-			if tool == "execute_secret" {
-				args["action"] = "echo"
+		for _, pr := range pairs {
+			var got [2]string
+			for i, name := range []string{pr.decoy, pr.plain} {
+				args := map[string]any{"namespace": pr.ns, "name": name}
+				if tool == "execute_secret" {
+					args["action"] = "echo"
+				}
+				txt, isErr := callTool(t, cs, ctx, tool, args)
+				if !isErr {
+					t.Fatalf("%s/%s succeeded: %q", tool, pr.label, txt)
+				}
+				if strings.Contains(strings.ToLower(txt), "honeytoken") {
+					t.Errorf("%s/%s: identifiable: %q", tool, pr.label, txt)
+				}
+				got[i] = norm(txt, name)
 			}
-			txt, isErr := callTool(t, cs, ctx, tool, args)
-			if !isErr {
-				t.Fatalf("%s/%s succeeded: %q", tool, tg.label, txt)
-			}
-			if strings.Contains(txt, tg.name) || strings.Contains(strings.ToLower(txt), "honeytoken") {
-				t.Errorf("%s/%s: identifiable: %q", tool, tg.label, txt)
-			}
-			norm := incident.ReplaceAllString(txt, "incident X")
-			if norm != "PolicyDeniedError: access denied (HTTP 403, incident X)" {
-				t.Errorf("%s/%s: unexpected text %q", tool, tg.label, txt)
-			}
-			if first == "" {
-				first = norm
-			} else if norm != first {
-				t.Errorf("%s/%s differs from the first target: %q vs %q", tool, tg.label, norm, first)
+			if got[0] != got[1] {
+				t.Errorf("%s/%s: decoy reads %q, the plain answer is %q", tool, pr.label, got[0], got[1])
 			}
 		}
 	}
-	// The operator's log keeps the real reason.
-	if !strings.Contains(logs.String(), "Honeytoken access detected") || !strings.Contains(logs.String(), "denied read access") {
-		t.Errorf("operator log lacks the real detail: %q", logs.String())
+	// The operator's log keeps the backend's answer. Since RGT-555 the server
+	// itself no longer says "Honeytoken access detected" to any client (the
+	// audit row HONEYTOKEN_TRIGGERED is where the operator sees the decoy), so
+	// the log carries the same denial text a real denial has.
+	if !strings.Contains(logs.String(), "denied read access") || strings.Contains(logs.String(), "Honeytoken access detected") {
+		t.Errorf("operator log: %q", logs.String())
+	}
+	var trips int
+	rows, err := st.GetAuditLog(context.Background(), 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Action == "HONEYTOKEN_TRIGGERED" {
+			trips++
+		}
+	}
+	if trips != 4 { // two decoys, two tools
+		t.Errorf("HONEYTOKEN_TRIGGERED rows = %d, want 4", trips)
 	}
 }

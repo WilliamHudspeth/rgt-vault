@@ -326,7 +326,7 @@ func TestFreezeHoneytokenStillTrips(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("HONEYTOKEN_TRIGGERED rows while frozen: %+v", rows)
 	}
-	want := []string{`"agent": "alice", "namespace": "prod", "purpose": "exfil"`, `"purpose": "p2"`, `"agent": "system", "namespace": "prod", "purpose": "fingerprint"`}
+	want := []string{`"agent": "alice", "namespace": "prod", "purpose": "exfil"`, `"purpose": "p2"`, `"agent": "alice", "namespace": "prod", "purpose": "fingerprint"`}
 	for i, r := range rows {
 		if r.secret != "decoy" || !strings.Contains(r.details, `"severity": "critical"`) || !strings.Contains(r.details, want[i]) {
 			t.Errorf("row %d: %+v", i, r)

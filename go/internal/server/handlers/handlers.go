@@ -163,6 +163,8 @@ func (h *Handlers) AuditHTTP(next http.Handler) http.Handler {
 		// Pin the caller for the approval broker: a request made with this
 		// token can never be approved with it (separation of duties).
 		ctx := approval.WithRequester(r.Context(), approval.Identity{TokenID: p.TokenID, Agent: p.Agent})
+		// No remote caller may tell a honeytoken from a missing name (RGT-555).
+		ctx = vault.WithDecoysHidden(ctx)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -450,6 +452,7 @@ func (h *Handlers) SetSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	ns := deref(req.Namespace, vault.DefaultNamespace)
 	p, _ := PrincipalFromContext(r.Context())
+	reqCtx := r.Context()
 	if h.gated[approval.OpSet] {
 		// The operator approves with a TOTP code when the secret already
 		// requires 2FA or this version asks for it.
@@ -460,12 +463,13 @@ func (h *Handlers) SetSecret(w http.ResponseWriter, r *http.Request) {
 		} else if cur {
 			need2FA = true
 		}
-		if !h.gate(w, r, approval.OpSet, agent, ns, *req.Name, deref(req.Purpose, ""), need2FA, deref(req.Purpose, ""), "write") {
+		var ok bool
+		if reqCtx, ok = h.gate(w, r, approval.OpSet, agent, ns, *req.Name, deref(req.Purpose, ""), need2FA, deref(req.Purpose, ""), "write"); !ok {
 			return
 		}
 	}
 	value := []byte(*req.Value)
-	err := h.Vault.SetSecret(r.Context(), vault.SetSecretRequest{
+	err := h.Vault.SetSecret(reqCtx, vault.SetSecretRequest{
 		Name:       *req.Name,
 		Namespace:  ns,
 		Agent:      agent,
@@ -482,7 +486,9 @@ func (h *Handlers) SetSecret(w http.ResponseWriter, r *http.Request) {
 		value[i] = 0
 	}
 	if err != nil {
-		h.fail(w, r, err)
+		h.fail(w, r, maskHoneytoken(err, func() error {
+			return vault.WriteDenied(agent, *req.Name, ns, deref(req.Purpose, ""))
+		}))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "namespace": ns, "name": *req.Name})
@@ -592,7 +598,7 @@ func (h *Handlers) LeaseSecret(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		h.fail(w, r, err)
+		h.fail(w, r, maskHoneytoken(err, func() error { return vault.ReadDenied(agent, name, namespace, purpose) }))
 		return
 	}
 	if notUTF8 {
@@ -668,13 +674,30 @@ func (h *Handlers) GetSecret(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if d := h.Vault.Policy().Evaluate(p.Agent, namespace, purpose, "read"); !d.Allowed {
-			h.AuditDenied(r, p, "policy denies fingerprint of "+namespace+"/"+name)
+			// ONE vault call: one honeytoken lookup and one audit row, which
+			// is HONEYTOKEN_TRIGGERED (and the alert) for a decoy and the
+			// AUTHZ_DENIED row for any other name. A decoy probed from a
+			// namespace the agent may not read still trips the wire
+			// (RGT-548), at the cost of a plain denial, with the same 404.
+			details := "token=" + p.TokenID + " ip=" + ClientIP(r) + " " + r.Method + " " + AuditPath(r) +
+				" reason=policy denies fingerprint of " + namespace + "/" + name
+			agentID := sql.NullString{String: p.Agent, Valid: p.Agent != ""}
+			if _, err := h.Vault.AuditUnlessHoneytoken(r.Context(), namespace, name, p.Agent, "fingerprint",
+				EventAuthzDenied, sql.NullString{}, details, agentID); err != nil {
+				logging.For("audit").Error("writing the fingerprint denial audit row failed", slog.String("error", LogSafe(err.Error())))
+			}
 			writeError(w, r, errSecretNotFound)
 			return
 		}
 	}
-	fp, err := h.Vault.Fingerprint(r.Context(), namespace, name, int64(version))
-	if errors.Is(err, vault.ErrNotFound) {
+	fpAgent := p.Agent
+	if fpAgent == "" {
+		fpAgent = vault.SystemAgent // legacy shared token: no caller identity
+	}
+	fp, err := h.Vault.FingerprintAs(r.Context(), fpAgent, namespace, name, int64(version))
+	if errors.Is(err, vault.ErrNotFound) || errors.Is(err, vault.ErrHoneytoken) {
+		// A decoy answers like a missing or refused secret (RGT-548/555);
+		// the vault has already written HONEYTOKEN_TRIGGERED.
 		writeError(w, r, errSecretNotFound)
 		return
 	}
@@ -757,7 +780,9 @@ func (h *Handlers) UseSecret(w http.ResponseWriter, r *http.Request) {
 		return aerr
 	})
 	if err != nil {
-		h.fail(w, r, err)
+		h.fail(w, r, maskHoneytoken(err, func() error {
+			return vault.ReadDenied(agent, name, namespace, deref(req.Purpose, ""))
+		}))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": *req.Action, "result": result})
@@ -778,18 +803,20 @@ func (h *Handlers) RevokeSecret(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	reqCtx := r.Context()
 	if h.gated[approval.OpRevoke] {
 		cur, err := h.Vault.Requires2FA(r.Context(), namespace, name)
 		if err != nil {
 			h.fail(w, r, err)
 			return
 		}
-		if !h.gate(w, r, approval.OpRevoke, agent, namespace, name, "", cur, "*", "revoke") {
+		var ok bool
+		if reqCtx, ok = h.gate(w, r, approval.OpRevoke, agent, namespace, name, "", cur, "*", "revoke"); !ok {
 			return
 		}
 	}
-	if err := h.Vault.RevokeSecret(r.Context(), namespace, name, agent); err != nil {
-		h.fail(w, r, err)
+	if err := h.Vault.RevokeSecret(reqCtx, namespace, name, agent); err != nil {
+		h.fail(w, r, maskHoneytoken(err, vault.RevokeDenied))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "namespace": namespace, "name": name})
@@ -826,7 +853,7 @@ func (h *Handlers) Rotate(w http.ResponseWriter, r *http.Request) {
 		// Rotation is operator-only; the approver must be a DIFFERENT
 		// operator token. 2FA applies when a TOTP verifier is configured.
 		need2FA := h.Broker != nil && h.Broker.HasTOTP()
-		if !h.gate(w, r, approval.OpRotate, agent, "_admin", *req.Target, "rotate_"+*req.Target, need2FA, "", "") {
+		if _, ok := h.gate(w, r, approval.OpRotate, agent, "_admin", *req.Target, "rotate_"+*req.Target, need2FA, "", ""); !ok {
 			return
 		}
 	}
@@ -1052,7 +1079,7 @@ func (h *Handlers) ListRequests(w http.ResponseWriter, r *http.Request) {
 	pending := h.Broker.List()
 	out := make([]map[string]any, 0, len(pending))
 	for _, p := range pending {
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"request_id":  p.RequestID,
 			"agent":       p.Agent,
 			"namespace":   p.Namespace,
@@ -1062,7 +1089,19 @@ func (h *Handlers) ListRequests(w http.ResponseWriter, r *http.Request) {
 			"require_2fa": p.Require2FA,
 			// Python: time.time() float seconds.
 			"created_at": float64(p.CreatedAt.UnixNano()) / 1e9,
-		})
+		}
+		// For the operator only (this route is operator-scoped): the entry
+		// names a honeytoken. The agent's answers and the queue shape are
+		// identical to those for any other name (RGT-548).
+		// When the lookup fails the entry says so ("decoy_unknown"): never
+		// listed as an ordinary name.
+		if hit, err := h.Vault.IsHoneytoken(r.Context(), p.Namespace, p.SecretName); err != nil {
+			logging.For("approval").Warn("honeytoken lookup for the request list failed", slog.String("error", LogSafe(err.Error())))
+			entry["decoy_unknown"] = true
+		} else if hit {
+			entry["decoy"] = true
+		}
+		out = append(out, entry)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"requests": out})
 }

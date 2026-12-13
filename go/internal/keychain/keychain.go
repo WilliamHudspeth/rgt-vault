@@ -61,6 +61,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -183,6 +184,43 @@ func (m *Manager) Initialize(master []byte, vaultID string, epoch int64, params 
 		return nil, fmt.Errorf("keychain: create directory: %w", err)
 	}
 	if err := writeWrapped(m.path, dek, master, vaultID, epoch, params); err != nil {
+		Wipe(dek)
+		return nil, err
+	}
+	out := clone(dek)
+	m.setDEKLocked(dek)
+	return out, nil
+}
+
+// ErrKeychainExists is returned by Create when keychain.json already exists:
+// another process (or an earlier open) created it first. The caller loads
+// that keychain instead of replacing it (RGT-549).
+var ErrKeychainExists = errors.New("keychain: keychain.json already exists")
+
+// Create is Initialize for a NEW vault: it generates a fresh DEK and writes
+// keychain.json exclusively, so it can never replace a keychain that already
+// exists. If the file is there, it returns ErrKeychainExists and writes
+// nothing; the caller then Loads the existing keychain. This is what makes
+// two processes opening the same new vault at the same moment safe: exactly
+// one keychain wins, the other adopts it, and neither encrypts under a DEK
+// that is later overwritten (RGT-549).
+//
+// The file appears atomically with its full content (written to a temp file,
+// then hard-linked into place, which fails if the target exists), so a
+// concurrent reader never sees a torn keychain. It returns a copy of the
+// DEK; the caller owns the copy and should Wipe it.
+func (m *Manager) Create(master []byte, vaultID string, epoch int64, params kdf.Params) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	dek := make([]byte, DEKSize)
+	if _, err := io.ReadFull(randReader, dek); err != nil {
+		return nil, fmt.Errorf("keychain: read random: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(m.path), dirMode); err != nil {
+		Wipe(dek)
+		return nil, fmt.Errorf("keychain: create directory: %w", err)
+	}
+	if err := writeWrappedNew(m.path, dek, master, vaultID, epoch, params); err != nil {
 		Wipe(dek)
 		return nil, err
 	}
@@ -366,15 +404,32 @@ func unwrap(wrapped, master, salt []byte, vaultID string, epoch int64, params kd
 }
 
 func writeWrapped(path string, dek, master []byte, vaultID string, epoch int64, params kdf.Params) error {
-	salt := make([]byte, SaltSize)
-	if _, err := io.ReadFull(randReader, salt); err != nil {
-		return fmt.Errorf("keychain: read random: %w", err)
-	}
-	wrapped, err := wrap(dek, master, salt, vaultID, epoch, params)
+	data, err := wrappedFile(dek, master, vaultID, epoch, params)
 	if err != nil {
 		return err
 	}
-	data, err := marshalFile(fileV1{
+	return atomicWrite(path, data)
+}
+
+// writeWrappedNew is writeWrapped that refuses to replace an existing file.
+func writeWrappedNew(path string, dek, master []byte, vaultID string, epoch int64, params kdf.Params) error {
+	data, err := wrappedFile(dek, master, vaultID, epoch, params)
+	if err != nil {
+		return err
+	}
+	return atomicWriteNew(path, data)
+}
+
+func wrappedFile(dek, master []byte, vaultID string, epoch int64, params kdf.Params) ([]byte, error) {
+	salt := make([]byte, SaltSize)
+	if _, err := io.ReadFull(randReader, salt); err != nil {
+		return nil, fmt.Errorf("keychain: read random: %w", err)
+	}
+	wrapped, err := wrap(dek, master, salt, vaultID, epoch, params)
+	if err != nil {
+		return nil, err
+	}
+	return marshalFile(fileV1{
 		Version:           SchemaVersion,
 		KDF:               KDFName,
 		Argon2Salt:        base64.StdEncoding.EncodeToString(salt),
@@ -385,10 +440,6 @@ func writeWrapped(path string, dek, master []byte, vaultID string, epoch int64, 
 		CreatedAt:         pyISOTime(nowFunc()),
 		KeyEpoch:          epoch,
 	})
-	if err != nil {
-		return err
-	}
-	return atomicWrite(path, data)
 }
 
 // marshalFile reproduces json.dump(data, f, indent=2): two-space indent,
@@ -489,38 +540,90 @@ func readFile(path string) ([]byte, error) {
 // atomicWrite writes data to a 0600 temp file in path's directory, fsyncs
 // it, and renames it over path, so a crash leaves either the old or the new
 // keychain, never a torn one.
-func atomicWrite(path string, data []byte) (err error) {
+func atomicWrite(path string, data []byte) error {
+	tmpName, err := writeTemp(path, data)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("keychain: replace keychain file: %w", err)
+	}
+	syncDir(filepath.Dir(path))
+	return nil
+}
+
+// linkFile is os.Link; a seam for the test of the no-hard-link fallback.
+var linkFile = os.Link
+
+// atomicWriteNew is atomicWrite that fails with ErrKeychainExists instead of
+// replacing path. The complete, fsynced temp file is hard-linked to path
+// (link(2) fails with EEXIST if path exists, atomically), so path is never
+// visible half-written.
+//
+// On a filesystem without hard links (FAT, some network filesystems) the
+// same temp file is renamed onto path instead, after checking that path is
+// absent. The file still appears complete or not at all, but that check and
+// the rename are not one atomic step: the fallback is safe only while no one
+// else can create path in between, which the vault guarantees by holding its
+// per-vault init lock around Create. A crash mid-way leaves, at worst, a
+// stray temp file next to an absent keychain.json, never a torn keychain.json.
+func atomicWriteNew(path string, data []byte) error {
+	tmpName, err := writeTemp(path, data)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmpName) }()
+	err = linkFile(tmpName, path)
+	switch {
+	case err == nil:
+		syncDir(filepath.Dir(path))
+		return nil
+	case errors.Is(err, fs.ErrExist):
+		return fmt.Errorf("%w: %s", ErrKeychainExists, path)
+	}
+	if _, lerr := os.Lstat(path); lerr == nil {
+		return fmt.Errorf("%w: %s", ErrKeychainExists, path)
+	} else if !errors.Is(lerr, fs.ErrNotExist) {
+		return fmt.Errorf("keychain: check keychain file: %w (link: %v)", lerr, err)
+	}
+	if rerr := os.Rename(tmpName, path); rerr != nil {
+		return fmt.Errorf("keychain: create keychain file: %w (link: %v)", rerr, err)
+	}
+	syncDir(filepath.Dir(path))
+	return nil
+}
+
+// writeTemp writes data to a fsynced 0600 temp file next to path and returns
+// its name.
+func writeTemp(path string, data []byte) (name string, err error) {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
-		return fmt.Errorf("keychain: create temp file: %w", err)
+		return "", fmt.Errorf("keychain: create temp file: %w", err)
 	}
-	tmpName := tmp.Name()
+	name = tmp.Name()
 	defer func() {
 		if err != nil {
 			_ = tmp.Close()
-			_ = os.Remove(tmpName)
+			_ = os.Remove(name)
 		}
 	}()
 	if runtime.GOOS != "windows" { // CreateTemp is already 0600; be explicit.
 		if err = tmp.Chmod(fileMode); err != nil {
-			return fmt.Errorf("keychain: chmod temp file: %w", err)
+			return "", fmt.Errorf("keychain: chmod temp file: %w", err)
 		}
 	}
 	if _, err = tmp.Write(data); err != nil {
-		return fmt.Errorf("keychain: write temp file: %w", err)
+		return "", fmt.Errorf("keychain: write temp file: %w", err)
 	}
 	if err = tmp.Sync(); err != nil {
-		return fmt.Errorf("keychain: sync temp file: %w", err)
+		return "", fmt.Errorf("keychain: sync temp file: %w", err)
 	}
 	if err = tmp.Close(); err != nil {
-		return fmt.Errorf("keychain: close temp file: %w", err)
+		return "", fmt.Errorf("keychain: close temp file: %w", err)
 	}
-	if err = os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("keychain: replace keychain file: %w", err)
-	}
-	syncDir(dir)
-	return nil
+	return name, nil
 }
 
 // syncDir fsyncs a directory so the rename is durable. Best effort: not
