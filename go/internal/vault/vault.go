@@ -250,6 +250,26 @@ func (v *Vault) load(ctx context.Context) error {
 	switch {
 	case statErr == nil:
 	case errors.Is(statErr, fs.ErrNotExist):
+		// RGT-549: two processes can both see "no keychain.json" for the same
+		// new vault. Everything that decides what a missing keychain means
+		// (a rotation to recover, secrets that would be orphaned, a vault to
+		// create) is decided only while holding a per-vault lock and after
+		// looking again: the winner writes keychain.json (fsynced, complete)
+		// before it releases the lock, and so before anyone can write a
+		// secret, so a loser that gets the lock finds the keychain and takes
+		// the normal Load path. Deciding "missing, but the vault holds
+		// secrets" before the lock made a legitimate loser fail when the
+		// winner had meanwhile created the keychain AND stored a secret.
+		unlock, err := secfile.Lock(v.keychainPath + ".init.lock")
+		if err != nil {
+			return fmt.Errorf("vault: lock new-vault creation: %w", err)
+		}
+		defer unlock()
+		if _, err := os.Stat(v.keychainPath); err == nil {
+			break // the winner's keychain: load it
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("vault: stat keychain: %w", err)
+		}
 		if _, err := os.Stat(v.keychainPath + ".new"); err == nil {
 			break // a rotation died mid-rename: recover below
 		}
@@ -263,21 +283,6 @@ func (v *Vault) load(ctx context.Context) error {
 					"(creating a new key would make them permanently unreadable)", v.keychainPath, n)
 		}
 		fresh = true
-		// RGT-549: two processes can both get here for the same new vault.
-		// Serialise the whole fresh path (bootstrap of the master secret,
-		// DEK creation, keychain.json) on a per-vault lock, then look again:
-		// the loser finds the winner's keychain and takes the normal Load
-		// path with it.
-		unlock, err := secfile.Lock(v.keychainPath + ".init.lock")
-		if err != nil {
-			return fmt.Errorf("vault: lock new-vault creation: %w", err)
-		}
-		defer unlock()
-		if _, err := os.Stat(v.keychainPath); err == nil {
-			fresh = false
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("vault: stat keychain: %w", err)
-		}
 	default:
 		return fmt.Errorf("vault: stat keychain: %w", statErr)
 	}

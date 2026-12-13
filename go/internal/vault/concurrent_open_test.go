@@ -156,3 +156,123 @@ func TestConcurrentOpenHelper(t *testing.T) {
 	}
 	os.Exit(0)
 }
+
+// --- kill -9 of the opener that holds the init lock --------------------------
+
+const (
+	envKillDir   = "RGT_TEST_KILL_DIR"
+	envKillPoint = "RGT_TEST_KILL_POINT" // "bootstrap": before keychain.json exists; "created": right after it was written
+)
+
+// stallProvider has a fixed master secret and parks the opener at a chosen
+// point of the fresh-vault path, writing a marker file first so the test can
+// kill it there.
+type stallProvider struct {
+	key    []byte
+	dir    string
+	point  string
+	marker string
+}
+
+func (p *stallProvider) GetMasterSecret() ([]byte, error) { return append([]byte(nil), p.key...), nil }
+
+func (p *stallProvider) stall(at string) {
+	if p.point != at {
+		return
+	}
+	_ = os.WriteFile(p.marker, []byte(at), 0o600)
+	select {} // until SIGKILL
+}
+
+func (p *stallProvider) BootstrapMasterSecret() error { p.stall("bootstrap"); return nil }
+
+func (p *stallProvider) PreviousMasterSecret() ([]byte, error) { return nil, os.ErrNotExist }
+func (p *stallProvider) ConfirmMasterSecret(string, []byte) error {
+	p.stall("created") // keychain.json is on disk, the init lock is still held
+	return nil
+}
+func (p *stallProvider) RecoveryHint() string { return "" }
+
+// TestConcurrentOpenKillHelper is the child of TestConcurrentFirstOpenKill9.
+func TestConcurrentOpenKillHelper(t *testing.T) {
+	dir := os.Getenv(envKillDir)
+	if dir == "" {
+		t.Skip("helper process only")
+	}
+	p := &stallProvider{key: bytes.Repeat([]byte{0x7c}, 32), dir: dir, point: os.Getenv(envKillPoint),
+		marker: filepath.Join(dir, "stalled")}
+	_, err := Open(context.Background(), Config{DBPath: filepath.Join(dir, "vault.db"), Provider: p,
+		PolicyYAML: allowAllPolicy, KDFParams: testParams, RateLimit: 1_000_000})
+	fmt.Fprintln(os.Stderr, "open returned:", err)
+	os.Exit(3) // it must be killed while parked
+}
+
+// A first opener killed with SIGKILL while it holds the init lock, before or
+// right after it wrote keychain.json, must neither wedge nor corrupt the
+// vault: the lock dies with the process, and the openers that were waiting
+// on it create (or load) the keychain and lose no secret.
+func TestConcurrentFirstOpenKill9(t *testing.T) {
+	const n = 5
+	key := bytes.Repeat([]byte{0x7c}, 32)
+	for _, point := range []string{"bootstrap", "created"} {
+		t.Run(point, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "v")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestConcurrentOpenKillHelper$", "-test.count=1")
+			cmd.Env = append(os.Environ(), envKillDir+"="+dir, envKillPoint+"="+point)
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waited := make(chan struct{})
+			go func() { _ = cmd.Wait(); close(waited) }()
+			deadline := time.Now().Add(30 * time.Second)
+			for {
+				if _, err := os.Stat(filepath.Join(dir, "stalled")); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					_ = cmd.Process.Kill()
+					t.Fatal("the child never reached the stall point")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			_, kcErr := os.Stat(filepath.Join(dir, "keychain.json"))
+			if (point == "created") != (kcErr == nil) {
+				_ = cmd.Process.Kill()
+				t.Fatalf("keychain.json present = %v at stall point %q", kcErr == nil, point)
+			}
+
+			var wg sync.WaitGroup
+			errs := make([]error, n)
+			for i := 0; i < n; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					v, err := Open(context.Background(), Config{DBPath: filepath.Join(dir, "vault.db"),
+						Provider: providerstest.NewMemoryFixed(key), PolicyYAML: allowAllPolicy, KDFParams: testParams, RateLimit: 1_000_000})
+					if err != nil {
+						errs[i] = err
+						return
+					}
+					defer func() { _ = v.Close() }()
+					errs[i] = v.SetSecret(context.Background(), SetSecretRequest{
+						Name: concurrentName(i), Namespace: "ns", Agent: SystemAgent, Value: []byte(concurrentValue(i))})
+				}(i)
+			}
+			time.Sleep(300 * time.Millisecond) // the openers are parked behind the child's lock
+			if err := cmd.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			<-waited
+			wg.Wait()
+			for i, err := range errs {
+				if err != nil {
+					t.Fatalf("opener %d after kill -9 at %q: %v", i, point, err)
+				}
+			}
+			assertAllReadable(t, dir, key, n)
+		})
+	}
+}
