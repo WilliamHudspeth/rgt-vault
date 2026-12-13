@@ -87,6 +87,28 @@ for gu in rgt-vault-go.service rgt-vault-go-file.service; do
     done
 done
 
+# The `serve` gate must not be dodged by how ExecStart is spelled: root flags
+# before `serve`, a quoted program name or an absolute path still make it a
+# serve unit, so the checks above and APP_ENV=production still apply.
+for gu in rgt-vault-go.service rgt-vault-go-file.service; do
+    for variant in 'rgt-vault --provider file serve' '"rgt-vault" serve' '"/opt/rgt-vault/bin/rgt-vault" serve' "'rgt-vault' --log-level debug serve"; do
+        for drop in '/^UMask=/d' '/^Environment=APP_ENV=production/d'; do
+            sed -E "s#^ExecStart=/opt/rgt-vault/bin/rgt-vault serve#ExecStart=$variant#; $drop" "$here/../deploy/$gu" > "$tmp/v.service"
+            want=UMask
+            [[ "$drop" == *APP_ENV* ]] && want=APP_ENV=production
+            if grep -q "^ExecStart=$variant" "$tmp/v.service" && err="$("$lint" "$tmp/v.service" 2>&1 >/dev/null)"; then
+                echo "FAIL: $gu with ExecStart '$variant' and '$drop' was accepted" >&2
+                bad=$((bad + 1))
+            elif [[ "$err" != *"$want"* ]]; then
+                echo "FAIL: $gu with ExecStart '$variant' and '$drop' rejected for the wrong reason: $err" >&2
+                bad=$((bad + 1))
+            else
+                echo "ok: $gu '$variant' ($want) rejected"
+            fi
+        done
+    done
+done
+
 # A log directory must be 0750 or stricter (RGT-512), in both Go units.
 for gu in rgt-vault-go.service rgt-vault-go-file.service; do
     for expr in 's/^LogsDirectoryMode=.*/LogsDirectoryMode=0755/' 's/^LogsDirectoryMode=.*/LogsDirectoryMode=0770/' '/^LogsDirectoryMode=/d'; do

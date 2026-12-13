@@ -17,6 +17,9 @@ func TestRequestCarriesUseActionAndDestination(t *testing.T) {
 	if r := NewRequest("a", "ns", "k", "p"); r.UseAction != "" || r.Destination != "" {
 		t.Fatalf("a plain request has no action or destination: %+v", r)
 	}
+	if got := NewRequest("a", "ns", "k", "p", WithDestination(DestinationUnknown)).Destination; got != DestinationUnknown {
+		t.Errorf("the unknown marker became %q", got)
+	}
 	for _, ok := range []string{"api.example.com:443", "[2606:4700:4700::1111]:8443", "10.0.0.1:80", "xn--bcher-kva.example:443"} {
 		if got := NewRequest("a", "ns", "k", "p", WithDestination(ok)).Destination; got != ok {
 			t.Errorf("%q became %q", ok, got)

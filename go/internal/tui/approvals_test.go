@@ -610,6 +610,12 @@ func TestRequestsView_ShowsActionAndDestination(t *testing.T) {
 		t.Errorf("2FA view:\n%s", v)
 	}
 
+	reqs[0].Destination = "<unknown>"
+	m = loadedModel(t, &fakeApprover{reqs: reqs})
+	if v := m.View(); !strings.Contains(v, "runs http_get_with_auth -> <unknown> (destination not reported)") {
+		t.Errorf("unknown destination:\n%s", v)
+	}
+
 	// A plain lease: no destination text at all.
 	m = loadedModel(t, &fakeApprover{reqs: twoRequests()})
 	if v := m.View(); strings.Contains(v, "runs ") || strings.Contains(v, "->") {

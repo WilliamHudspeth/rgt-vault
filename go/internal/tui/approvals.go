@@ -268,6 +268,8 @@ func destinationLine(r PendingRequest) string {
 	case "":
 	case approval.DestinationInvalid:
 		out += " -> <invalid> (the action will be refused)"
+	case approval.DestinationUnknown:
+		out += " -> <unknown> (destination not reported)"
 	default:
 		out += " -> " + safeText(r.Destination, 270)
 	}

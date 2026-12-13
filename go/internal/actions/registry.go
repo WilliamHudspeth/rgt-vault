@@ -25,6 +25,11 @@ type Spec struct {
 	// An error means Fn would refuse the request. nil: the action sends
 	// nothing (echo).
 	Destination func(params map[string]any) (*url.URL, error)
+	// NoDestination states that the action sends the secret nowhere (echo).
+	// An action with neither this nor Destination is shown to the operator
+	// as destination "<unknown>", so a new action can never silently show
+	// nothing (RGT-543 review).
+	NoDestination bool
 }
 
 // ValidateParams mirrors ActionSpec.validate_params: params must be present
@@ -182,6 +187,10 @@ func (r *Registry) Execute(ctx context.Context, name string, secret []byte, para
 // whose URL cannot be used: the action will be refused.
 const DestinationInvalid = "<invalid>"
 
+// DestinationUnknown is what ApprovalDestination returns for an action that
+// neither reports a destination nor says it sends nothing.
+const DestinationUnknown = "<unknown>"
+
 // ApprovalDestination returns what an operator is shown before approving a
 // use of a secret with action name (RGT-543): the validated host:port the
 // secret would be sent to (never the path, the query or the scheme), "" for
@@ -191,8 +200,13 @@ const DestinationInvalid = "<invalid>"
 // caller sent, before anything is leased.
 func (r *Registry) ApprovalDestination(name string, params map[string]any) string {
 	spec, err := r.Get(name)
-	if err != nil || spec.Destination == nil {
+	switch {
+	case err != nil: // an unknown action is refused before anything is parked
 		return ""
+	case spec.Destination == nil && spec.NoDestination:
+		return ""
+	case spec.Destination == nil:
+		return DestinationUnknown
 	}
 	u, err := spec.Destination(params)
 	if err != nil || u == nil {

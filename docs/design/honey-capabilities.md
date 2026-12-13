@@ -82,9 +82,11 @@ An attacker can send probes at will, so every output of the trap is bounded.
   clipped name still says which trap fired
   (`TestHoneyRowAndAlertNameTheMatchedTrap`).
 
-  The ordinary `CAPABILITY_DENIED` row written afterwards still echoes the
-  requested name in full. That is existing behaviour for every name,
-  bounded only by the request body limit.
+  The ordinary `CAPABILITY_DENIED` row written afterwards (and the
+  `HOOK_CAPABILITY` row) clips the requested name and the agent the same
+  way (RGT-520, `TestDeniedRowClipsAnyLongName`). Before, it echoed the
+  name in full for every unregistered name, so 2,000 padded probes grew the
+  audit database to 410 MB.
 
 ## Never grantable
 

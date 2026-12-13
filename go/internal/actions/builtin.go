@@ -188,7 +188,8 @@ func RegisterBuiltins(r *Registry, cfg Config) error {
 			Destination:  b.destPost,
 		},
 		{
-			Name: "echo",
+			Name:          "echo",
+			NoDestination: true,
 			Description: "Diagnostic. Returns a fixed object confirming the lease " +
 				"worked; the secret is NEVER included in the response.",
 			ParamsSchema: []string{"message"},

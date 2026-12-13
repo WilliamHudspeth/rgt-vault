@@ -79,6 +79,10 @@ func WithAction(a string) RequestOption { return func(r *Request) { r.Action = a
 // the action will be refused rather than shown agent-chosen text.
 const DestinationInvalid = "<invalid>"
 
+// DestinationUnknown stands for an action that does not say where it sends
+// the secret: the operator is told so rather than shown nothing.
+const DestinationUnknown = "<unknown>"
+
 // WithUseAction sets the name of the action the secret is used with. Only a
 // plain action name (letters, digits, '_', '-', '.', at most 64) is kept; any
 // other text becomes DestinationInvalid.
@@ -98,7 +102,7 @@ func WithUseAction(name string) RequestOption {
 // and an over-long string can never reach an operator's screen.
 func WithDestination(dest string) RequestOption {
 	return func(r *Request) {
-		if dest != "" && dest != DestinationInvalid && !plainToken(dest, 261, true) {
+		if dest != "" && dest != DestinationInvalid && dest != DestinationUnknown && !plainToken(dest, 261, true) {
 			dest = DestinationInvalid
 		}
 		r.Destination = dest

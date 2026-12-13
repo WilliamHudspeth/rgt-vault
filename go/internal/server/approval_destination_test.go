@@ -7,11 +7,14 @@ package server
 // look the same to the agent.
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
 )
 
 // parkAndList sends a request that the broker will park, waits for it to
@@ -96,6 +99,21 @@ func TestApprovalRequestCarriesActionAndDestination(t *testing.T) {
 				t.Errorf("the entry carries agent-chosen URL text: %s", s)
 			}
 		})
+	}
+}
+
+// An action that reports no destination and does not say it sends nothing is
+// shown as "<unknown>": a new action can never silently show nothing.
+func TestApprovalRequestOfAnUnreportedActionIsUnknown(t *testing.T) {
+	e := newEnv(t, envOpts{policy: honeyPolicy, approval: true, operator: true, approvalTTL: 5})
+	if err := e.stack.Actions.Register(actions.Spec{Name: "newaction", ParamsSchema: []string{"x"},
+		Fn: func(context.Context, []byte, map[string]any) (map[string]any, error) { return map[string]any{}, nil }}); err != nil {
+		t.Fatal(err)
+	}
+	entry := e.parkAndList(t, "POST", "/v1/secrets/open/k/use", e.agentTok,
+		map[string]any{"action": "newaction", "agent": "bot", "purpose": "p", "params": map[string]any{}})
+	if entry["use_action"] != "newaction" || entry["destination"] != "<unknown>" {
+		t.Fatalf("entry: %v", entry)
 	}
 }
 

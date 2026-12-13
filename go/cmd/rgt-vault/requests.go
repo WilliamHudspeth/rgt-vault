@@ -162,6 +162,8 @@ func (c *cli) onlyPending(verb string, stderr io.Writer) (pendingRequest, error)
 	case "":
 	case approval.DestinationInvalid:
 		fmt.Fprintln(stderr, "  destination:  <invalid> (the URL cannot be used: the action will be refused)")
+	case approval.DestinationUnknown:
+		fmt.Fprintln(stderr, "  destination:  <unknown> (this action does not report where it sends the secret; treat it with suspicion)")
 	default:
 		fmt.Fprintf(stderr, "  destination:  %s (host and port only; the path and query are not shown)\n", safeText(r.Destination, maxDestCol))
 	}

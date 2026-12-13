@@ -1,6 +1,9 @@
 package actions
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 // RGT-543: ApprovalDestination is the validated host:port, computed with the
 // action's own URL validation, before anything is leased.
@@ -32,6 +35,21 @@ func TestApprovalDestination(t *testing.T) {
 		if got := reg.ApprovalDestination(tc.action, tc.params); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
+	}
+	// An action that neither reports a destination nor says it sends nothing
+	// is "<unknown>", never silently nothing.
+	fn := func(context.Context, []byte, map[string]any) (map[string]any, error) { return nil, nil }
+	if err := reg.Register(Spec{Name: "newaction", Fn: fn}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(Spec{Name: "quiet", Fn: fn, NoDestination: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := reg.ApprovalDestination("newaction", nil); got != DestinationUnknown {
+		t.Errorf("an action without Destination or NoDestination: %q, want %q", got, DestinationUnknown)
+	}
+	if got := reg.ApprovalDestination("quiet", nil); got != "" {
+		t.Errorf("NoDestination action: %q", got)
 	}
 	// The same refusal as the action's: without AllowInsecureHTTP, http:// is
 	// not a destination.

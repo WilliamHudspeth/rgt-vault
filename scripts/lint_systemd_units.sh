@@ -76,6 +76,35 @@ assigned_empty() {
     '
 }
 
+# runs_serve EXECSTARTS: succeeds when some ExecStart line runs `rgt-vault ...
+# serve`: the program's basename (quotes and directory stripped) is rgt-vault
+# and a LATER word is `serve`, so root flags before it (`rgt-vault --provider
+# file serve`), a quoted program name and an absolute path all count. (A unit
+# that renames the binary is not recognised: name the program rgt-vault.)
+runs_serve() {
+    local line word first rest
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        first=1
+        rest=0
+        for word in $line; do
+            word="${word//\"/}"
+            word="${word//\'/}"
+            if [ "$first" = 1 ]; then
+                first=0
+                word="${word##*/}"
+                word="${word#[@+!:-]}"
+                [ "$word" = rgt-vault ] && rest=1
+                continue
+            fi
+            if [ "$rest" = 1 ] && [ "$word" = serve ]; then
+                return 0
+            fi
+        done
+    done <<<"$1"
+    return 1
+}
+
 # Effective value of a single-valued directive: the last assignment ("" when absent).
 value() { values "$@" | tail -n 1; }
 
@@ -148,7 +177,7 @@ static_check() {
 
     # The Go daemon runs in production mode (RGT-427): a unit that starts
     # `rgt-vault serve` must set APP_ENV=production.
-    if grep -qE '(^|[/[:space:]])rgt-vault[[:space:]]+serve([[:space:]]|$)' <<<"$execs"; then
+    if runs_serve "$execs"; then
         if ! values Service Environment "$f" | grep -qE '(^|[[:space:]"])APP_ENV=production("|[[:space:]]|$)'; then
             fail "$f" "[Service] a unit running 'rgt-vault serve' must set Environment=APP_ENV=production"
         fi
@@ -157,7 +186,7 @@ static_check() {
     # The Go daemon's state is private to its user (RGT-427, RGT-513): files it
     # creates are 0600/0700, the state directory is 0700 and the process holds
     # no capability at all. A unit running `rgt-vault serve` must say so.
-    if grep -qE '(^|[/[:space:]])rgt-vault[[:space:]]+serve([[:space:]]|$)' <<<"$execs"; then
+    if runs_serve "$execs"; then
         require_value "$f" Service UMask '0?077'
         require_value "$f" Service StateDirectoryMode '0?700'
         if ! assigned_empty Service CapabilityBoundingSet "$f"; then

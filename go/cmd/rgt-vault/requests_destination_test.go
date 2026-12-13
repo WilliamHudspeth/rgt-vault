@@ -51,6 +51,8 @@ func TestRequestsLatestPromptShowsDestination(t *testing.T) {
 		{"refused url",
 			`"use_action":"http_get_with_auth","destination":"<invalid>"`,
 			[]string{"  runs:         http_get_with_auth\n", "  destination:  <invalid> (the URL cannot be used: the action will be refused)"}, nil},
+		{"unknown destination", `"use_action":"newaction","destination":"<unknown>"`,
+			[]string{"  runs:         newaction\n", "  destination:  <unknown> (this action does not report where it sends the secret"}, nil},
 		{"non-http action", `"use_action":"echo"`, []string{"  runs:         echo\n"}, []string{"destination:"}},
 		{"plain lease", ``, []string{"  action:       read\n"}, []string{"destination:", "runs:"}},
 		{"hostile text", `"use_action":"a\u001b[2Jb","destination":"x\u001b]0;pwn\u0007.example:1"`, nil, []string{"\x1b", "\x07"}},

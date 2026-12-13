@@ -349,7 +349,8 @@ Approve this request? [y/N]
 ```
 
 `destination: <invalid>` means the URL cannot be used (plain `http://`, credentials in the URL, a host the address
-rules refuse): the action will be refused whatever you answer. An action that sends nothing (`echo`) shows
+rules refuse): the action will be refused whatever you answer. `destination: <unknown>` is an action that does not say where it sends the secret (none of the built-ins):
+treat it with suspicion. An action that sends nothing (`echo`) shows
 `runs:` only, and a plain `lease`, a `set`, a `rotate` and a `revoke` show the action only. In `requests list` the
 destination is an extra tab-separated column (`http_get_with_auth -> api.github.com:443`) before any `DECOY` marker;
 `GET /v1/requests` carries `use_action` and `destination`. The agent sees none of it, and a decoy secret and a missing

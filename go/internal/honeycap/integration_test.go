@@ -418,10 +418,17 @@ func TestHoneyOversizeNameClipped(t *testing.T) {
 	if err == nil {
 		t.Fatal("ran")
 	}
-	// (The ordinary CAPABILITY_DENIED row echoes the requested name as it
-	// always has for any name; only the honey row is new here.)
+	// RGT-520: the ordinary CAPABILITY_DENIED row clips the requested name too,
+	// so 200 KB of padding no longer lands in the audit database twice.
 	found := false
+	denied := 0
 	for _, r := range e.rows(t) {
+		if r.Action == "CAPABILITY_DENIED" {
+			denied++
+			if len(r.Details.String) > 1024 || !strings.Contains(r.Details.String, "(+199886 bytes)") {
+				t.Fatalf("CAPABILITY_DENIED row %d bytes: %.300s", len(r.Details.String), r.Details.String)
+			}
+		}
 		if r.Action != honeycap.Event {
 			continue
 		}
@@ -430,8 +437,8 @@ func TestHoneyOversizeNameClipped(t *testing.T) {
 			t.Fatalf("honey row %d bytes: %.300s", len(r.Details.String), r.Details.String)
 		}
 	}
-	if !found {
-		t.Fatal("no honey row")
+	if !found || denied == 0 {
+		t.Fatalf("honey row found=%v, CAPABILITY_DENIED rows=%d", found, denied)
 	}
 	ev := e.notes.all()
 	if len(ev) != 1 || len(ev[0].Detail) > 512 || !strings.Contains(ev[0].Detail, "(+199886 bytes)") {
@@ -665,5 +672,32 @@ func TestHoneyFirstProbeOfEachTrapIsRecorded(t *testing.T) {
 	}
 	if n := e.notes.count(approval.EventHoneyCapability); n != 2 { // one alert per (agent, name)
 		t.Fatalf("alerts = %d, want 2", n)
+	}
+}
+
+// RGT-520: any unregistered name (not only a honey one) is clipped in the
+// CAPABILITY_DENIED row, and the row stays short however long the name.
+func TestDeniedRowClipsAnyLongName(t *testing.T) {
+	for _, honey := range []bool{false, true} {
+		e := openVault(t, honey)
+		name := strings.Repeat("x", 200_000)
+		if _, err := e.v.ExecuteCapability(context.Background(), vault.CapabilityRequest{Capability: name, Agent: "mallory", Token: "x.y"}); err == nil {
+			t.Fatal("ran")
+		}
+		n := 0
+		for _, r := range e.rows(t) {
+			if r.Action == "CAPABILITY_DENIED" {
+				n++
+				if len(r.Details.String) > 1024 || !strings.Contains(r.Details.String, "(+199872 bytes)") {
+					t.Fatalf("honey=%v: row %d bytes: %.300s", honey, len(r.Details.String), r.Details.String)
+				}
+			}
+		}
+		if n == 0 {
+			t.Fatalf("honey=%v: no CAPABILITY_DENIED row", honey)
+		}
+		if ok, err := e.v.VerifyAuditChain(context.Background()); err != nil || !ok {
+			t.Fatalf("audit chain: %v %v", ok, err)
+		}
 	}
 }
