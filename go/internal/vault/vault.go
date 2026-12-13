@@ -97,6 +97,10 @@ type Config struct {
 	// keychain.json was seen missing, before the init lock is taken: the
 	// moment another process may create the vault (RGT-549 ordering test).
 	testKeychainSeenMissing func(keychainPath string)
+	// testInitLock, also test-only, replaces the blocking acquisition of the
+	// init lock; a test's polling version can show that an opener is really
+	// waiting for a lock another process holds.
+	testInitLock func(path string) (unlock func(), err error)
 	// KDFParams are the Argon2 parameters used when a keychain is created or
 	// re-wrapped. Zero means kdf.DefaultParams() (what Python always writes).
 	// Loading always uses the parameters stored in keychain.json.
@@ -119,6 +123,7 @@ type Vault struct {
 	honeyLimit         *honeyLimiter
 	onHoneytoken       func(ctx context.Context, trip HoneytokenTrip)
 	seenMissingHook    func(keychainPath string) // Config.testKeychainSeenMissing
+	initLock           func(path string) (func(), error)
 	provider           MasterProvider
 	kdfParams          kdf.Params
 	vaultID            string
@@ -223,6 +228,7 @@ func Open(ctx context.Context, cfg Config) (*Vault, error) {
 		honeyLimit:         newHoneyLimiter(),
 		onHoneytoken:       cfg.OnHoneytoken,
 		seenMissingHook:    cfg.testKeychainSeenMissing,
+		initLock:           cfg.testInitLock,
 		provider:           cfg.Provider,
 		kdfParams:          cfg.KDFParams,
 		keychainPath:       filepath.Join(filepath.Dir(dbPath), keychain.FileName),
@@ -294,7 +300,11 @@ func (v *Vault) load(ctx context.Context) error {
 		// the normal Load path. Deciding "missing, but the vault holds
 		// secrets" before the lock made a legitimate loser fail when the
 		// winner had meanwhile created the keychain AND stored a secret.
-		unlock, err := secfile.Lock(v.keychainPath + ".init.lock")
+		lock := secfile.Lock
+		if v.initLock != nil {
+			lock = v.initLock
+		}
+		unlock, err := lock(v.keychainPath + ".init.lock")
 		if err != nil {
 			return fmt.Errorf("vault: lock new-vault creation: %w", err)
 		}
