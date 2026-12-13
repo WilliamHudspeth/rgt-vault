@@ -54,6 +54,18 @@ var (
 	// the in-memory key no longer matches the database. Re-open the vault
 	// (Open completes the interrupted rotation).
 	ErrInconsistent = errors.New("vault: state changed on disk, re-open the vault")
+
+	// ErrStaleHandle means a rotation was refused because another process
+	// rotated since this handle was opened (its key epoch is not the
+	// database's). Nothing was changed; re-open the vault. It is NOT a
+	// rollback attack. It also matches ErrInconsistent (HTTP 503).
+	ErrStaleHandle = errors.New("vault: this handle is stale, re-open the vault")
+
+	// ErrRotationPending means a rotation was refused because
+	// keychain.json.new holds a rotation that was committed (or switched the
+	// master) but not yet installed. Nothing was changed; re-open the vault,
+	// which completes it. It also matches ErrInconsistent (HTTP 503).
+	ErrRotationPending = errors.New("vault: another rotation is pending, re-open the vault to complete it")
 )
 
 // Error is the concrete error type of this package. Its message is Python's;

@@ -968,3 +968,45 @@ func TestLoadRefusesATruncatedKeychain(t *testing.T) {
 		}
 	}
 }
+
+// RGT-562: RewrapNew writes a complete keychain to another path and never
+// replaces a file that is already there (the pending keychain.json.new of a
+// rotation another process committed).
+func TestRewrapNewIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	master := bytes.Repeat([]byte{7}, 32)
+	m := New(filepath.Join(dir, "keychain.json"))
+	dek, err := m.Initialize(master, "vault-x", 1, small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Wipe(dek)
+	newMaster := bytes.Repeat([]byte{9}, 32)
+	newPath := filepath.Join(dir, "keychain.json.new")
+	if err := m.RewrapNew(newPath, newMaster, "vault-x", 2, small); err != nil {
+		t.Fatal(err)
+	}
+	// The new file unwraps under the new master at epoch 2; keychain.json is untouched.
+	n := New(newPath)
+	got, err := n.Load(newMaster, "vault-x", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Wipe(got)
+	if fi, _ := os.Stat(newPath); fi.Mode().Perm() != 0o600 && runtime.GOOS != "windows" {
+		t.Fatalf("mode %v", fi.Mode())
+	}
+	before, _ := os.ReadFile(newPath)
+	if err := m.RewrapNew(newPath, newMaster, "vault-x", 3, small); !errors.Is(err, ErrKeychainExists) {
+		t.Fatalf("want ErrKeychainExists, got %v", err)
+	}
+	if after, _ := os.ReadFile(newPath); !bytes.Equal(before, after) {
+		t.Fatal("RewrapNew replaced an existing file")
+	}
+	if _, err := New(filepath.Join(dir, "keychain.json")).Load(master, "vault-x", 1); err != nil {
+		t.Fatalf("keychain.json changed: %v", err)
+	}
+	if err := New(filepath.Join(dir, "other")).RewrapNew(filepath.Join(dir, "x"), newMaster, "vault-x", 2, small); !errors.Is(err, ErrDEKNotLoaded) {
+		t.Fatalf("want ErrDEKNotLoaded, got %v", err)
+	}
+}

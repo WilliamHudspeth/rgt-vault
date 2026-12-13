@@ -299,6 +299,21 @@ func (m *Manager) Rewrap(master []byte, vaultID string, epoch int64, params kdf.
 	return writeWrapped(m.path, m.dek, master, vaultID, epoch, params)
 }
 
+// RewrapNew is Rewrap that writes to path (a different file than the loaded
+// keychain) and only if path does not exist: it never replaces a file it did
+// not create. A rotation stages its next keychain in keychain.json.new this
+// way (RGT-562): a .new left by a rotation that already committed its epoch is
+// the only copy of that rotation, so it fails with ErrKeychainExists instead
+// of being overwritten. The file appears complete or not at all.
+func (m *Manager) RewrapNew(path string, master []byte, vaultID string, epoch int64, params kdf.Params) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.dek) == 0 {
+		return ErrDEKNotLoaded
+	}
+	return writeWrappedNew(path, m.dek, master, vaultID, epoch, params)
+}
+
 // ActiveDEK returns a copy of the loaded DEK. The caller should Wipe it.
 func (m *Manager) ActiveDEK() ([]byte, error) {
 	m.mu.Lock()

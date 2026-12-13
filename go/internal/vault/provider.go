@@ -70,3 +70,13 @@ type keyLocator interface{ Location() string }
 type RotationLocker interface {
 	LockForRotation() (unlock func(), err error)
 }
+
+// OrphanCleaner is implemented by providers whose own temp files can be left
+// behind by a process killed in the middle of a write (RGT-562: the file
+// provider's ".<key>.tmp-*" and ".<key>.prev.vault-id.tmp-*"). Open calls it
+// once, with the provider bound and the key in place. The provider takes its
+// own key lock and removes only what is provably dead (see
+// providers.FileProvider.CleanOrphans); it never fails an open.
+type OrphanCleaner interface {
+	CleanOrphans() int
+}

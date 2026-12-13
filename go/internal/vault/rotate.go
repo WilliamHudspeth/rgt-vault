@@ -89,11 +89,13 @@ func (v *Vault) failAfterCommit(err error) error {
 // BEFORE anything changes (Python P1-4): platform providers (DPAPI, TPM,
 // macOS Keychain) must be re-sealed out-of-band, then use RotateDEK.
 //
-// The new wrap is staged in keychain.json.new and the epoch bump committed
-// before it replaces keychain.json, so a crash at any point leaves a state
-// Open can complete. (As in Python, the provider switches to the new master
-// secret before the commit; if the commit then fails, keychain.json.new holds
-// the only wrap under the new master and Open uses it.)
+// The new wrap is staged in keychain.json.new (created exclusively, inside the
+// transaction, after the epoch was compared with this handle's: a stale handle
+// is refused and never touches a .new it did not create, RGT-562) and the epoch
+// bump committed before it replaces keychain.json, so a crash at any point
+// leaves a state Open can complete. (As in Python, the provider switches to the
+// new master secret before the commit; if the commit then fails,
+// keychain.json.new holds the only wrap under the new master and Open uses it.)
 func (v *Vault) RotateMaster(ctx context.Context) error {
 	if err := v.withR(func() error { return nil }); err != nil {
 		return err
@@ -128,24 +130,15 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 	}
 	defer keychain.Wipe(oldMaster)
 
-	// Stage: a copy of keychain.json, loaded, so Rewrap can write .new.
+	// RGT-562: everything that touches keychain.json.new happens inside the
+	// transaction, so the key lock (taken above) and the database write lock
+	// are both held and the database epoch has already been compared with this
+	// handle's. A .new this call did not create is never overwritten or
+	// deleted: a stale handle meets a mismatch before reaching this function,
+	// and a leftover of a rotation that did not commit is replaced only after
+	// keychain.json is proven to still hold the committed state.
 	newPath := v.keychainPath + ".new"
-	cur, err := os.ReadFile(v.keychainPath)
-	if err != nil {
-		return fmt.Errorf("vault: read keychain: %w", err)
-	}
-	if err := os.WriteFile(newPath, cur, 0o600); err != nil {
-		return fmt.Errorf("vault: stage keychain: %w", err)
-	}
-	pending := keychain.New(newPath)
-	defer func() { _ = pending.Close() }()
-	staged, err := pending.Load(oldMaster, v.vaultID, v.keyEpoch)
-	keychain.Wipe(staged)
-	if err != nil {
-		_ = os.Remove(newPath)
-		return err
-	}
-
+	created := false // this call created newPath
 	// The provider is rotated inside the transaction, after the epoch
 	// checks, so a failure before that point changes nothing.
 	var newMaster []byte
@@ -155,15 +148,26 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var err error
+		// The staged copy: keychain.json must still unwrap under the current
+		// master at this handle's epoch, or something else is going on.
+		cur := keychain.New(v.keychainPath)
+		defer func() { _ = cur.Close() }()
+		staged, err := cur.Load(oldMaster, v.vaultID, v.keyEpoch)
+		keychain.Wipe(staged)
+		if err != nil {
+			return v.explainStagingFailure(newPath, err)
+		}
+		if err := v.discardLeftoverNew(newPath, oldMaster); err != nil {
+			return err
+		}
 		if newMaster, err = rot.RotateMasterSecret(); err != nil {
 			newMaster = nil
 			return err
 		}
-		if err := pending.Rewrap(newMaster, v.vaultID, newEpoch, v.kdfParams); err != nil {
+		if err := cur.RewrapNew(newPath, newMaster, v.vaultID, newEpoch, v.kdfParams); err != nil {
 			return err
 		}
-		rewrapped = true
+		created, rewrapped = true, true
 		syncDir(filepath.Dir(newPath))
 		if v.testMasterPreCommit != nil {
 			return v.testMasterPreCommit()
@@ -174,7 +178,9 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 		var cu *commitUnknownError
 		switch {
 		case newMaster == nil && !errors.As(err, &cu):
-			_ = os.Remove(newPath) // the provider was not touched
+			if created {
+				_ = os.Remove(newPath) // ours; the provider was not touched
+			}
 			return err
 		case rewrapped:
 			// The only wrap under the new master is in .new: keep it, and
@@ -278,12 +284,22 @@ func (v *Vault) rotateDEK(ctx context.Context, onlyIfOver bool) error {
 	defer func() { _ = pending.Close() }()
 	var newDEK []byte
 	defer func() { keychain.Wipe(newDEK) }()
+	created := false // this call created newPath (RGT-562: only then may it remove it)
 
 	newEpoch, err := v.inRotationTx(ctx, func(tx *sql.Tx, newEpoch int64) error {
-		var err error
-		if newDEK, err = pending.Initialize(master, v.vaultID, newEpoch, v.kdfParams); err != nil {
+		// The database write lock is held and the epoch equals this
+		// handle's: a pending .new of a committed rotation cannot be here
+		// (that would have been a stale handle); a leftover of a rotation
+		// that never committed is replaced, anything else is refused.
+		if err := v.discardLeftoverNew(newPath, master); err != nil {
 			return err
 		}
+		var err error
+		// Create is exclusive: it never replaces a .new it did not make.
+		if newDEK, err = pending.Create(master, v.vaultID, newEpoch, v.kdfParams); err != nil {
+			return err
+		}
+		created = true
 		syncDir(filepath.Dir(newPath))
 		if err := v.rewriteAll(ctx, tx, newDEK); err != nil {
 			return err
@@ -297,7 +313,11 @@ func (v *Vault) rotateDEK(ctx context.Context, onlyIfOver bool) error {
 			}
 		}
 		return nil
-	}, func() { _ = os.Remove(newPath) })
+	}, func() {
+		if created {
+			_ = os.Remove(newPath)
+		}
+	})
 	if err != nil {
 		var cu *commitUnknownError
 		if errors.As(err, &cu) {
@@ -321,6 +341,81 @@ func (v *Vault) rotateDEK(ctx context.Context, onlyIfOver bool) error {
 	_ = v.km.Close()
 	v.km, v.dek, v.keyEpoch = km, dek, newEpoch
 	return v.logAudit(ctx, "ROTATE", store.Name("DEK"), "Data Encryption Key rotated successfully")
+}
+
+// staleHandleError is the refusal of a rotation by a handle whose key epoch
+// is not the database's: another process rotated since this handle was opened.
+// That is not a rollback attack (a rollback is keychain.json older than the
+// database, reported by Open as such); it is this handle that is out of date,
+// and it must not touch anything. If keychain.json.new exists it holds a
+// rotation that was committed but not yet installed, which a re-open
+// completes.
+func (v *Vault) staleHandleError(dbEpoch int64) error {
+	newPath := v.keychainPath + ".new"
+	if _, err := os.Lstat(newPath); err == nil {
+		return newErr([]error{ErrRotationPending, ErrStaleHandle, ErrInconsistent}, nil,
+			"vault: another rotation is pending: the database is at key epoch %d but this handle was opened at epoch %d, "+
+				"and %s holds the committed rotation. Nothing was changed: re-open the vault to complete it",
+			dbEpoch, v.keyEpoch, newPath)
+	}
+	return newErr([]error{ErrStaleHandle, ErrInconsistent}, nil,
+		"vault: this handle is stale: another process rotated keys (the database is at key epoch %d, this handle was "+
+			"opened at epoch %d). Nothing was changed: re-open the vault", dbEpoch, v.keyEpoch)
+}
+
+// explainStagingFailure turns the failure to load keychain.json under the
+// current master (inside a rotation, with the epoch already matching) into an
+// accurate error. When keychain.json.new exists the cause is most likely a
+// rotation that switched the master but did not commit, whose only copy is
+// that .new: say so and say how to complete it. A failure that is not an
+// unwrap failure (a real rollback, a damaged file) keeps its own message.
+// Either way nothing is changed and the .new is untouched.
+func (v *Vault) explainStagingFailure(newPath string, err error) error {
+	if !errors.Is(err, keychain.ErrUnwrapFailed) {
+		return err // including a real rollback: keep its message
+	}
+	if _, serr := os.Lstat(newPath); serr == nil {
+		return newErr([]error{ErrRotationPending, ErrInconsistent}, err,
+			"vault: another rotation is pending: keychain.json does not open with the current master secret and %s "+
+				"exists. Nothing was changed: re-open the vault to complete it (%v)", newPath, err)
+	}
+	return fmt.Errorf("vault: keychain.json does not open with the current master secret (another process may be "+
+		"rotating the master key, or a rotation was interrupted). Nothing was changed: re-open the vault, which says "+
+		"whether the previous master secret opens it: %w", err)
+}
+
+// discardLeftoverNew handles a keychain.json.new that stands where a rotation
+// is about to stage its own. It runs with the key lock (when the provider has
+// one), the database write lock and v.mu held, and with the database epoch equal
+// to this handle's.
+//
+// keychain.json is first proven to still hold the committed state: it unwraps
+// under master at this epoch. Then the .new cannot be the only copy of
+// anything (the committed rotation is keychain.json itself; a rotation that
+// switched the master would have made keychain.json fail to unwrap, a
+// rotation that committed would have moved the epoch), so it is a leftover of
+// a rotation that was killed before its commit, and it is removed so the
+// rotation can stage its own, exclusively. If keychain.json does not unwrap,
+// nothing is touched and the rotation is refused.
+func (v *Vault) discardLeftoverNew(newPath string, master []byte) error {
+	if _, err := os.Lstat(newPath); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("vault: stat %s: %w", newPath, err)
+	}
+	cur := keychain.New(v.keychainPath)
+	defer func() { _ = cur.Close() }()
+	dek, err := cur.Load(master, v.vaultID, v.keyEpoch)
+	keychain.Wipe(dek)
+	if err != nil {
+		return newErr([]error{ErrRotationPending, ErrInconsistent}, err,
+			"vault: another rotation is pending: %s exists and keychain.json does not open at key epoch %d. "+
+				"Nothing was changed: re-open the vault to complete it (%v)", newPath, v.keyEpoch, err)
+	}
+	if err := os.Remove(newPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("vault: remove the leftover %s of a rotation that never committed: %w", newPath, err)
+	}
+	return nil
 }
 
 // readEpoch reads metadata.key_epoch.
@@ -371,7 +466,7 @@ func (v *Vault) inRotationTx(ctx context.Context, fn func(tx *sql.Tx, newEpoch i
 		return abort(err)
 	}
 	if epoch != v.keyEpoch {
-		return abort(fmt.Errorf("vault: rotation: key_epoch changed on disk (%d, expected %d); re-open the vault", epoch, v.keyEpoch))
+		return abort(v.staleHandleError(epoch))
 	}
 	newEpoch := epoch + 1
 	if _, err := tx.ExecContext(bg, "UPDATE metadata SET value = ? WHERE key = 'key_epoch'",
