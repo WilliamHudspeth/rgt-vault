@@ -69,8 +69,8 @@ const MaxNameLen = 128
 // AlertWindow is the default per-(agent, name) alert de-duplication window.
 const AlertWindow = time.Minute
 
-// maxAlertKeys bounds the de-duplication state; past it, agents share one
-// window per honey name.
+// maxAlertKeys bounds the de-duplication state; past it, agents share one of
+// vault.HoneyOverflowKey's buckets per honey name.
 const maxAlertKeys = 4096
 
 // DefaultNames are the honey capabilities registered by default. They are
@@ -86,7 +86,10 @@ var DefaultNames = []string{
 // ErrConfig is an invalid honey-capability configuration.
 var ErrConfig = errors.New("honeycap: invalid configuration")
 
-var _ vault.HoneyDetector = (*Set)(nil)
+var (
+	_ vault.HoneyDetector = (*Set)(nil)
+	_ vault.HoneyMatcher  = (*Set)(nil)
+)
 
 // Set is an immutable set of honey capability names plus the alert channel.
 // It is safe for concurrent use.
@@ -232,6 +235,13 @@ func (s *Set) IsHoney(name string) bool {
 	return ok
 }
 
+// Match implements vault.HoneyMatcher: the configured spelling of the honey
+// name that name matches, whatever its case or surrounding whitespace.
+func (s *Set) Match(name string) (string, bool) {
+	c, ok := s.names[normalize(name)]
+	return c, ok
+}
+
 // Names implements vault.HoneyDetector: the configured names, sorted.
 func (s *Set) Names() []string {
 	out := make([]string, 0, len(s.names))
@@ -260,8 +270,12 @@ func (s *Set) Tripped(ctx context.Context, p vault.HoneyProbe) {
 	if !send {
 		return
 	}
-	detail := fmt.Sprintf("honey capability %s probed via %s (version %d, token presented: %t)",
-		strconv.Quote(vault.ClipHoneyName(p.Capability)), p.Source, p.Version, p.TokenPresented)
+	matched := p.Matched
+	if matched == "" { // a probe built by hand: derive it
+		matched, _ = s.Match(p.Capability)
+	}
+	detail := fmt.Sprintf("honey capability %s (trap %s) probed via %s (version %d, token presented: %t)",
+		strconv.Quote(vault.ClipHoneyName(p.Capability)), strconv.Quote(vault.ClipHoneyName(matched)), p.Source, p.Version, p.TokenPresented)
 	if suppressed > 0 {
 		detail += fmt.Sprintf("; %d earlier alerts for this agent and name suppressed", suppressed)
 	}
@@ -297,7 +311,10 @@ func (s *Set) admitAlert(agent, name string) (uint64, bool) {
 			}
 		}
 		if len(s.alerts) >= maxAlertKeys {
-			key = "\x00overflow\x00" + normalize(name)
+			// Past the limit, agents share one of a few buckets chosen by a
+			// hash of the agent id (RGT-520), so a new agent's first probe
+			// is not always swallowed by one shared window.
+			key = vault.HoneyOverflowKey(agent) + "\x00" + normalize(name)
 		}
 	}
 	w := s.alerts[key]

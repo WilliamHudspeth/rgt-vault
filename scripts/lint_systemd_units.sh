@@ -61,6 +61,21 @@ values() {
     '
 }
 
+# assigned_empty SECTION KEY FILE: succeeds when KEY is assigned in SECTION and
+# its effective value is empty (the last assignment is an empty reset), as
+# `CapabilityBoundingSet=` drops every capability.
+assigned_empty() {
+    local section="$1" key="$2" file="$3"
+    normalize "$file" | awk -v sec="[$section]" -v key="$key" '
+        /^\[/ { cur = $0; next }
+        cur == sec {
+            i = index($0, "=")
+            if (i && substr($0, 1, i - 1) == key) { seen = 1; last = substr($0, i + 1) }
+        }
+        END { exit !(seen && last == "") }
+    '
+}
+
 # Effective value of a single-valued directive: the last assignment ("" when absent).
 value() { values "$@" | tail -n 1; }
 
@@ -136,6 +151,17 @@ static_check() {
     if grep -qE '(^|[/[:space:]])rgt-vault[[:space:]]+serve([[:space:]]|$)' <<<"$execs"; then
         if ! values Service Environment "$f" | grep -qE '(^|[[:space:]"])APP_ENV=production("|[[:space:]]|$)'; then
             fail "$f" "[Service] a unit running 'rgt-vault serve' must set Environment=APP_ENV=production"
+        fi
+    fi
+
+    # The Go daemon's state is private to its user (RGT-427, RGT-513): files it
+    # creates are 0600/0700, the state directory is 0700 and the process holds
+    # no capability at all. A unit running `rgt-vault serve` must say so.
+    if grep -qE '(^|[/[:space:]])rgt-vault[[:space:]]+serve([[:space:]]|$)' <<<"$execs"; then
+        require_value "$f" Service UMask '0?077'
+        require_value "$f" Service StateDirectoryMode '0?700'
+        if ! assigned_empty Service CapabilityBoundingSet "$f"; then
+            fail "$f" "[Service] a unit running 'rgt-vault serve' must set an empty CapabilityBoundingSet="
         fi
     fi
 

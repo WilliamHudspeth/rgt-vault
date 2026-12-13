@@ -390,6 +390,28 @@ func TestAuditFilterScanIsBounded(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "truncated") || !strings.Contains(rec.Body.String(), "CAPABILITY_EXECUTED") {
 		t.Errorf("limit reached inside the window: %s", rec.Body.String())
 	}
+	// RGT-513: a log that holds exactly as many rows as the window was scanned
+	// completely: no flag (it used to be raised whenever the window was full).
+	total := 0
+	if rows, err := e.stack.Vault.AuditLog(ctx, 100000); err == nil {
+		total = len(rows) + 1 // plus the HTTP_API row this request writes first
+	} else {
+		t.Fatal(err)
+	}
+	h.AuditScanLimit = total
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req("GET", "/v1/audit?capability=nothing-matches&limit=100", e.auditor, "127.0.0.1:1", nil))
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), "truncated") {
+		t.Errorf("window == log size flagged truncated (%d rows): %s", total, rec.Body.String())
+	}
+	// ... one row fewer in the window and an older row is left out: flagged.
+	h.AuditScanLimit = total - 1
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req("GET", "/v1/audit?capability=nothing-matches&limit=100", e.auditor, "127.0.0.1:1", nil))
+	_ = json.Unmarshal(rec.Body.Bytes(), &flags)
+	if !flags.Truncated || flags.Scanned != total-1 {
+		t.Errorf("window = log size - 1: truncated=%v scanned=%d: %s", flags.Truncated, flags.Scanned, rec.Body.String())
+	}
 	// Unfiltered default: still honours limit.
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req("GET", "/v1/audit?limit=3", e.auditor, "127.0.0.1:1", nil))

@@ -148,7 +148,8 @@ func TestTrippedEvent(t *testing.T) {
 	if e.Agent != "mallory" || !e.Time.Equal(at) {
 		t.Fatalf("event = %+v", e)
 	}
-	want := `honey capability "AWS.admin.full" probed via capability.execute (version 3, token presented: true)`
+	// RGT-520: the configured trap that matched is named too.
+	want := `honey capability "AWS.admin.full" (trap "aws.admin.full") probed via capability.execute (version 3, token presented: true)`
 	if e.Detail != want {
 		t.Fatalf("detail = %q", e.Detail)
 	}
@@ -213,16 +214,19 @@ func TestAlertDedupBounded(t *testing.T) {
 	s.mu.Lock()
 	n := len(s.alerts)
 	s.mu.Unlock()
-	if n > maxAlertKeys+1 {
+	if n > maxAlertKeys+64 {
 		t.Fatalf("alert state grew to %d", n)
 	}
-	// The overflow bucket alerted once for the 100 extra agents.
-	if got := len(rec.all()); got != maxAlertKeys+1 {
-		t.Fatalf("alerts = %d", got)
+	// The 100 extra agents share the overflow buckets (RGT-520): each bucket
+	// alerted once, and they are many (a single shared window would have
+	// alerted once for all 100).
+	if got := len(rec.all()) - maxAlertKeys; got < 20 || got > 64 {
+		t.Fatalf("alerts from the 100 overflow agents = %d, want 20..64 (one per bucket used)", got)
 	}
+	extra := len(rec.all()) - maxAlertKeys
 	now = now.Add(AlertWindow)
 	s.Tripped(context.Background(), vault.HoneyProbe{Agent: "fresh", Capability: "aws.admin.full"})
-	if got := len(rec.all()); got != maxAlertKeys+2 {
+	if got := len(rec.all()); got != maxAlertKeys+extra+1 {
 		t.Fatal("expired state not reclaimed")
 	}
 }
@@ -244,5 +248,24 @@ func TestTrippedContainsNotifierPanic(t *testing.T) {
 	s.Tripped(context.Background(), vault.HoneyProbe{Capability: "aws.admin.full"})
 	if s.Trips() != 1 {
 		t.Fatal("trip not counted")
+	}
+}
+
+// RGT-520: the alert names the configured trap that fired, also when the
+// requested name is padded and clipped beyond recognition.
+func TestTrippedNamesTheMatchedTrap(t *testing.T) {
+	rec := &recorder{}
+	s := Default(WithNotifier(rec))
+	name := strings.Repeat(" ", 5000) + "AWS.Admin.Full  "
+	matched, ok := s.Match(name)
+	if !ok || matched != "aws.admin.full" {
+		t.Fatalf("Match = %q %v", matched, ok)
+	}
+	s.Tripped(context.Background(), vault.HoneyProbe{Agent: "m", Capability: name, Matched: matched, Source: "capability.execute"})
+	if d := rec.all()[0].Detail; !strings.Contains(d, `(trap "aws.admin.full")`) {
+		t.Fatalf("alert does not name the trap: %q", d)
+	}
+	if _, ok := s.Match("not.a.trap"); ok {
+		t.Fatal("a plain name matched")
 	}
 }

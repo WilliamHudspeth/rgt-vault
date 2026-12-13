@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -170,18 +171,21 @@ func RegisterBuiltins(r *Registry, cfg Config) error {
 				"upstream response (status, headers, body_text).",
 			ParamsSchema: []string{"model", "messages", "base_url", "max_tokens", "temperature"},
 			Fn:           b.openaiChat,
+			Destination:  b.destOpenAI,
 		},
 		{
 			Name:         "http_get_with_auth",
 			Description:  "GET a URL with the leased secret as a Bearer token.",
 			ParamsSchema: []string{"url", "headers"},
 			Fn:           b.httpGet,
+			Destination:  b.destGet,
 		},
 		{
 			Name:         "http_post_with_auth",
 			Description:  "POST to a URL with the leased secret as a Bearer token.",
 			ParamsSchema: []string{"url", "body", "headers"},
 			Fn:           b.httpPost,
+			Destination:  b.destPost,
 		},
 		{
 			Name: "echo",
@@ -273,6 +277,32 @@ func guardOrGeneric(err error) error {
 		return m
 	}
 	return rejectErr("'url' is not acceptable.")
+}
+
+// destGet, destPost and destOpenAI return the URL the action would send to,
+// after the same validation the action runs (RGT-543).
+func (b *builtins) destGet(params map[string]any) (*url.URL, error) {
+	r, err := b.planGet(params)
+	if err != nil {
+		return nil, err
+	}
+	return b.eps["http_get_with_auth"].guard.CheckURL(r.url)
+}
+
+func (b *builtins) destPost(params map[string]any) (*url.URL, error) {
+	r, err := b.planPost(params)
+	if err != nil {
+		return nil, err
+	}
+	return b.eps["http_post_with_auth"].guard.CheckURL(r.url)
+}
+
+func (b *builtins) destOpenAI(params map[string]any) (*url.URL, error) {
+	r, err := b.planOpenAI(params)
+	if err != nil {
+		return nil, err
+	}
+	return b.eps["openai_chat"].guard.CheckURL(r.url)
 }
 
 func (b *builtins) httpGet(ctx context.Context, secret []byte, params map[string]any) (map[string]any, error) {

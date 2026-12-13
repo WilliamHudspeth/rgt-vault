@@ -853,3 +853,14 @@ func (l *alertLimiter) admit(key string) (bool, int, int) {
 	w.suppressed++
 	return false, 0, 0
 }
+
+// hostPort is the destination an operator is shown: the canonical host and
+// the port the request would use (the scheme's default when the URL has none),
+// the same host the destination allow-list is checked against.
+func hostPort(u *url.URL) string {
+	t := targetOf(u)
+	if u.Port() == "" && !t.https {
+		t.port = 80
+	}
+	return t.String()
+}

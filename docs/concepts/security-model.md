@@ -114,6 +114,12 @@ when the lookup itself failed, never listed as an ordinary name). After approval
 decoy `set` is refused (it stores nothing), a decoy `revoke` is a no-op, and a decoy lease or `use` is "not found".
 Only an operation the policy would deny is refused without waiting, as for any name.
 
+What the approval request shows (RGT-543): for an HTTP action, the action name and the destination `host:port`, computed by
+the server from the URL the agent asked for with the same validation the action runs (so a URL the action would refuse is
+shown as `<invalid>`), never the path, query or body. The fields are filtered again by the broker (a plain action name and
+a plain host:port, else `<invalid>`) so that no agent-chosen text reaches the operator's terminal. They are shown for a
+decoy name exactly as for a missing one.
+
 A touch of a decoy writes the `HONEYTOKEN_TRIGGERED` audit row **and** raises a security event of the same name
 (the `security event HONEYTOKEN_TRIGGERED` line in the serve log, and `--security-webhook`), at most one per agent
 and decoy per 10 seconds, the rest counted in the next one (a fingerprint probe is attributed to the calling

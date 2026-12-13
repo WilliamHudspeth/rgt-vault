@@ -48,16 +48,28 @@ An attacker can send probes at will, so every output of the trap is bounded.
   - every row carries `probes_in_window`, so 1,000,000 probes produce about
     46 rows and the log still shows how many there were.
 
-  The limiter tracks at most 4096 agents; beyond that, new agents share one
-  bucket (`TestHoneyAuditFloodCapped`).
+  On top of that budget, the first probe of each (agent, honey name) in a
+  window always gets a row (RGT-520), so a flood of one trap cannot hide the
+  first probe of another (`TestHoneyLimiterFirstProbePerAgentAndName`,
+  `TestHoneyFirstProbeOfEachTrapIsRecorded`). That adds at most one row per
+  configured name per agent per minute.
+
+  The limiter tracks at most 4096 agents and 4096 (agent, name) pairs;
+  beyond that, new agents share one of 64 buckets chosen by a hash of the
+  agent id, so the first probe of a new agent is not always lost to one
+  shared window (`TestHoneyLimiterOverflowSpreads`). Agents that hash to the
+  same bucket still share it.
 - **Alerts.** Per (agent, honey name), per minute (`honeycap.AlertWindow`):
   - the first probe alerts at once;
   - later probes in the window are only counted;
   - the next alert after the window says how many were suppressed.
 
   Spelling variants share one window (`TestAlertDedup`). If probing stops
-  inside a window, its suppressed count is never alerted, but it is in the
-  audit rows.
+  inside a window, its suppressed count is never alerted. The count of probes
+  is in `probes_in_window` of the next audit row that is written, so it
+  appears only when a row is written (the next power of two, or the first
+  probe of a name in a later window). Past 4096 live keys the alert windows
+  overflow into 64 buckets per honey name, by agent hash, in the same way.
 - **Webhook.** Honey events have their own delivery budget of 2 in flight on
   `--security-webhook`. They therefore cannot use up the reserved slots of
   lockout, auto-deny or separation-of-duties alerts
@@ -65,7 +77,10 @@ An attacker can send probes at will, so every output of the trap is bounded.
 - **Size.** In the honey row and in the alert, the name and the agent are
   clipped to 128 bytes, with a `(+N bytes)` marker. A name padded with
   200,000 spaces still trips the trap but writes a row under 1 KiB
-  (`TestHoneyOversizeNameClipped`).
+  (`TestHoneyOversizeNameClipped`). The row (`honey_name`) and the alert
+  (`trap "..."`) also carry the configured honey name that matched, so a
+  clipped name still says which trap fired
+  (`TestHoneyRowAndAlertNameTheMatchedTrap`).
 
   The ordinary `CAPABILITY_DENIED` row written afterwards still echoes the
   requested name in full. That is existing behaviour for every name,

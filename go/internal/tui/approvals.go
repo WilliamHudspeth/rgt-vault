@@ -14,6 +14,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 )
 
 // ApprovalClient is the approval half of the server API. A Client that also
@@ -258,6 +260,20 @@ func (m Model) updateRequestsKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 	return m, nil
 }
 
+// destinationLine is "runs <action> -> <host:port>" for a request made through
+// an action (RGT-543). Both parts are server text, drawn through safeText.
+func destinationLine(r PendingRequest) string {
+	out := "runs " + safeText(r.UseAction, maxNameRunes)
+	switch r.Destination {
+	case "":
+	case approval.DestinationInvalid:
+		out += " -> <invalid> (the action will be refused)"
+	default:
+		out += " -> " + safeText(r.Destination, 270)
+	}
+	return out
+}
+
 func yesNo(b bool) string {
 	if b {
 		return "yes"
@@ -287,6 +303,9 @@ func (m Model) viewRequests() string {
 			line := fmt.Sprintf("%-14s %-20s %-12s %-24s %-8s %s",
 				safeText(r.Agent, 14), safeText(r.SecretName, 20), safeText(r.Namespace, 12),
 				safeText(r.Purpose, 24), safeText(r.Action, 8), yesNo(r.Require2FA))
+			if r.UseAction != "" || r.Destination != "" {
+				line += "  " + destinationLine(r)
+			}
 			switch {
 			case r.Decoy:
 				line += "  DECOY (honeytoken)"
@@ -305,9 +324,14 @@ func (m Model) viewRequests() string {
 	switch m.mode {
 	case modeApproveConfirm:
 		if m.target != nil {
-			sb.WriteString(fmt.Sprintf("Approve %s's request for %s/%s (purpose: %s)? (y/n)\n\n",
+			sb.WriteString(fmt.Sprintf("Approve %s's request for %s/%s (purpose: %s)? (y/n)\n",
 				safeText(m.target.Agent, maxFieldRunes), safeText(m.target.Namespace, maxFieldRunes),
 				safeText(m.target.SecretName, maxNameRunes), safeText(m.target.Purpose, maxFieldRunes)))
+			// RGT-543: where the secret will be sent, as the server validated it.
+			if m.target.UseAction != "" || m.target.Destination != "" {
+				sb.WriteString("  " + destinationLine(*m.target) + "\n")
+			}
+			sb.WriteString("\n")
 		}
 		sb.WriteString("[y] approve | [n/esc] cancel")
 	case modeTOTPPrompt:
@@ -315,6 +339,9 @@ func (m Model) viewRequests() string {
 			sb.WriteString(fmt.Sprintf("2FA required to approve '%s' (%s, namespace %s)\n",
 				safeText(m.target.SecretName, maxNameRunes), safeText(m.target.Agent, maxFieldRunes),
 				safeText(m.target.Namespace, maxFieldRunes)))
+			if m.target.UseAction != "" || m.target.Destination != "" {
+				sb.WriteString("  " + destinationLine(*m.target) + "\n")
+			}
 		}
 		// The code is masked: it is a live credential for one more window.
 		sb.WriteString("2FA code: " + strings.Repeat("*", len(m.totpInput)) + "_\n\n")
