@@ -7,11 +7,67 @@ import (
 	"strings"
 )
 
-// For returns the process-wide logger (slog.Default, which `rgt-vault serve`
-// replaces with the hardened logger) tagged with component. It is resolved on
-// every call, so a logger installed later with slog.SetDefault is picked up.
+// processRedactor scrubs every record of the loggers returned by For.
+var processRedactor = NewRedactor()
+
+// Scrub removes credentials from s and encodes its control characters (the
+// shared Redactor's ScrubString), for values that must be cleaned before they
+// are put in a message or capped.
+func Scrub(s string) string { return processRedactor.ScrubString(s) }
+
+// For returns a logger for component that writes to the process logger
+// (slog.Default, which `rgt-vault serve` replaces with the hardened logger).
+// The default is looked up on EVERY record, so a logger installed (or restored)
+// later is honoured, and every record is scrubbed and control-character encoded
+// here as well, so a plain default logger (a test, an embedder that never
+// installed the hardened one) can neither leak a credential nor be used to
+// forge a line.
 func For(component string) *slog.Logger {
-	return slog.Default().With(slog.String(FieldComponent, component))
+	return slog.New(&lazyHandler{ops: []lazyOp{{attrs: []slog.Attr{slog.String(FieldComponent, component)}}}})
+}
+
+// lazyHandler resolves slog.Default() at use time and wraps it in the
+// sanitizing handler. ops replays WithAttrs/WithGroup in order.
+type lazyHandler struct {
+	ops []lazyOp
+}
+
+type lazyOp struct {
+	attrs []slog.Attr
+	group string
+}
+
+func (h *lazyHandler) target() slog.Handler {
+	var t slog.Handler = &sanitizingHandler{next: slog.Default().Handler(), redactor: processRedactor}
+	for _, op := range h.ops {
+		if op.group != "" {
+			t = t.WithGroup(op.group)
+		} else {
+			t = t.WithAttrs(op.attrs)
+		}
+	}
+	return t
+}
+
+func (h *lazyHandler) Enabled(ctx context.Context, l slog.Level) bool {
+	return slog.Default().Handler().Enabled(ctx, l)
+}
+
+func (h *lazyHandler) Handle(ctx context.Context, r slog.Record) error {
+	return h.target().Handle(ctx, r)
+}
+
+func (h *lazyHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	ops := append(append([]lazyOp(nil), h.ops...), lazyOp{attrs: attrs})
+	return &lazyHandler{ops: ops}
+}
+
+func (h *lazyHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	ops := append(append([]lazyOp(nil), h.ops...), lazyOp{group: name})
+	return &lazyHandler{ops: ops}
 }
 
 // AsLogf adapts l to the printf-style hooks the runtime still exposes (for

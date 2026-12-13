@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"log/slog"
 	"regexp"
 	"strconv"
@@ -115,45 +114,53 @@ type LogRedactionHook struct {
 	log *slog.Logger
 }
 
-// logScrubber scrubs every line this hook emits, whatever logger it was given:
-// credentials are removed and control characters (newlines, ANSI escapes) in
-// agent-controlled fields are encoded, so an agent id, capability id, secret
-// name or error text can neither leak a credential nor forge a log line.
-var logScrubber = logging.NewRedactor()
+// reSensitivePair finds key=value / key: value pairs in free text whose key
+// contains a SensitiveKeys word (key, seed, private, auth, ...). The logging
+// Redactor knows its own credential keys; the hook's list is wider.
+var reSensitivePair = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:pass|passwd|password|secret|token|api_key|apikey|access_key|private|privkey|seed|mnemonic|credential|auth|bearer|jwt|key)[A-Za-z0-9_.-]*\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&"']+)`)
 
-// NewLogRedactionHook logs to logger. A nil logger means the hardened
-// internal/logging logger writing readable text to stderr (never the
-// unredacted slog default).
+// field cleans one agent-controlled value (agent id, capability id, secret name,
+// error text) before it is put in a log line: sensitive key=value pairs by the
+// hook's own key list are redacted. The whole line is then scrubbed by the
+// logging Redactor and its control characters encoded (info), so a value can
+// neither leak a credential nor forge a log line.
+func field(s string) string {
+	return reSensitivePair.ReplaceAllString(s, "${1}"+Redacted)
+}
+
+// NewLogRedactionHook logs to logger. A nil logger means the process logger at
+// the time of each call (logging.For: under `rgt-vault serve` the hardened
+// logger, so the lines reach every sink including --log-file).
 func NewLogRedactionHook(logger *slog.Logger) *LogRedactionHook {
-	if logger == nil {
-		l, err := logging.New(logging.WithStderr(), logging.WithFormat(logging.FormatText), logging.WithComponent("hooks"))
-		if err != nil {
-			l = slog.New(slog.NewTextHandler(io.Discard, nil))
-		}
-		logger = l
-	}
 	return &LogRedactionHook{Base: NewBase("log_redaction"), log: logger}
 }
 
-// info logs one scrubbed line.
-func (h *LogRedactionHook) info(line string) { h.log.Info(logScrubber.ScrubString(line)) }
+// info logs one scrubbed line. A zero-value hook (no logger) uses the process
+// logger rather than panicking.
+func (h *LogRedactionHook) info(line string) {
+	l := h.log
+	if l == nil {
+		l = logging.For("hooks")
+	}
+	l.Info(logging.Scrub(line))
+}
 
 // OnCapabilityRequest logs a capability request with redacted parameters.
 func (h *LogRedactionHook) OnCapabilityRequest(c RequestContext, parameters map[string]any) {
 	h.info(fmt.Sprintf("capability_request: agent=%s cap=%s ver=%s ctx_hash=%s params=%s",
-		c.AgentID, c.CapabilityID, c.Version, c.ContextHash(), pyfmt.Repr(Redact(parameters))))
+		field(c.AgentID), field(c.CapabilityID), c.Version, c.ContextHash(), pyfmt.Repr(Redact(parameters))))
 }
 
 // OnCapabilityGrant logs a granted capability lease.
 func (h *LogRedactionHook) OnCapabilityGrant(c RequestContext, leaseTTLSeconds int) {
 	h.info(fmt.Sprintf("capability_grant: agent=%s cap=%s ttl=%d ctx_hash=%s",
-		c.AgentID, c.CapabilityID, leaseTTLSeconds, c.ContextHash()))
+		field(c.AgentID), field(c.CapabilityID), leaseTTLSeconds, c.ContextHash()))
 }
 
 // OnSecretAccess logs secret metadata only, never the value.
 func (h *LogRedactionHook) OnSecretAccess(c RequestContext, secretID, operation string) {
 	h.info(fmt.Sprintf("secret_access: agent=%s secret_id=%s op=%s ctx_hash=%s",
-		c.AgentID, secretID, operation, c.ContextHash()))
+		field(c.AgentID), field(secretID), field(operation), c.ContextHash()))
 }
 
 // OnCapabilityComplete logs the outcome; an error mentioning a sensitive
@@ -167,7 +174,7 @@ func (h *LogRedactionHook) OnCapabilityComplete(c RequestContext, success bool, 
 		}
 	}
 	h.info(fmt.Sprintf("capability_complete: agent=%s cap=%s success=%s error=%s ctx_hash=%s",
-		c.AgentID, c.CapabilityID, pyfmt.Repr(success), safe, c.ContextHash()))
+		field(c.AgentID), field(c.CapabilityID), pyfmt.Repr(success), field(safe), c.ContextHash()))
 }
 
 // Consult logs the operation (capability requests with redacted payload,

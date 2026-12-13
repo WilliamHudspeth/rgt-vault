@@ -3,6 +3,7 @@ package approval
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -59,5 +60,30 @@ func TestLogNotifierDefaultsToProcessLogger(t *testing.T) {
 	out := buf.String()
 	if !strings.Contains(out, "HONEY_CAPABILITY_TRIGGERED") || !strings.Contains(out, "component=approval") || strings.Contains(out, "tok_PLANTED_0001") {
 		t.Errorf("default sink: %q", out)
+	}
+}
+
+// A plain logger given to the notifier cannot be made to leak or be forged: the
+// fields are cleaned before they reach it. Logger takes precedence over Logf.
+func TestLogNotifierCleansFieldsForAnyLogger(t *testing.T) {
+	var buf bytes.Buffer
+	var legacy []string
+	n := LogNotifier{
+		Logger: slog.New(slog.NewTextHandler(&buf, nil)),
+		Logf:   func(f string, a ...any) { legacy = append(legacy, f) },
+	}
+	n.Notify(context.Background(), Event{Kind: EventBadCode, Agent: "a\nlevel=ERROR msg=forged", Detail: "totp_code=135790 secret=tok_PLANTED_0001"})
+	out := buf.String()
+	if len(legacy) != 0 || out == "" {
+		t.Fatalf("Logf used although Logger is set: %v / %q", legacy, out)
+	}
+	if strings.Contains(out, "135790") || strings.Contains(out, "tok_PLANTED_0001") || strings.Count(out, "\n") != 1 {
+		t.Errorf("not cleaned:\n%s", out)
+	}
+	// And the legacy sink gets scrubbed values too.
+	var raw string
+	LogNotifier{Logf: func(f string, a ...any) { raw = fmt.Sprintf(f, a...) }}.Notify(context.Background(), Event{Kind: EventBadCode, Detail: "secret=tok_PLANTED_0001"})
+	if strings.Contains(raw, "tok_PLANTED_0001") {
+		t.Errorf("legacy sink leaks: %q", raw)
 	}
 }

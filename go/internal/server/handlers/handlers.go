@@ -175,7 +175,7 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(data); err != nil {
-		logging.For("http").Error("failed to write JSON response", slog.String("error", err.Error()))
+		logging.For("http").Error("failed to write JSON response", slog.String("error", LogSafe(err.Error())))
 	}
 }
 
@@ -1245,7 +1245,7 @@ func executeError(capability string, err error) error {
 		}
 		// The handler's own error: never echoed.
 		logging.For("capability").Error("capability failed; details suppressed from response",
-			slog.String("capability", capability), slog.String("error", err.Error()))
+			slog.String("capability", LogSafe(capability)), slog.String("error", LogSafe(err.Error())))
 		return newAppError(http.StatusInternalServerError, "ActionExecutionError",
 			"capability "+pyfmt.Repr(capability)+" failed; see server logs for details")
 	}
@@ -1256,7 +1256,7 @@ func executeError(capability string, err error) error {
 		}
 	}
 	logging.For("capability").Error("capability raised an unhandled error; details suppressed from response",
-		slog.String("capability", capability), slog.String("error", err.Error()))
+		slog.String("capability", LogSafe(capability)), slog.String("error", LogSafe(err.Error())))
 	return newAppError(http.StatusInternalServerError, "ActionExecutionError",
 		"capability "+pyfmt.Repr(capability)+" failed; see server logs for details")
 }
@@ -1280,14 +1280,14 @@ func handlerRefusal(capability string, err error) *AppError {
 	case errors.As(err, &ae) && errors.Is(ae, actions.ErrActionRejected):
 		// The action's own refusal text names only caller-supplied values.
 		logging.For("capability").Warn("capability refused the request",
-			slog.String("capability", capability), slog.String("error", ae.Error()))
+			slog.String("capability", LogSafe(capability)), slog.String("error", LogSafe(ae.Error())))
 		return newAppError(http.StatusUnprocessableEntity, "ActionRejectedError", ae.Error())
 	case errors.Is(err, vault.ErrPolicyDenied), errors.Is(err, vault.ErrHoneytoken):
 		// A honeytoken answers exactly like a policy denial (same status,
 		// class and text), so the capability path is no oracle for which
 		// secrets are decoys. The vault has already audited and alerted.
 		logging.For("capability").Warn("capability was denied inside its handler",
-			slog.String("capability", capability), slog.String("error", err.Error()))
+			slog.String("capability", LogSafe(capability)), slog.String("error", LogSafe(err.Error())))
 		return newAppError(http.StatusForbidden, "PolicyDeniedError", policyDeniedMessage(capability))
 	case errors.Is(err, vault.ErrRateLimited):
 		return newAppError(http.StatusTooManyRequests, "PermissionError", "rate limit exceeded for this agent")

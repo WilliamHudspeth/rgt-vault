@@ -157,7 +157,7 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 	// agent's lease budget or hide a later decoy hit.
 	if isHoney, err := h.Vault.IsHoneytoken(ctx, ns, name); err != nil || !isHoney {
 		if err != nil {
-			logging.For("freeze").Warn("honeytoken lookup while frozen failed", slog.String("error", err.Error()))
+			logging.For("freeze").Warn("honeytoken lookup while frozen failed", slog.String("error", LogSafe(err.Error())))
 		}
 		return
 	}
@@ -172,7 +172,7 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 	}
 	hit, err := h.Vault.RecordHoneytokenAccess(ctx, ns, name, agent, purpose)
 	if err != nil {
-		logging.For("freeze").Warn("honeytoken check while frozen failed", slog.String("error", err.Error()))
+		logging.For("freeze").Warn("honeytoken check while frozen failed", slog.String("error", LogSafe(err.Error())))
 	}
 	if !hit {
 		return

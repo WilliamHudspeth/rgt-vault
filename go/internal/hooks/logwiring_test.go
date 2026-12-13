@@ -2,12 +2,11 @@ package hooks
 
 import (
 	"bytes"
-	"io"
 	"log/slog"
-	"os"
 	"strings"
 	"testing"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
 
@@ -48,22 +47,35 @@ func TestLogRedactionHookConsultIsScrubbed(t *testing.T) {
 	}
 }
 
-// The nil-logger default is the hardened logger on stderr, not the plain slog
-// default.
-func TestLogRedactionHookDefaultLoggerIsHardened(t *testing.T) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	prev := os.Stderr
-	os.Stderr = w
+// The nil-logger default is the process logger at the time of the call (under
+// `serve`, the hardened one: the lines reach every sink), and a zero-value hook
+// does not panic.
+func TestLogRedactionHookNilLoggerUsesProcessLogger(t *testing.T) {
+	var buf bytes.Buffer
+	logtest.Install(t, &buf)
 	h := NewLogRedactionHook(nil)
-	os.Stderr = prev
-	errMsg := "x\nlevel=ERROR msg=forged master_key=mk_PLANTED_0003"
+	errMsg := "x\nlevel=ERROR msg=forged master_key=mk_PLANTED_0003 key=hunter2-planted"
 	h.OnCapabilityComplete(RequestContext{AgentID: "a"}, false, &errMsg)
-	w.Close()
-	out, _ := io.ReadAll(r)
-	if strings.Contains(string(out), "mk_PLANTED_0003") || strings.Count(string(out), "\n") != 1 || !strings.HasPrefix(string(out), "time=") {
+	(&LogRedactionHook{}).OnSecretAccess(RequestContext{AgentID: "a"}, "n", "lease") // must not panic
+	out := buf.String()
+	if strings.Contains(out, "mk_PLANTED_0003") || strings.Contains(out, "hunter2-planted") || !strings.HasPrefix(out, "time=") {
 		t.Errorf("default logger output: %q", out)
+	}
+	if !strings.Contains(out, "component=hooks") {
+		t.Errorf("not through the process logger:\n%s", out)
+	}
+}
+
+// The hook's own sensitive-key list (key, seed, private, ...) applies to free
+// text, not only to parameter maps.
+func TestLogRedactionHookScrubsFreeTextByItsOwnKeyList(t *testing.T) {
+	var buf bytes.Buffer
+	h := NewLogRedactionHook(slog.New(slog.NewTextHandler(&buf, nil)))
+	h.OnSecretAccess(RequestContext{AgentID: "key=hunter2-planted"}, "seed: abcd-planted private=zzz-planted", "lease")
+	out := buf.String()
+	for _, p := range []string{"hunter2-planted", "abcd-planted", "zzz-planted"} {
+		if strings.Contains(out, p) {
+			t.Errorf("leaks %q: %s", p, out)
+		}
 	}
 }

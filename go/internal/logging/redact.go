@@ -1117,12 +1117,12 @@ func shannonEntropyASCII(s string, freq *[128]int) float64 {
 // U+FEFF), soft hyphen, word joiner, annotation anchors, U+180E, tag characters
 // and private-use code points into visible escape sequences (RGT-415).
 func SanitizeText(s string) string {
+	// CR and LF first, on every path: a line break is what forges a log entry.
+	s = strings.ReplaceAll(s, "\r", `\r`)
+	s = strings.ReplaceAll(s, "\n", `\n`)
 	if isCleanASCII(s) {
 		return s
 	}
-
-	s = strings.ReplaceAll(s, "\r", `\r`)
-	s = strings.ReplaceAll(s, "\n", `\n`)
 
 	var b strings.Builder
 	b.Grow(len(s) + 8)

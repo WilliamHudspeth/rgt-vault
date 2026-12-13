@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"bytes"
+	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -44,12 +46,24 @@ func TestMCPLogsAreScrubbedAndEncoded(t *testing.T) {
 		}
 		check(t, buf.String())
 	})
-	t.Run("process logger", func(t *testing.T) {
-		var buf bytes.Buffer
-		logtest.Install(t, &buf)
+	t.Run("default is hardened stderr, not the process logger", func(t *testing.T) {
+		var proc bytes.Buffer
+		logtest.Install(t, &proc) // an embedder's process default must stay untouched
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev := os.Stderr
+		os.Stderr = w
 		s := NewServer("http://127.0.0.1:1", "agent-bearer-SECRET") // no SetLogger
+		os.Stderr = prev
 		s.callTool("lease_secret", args)
-		check(t, buf.String())
+		w.Close()
+		raw, _ := io.ReadAll(r)
+		check(t, string(raw))
+		if proc.Len() != 0 {
+			t.Errorf("mcp wrote to the process logger (stdout hazard): %q", proc.String())
+		}
 	})
 	t.Run("backend body", func(t *testing.T) {
 		var buf bytes.Buffer

@@ -66,7 +66,7 @@ func main() {
 	// Every log line of the gateway (including the remaining log.Printf/Fatal
 	// calls and the library's) goes through the hardened logger: credentials
 	// scrubbed, control characters encoded (RGT-512).
-	if l, err := logging.New(logging.WithStderr(), logging.WithFormat(logging.FormatText), logging.WithComponent("gateway")); err == nil {
+	if l, err := logging.New(logging.WithStderr(), logging.WithFormat(logging.FormatText)); err == nil {
 		slog.SetDefault(l)
 	}
 

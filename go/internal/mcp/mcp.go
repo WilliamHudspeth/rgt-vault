@@ -74,11 +74,9 @@ type Server struct {
 	// it set.
 	agent string
 	// logger receives backend error details; stdout is the protocol channel,
-	// so it must never point there. Unset means the process logger
-	// (logging.For, stderr unless the embedding program replaced it); nil
-	// passed to SetLogger disables logging.
-	logger    *slog.Logger
-	loggerSet bool
+	// so it must never point there. NewServer sets the hardened logger on
+	// stderr; SetLogger(nil) disables logging.
+	logger *slog.Logger
 	// capToken is the default v2 capability token for execute_capability
 	// (a tool argument overrides it). It is a credential: never logged,
 	// never put in a tool result.
@@ -104,6 +102,7 @@ func NewServer(backendURL, token string) *Server {
 			Transport:     &http.Transport{DialContext: netguard.NewDialer(true).DialContext},
 			CheckRedirect: transport.NoRedirect, // never replay the bearer token to a redirect target
 		},
+		logger:        stderrLogger(),
 		serverName:    "rgt-vault-mcp",
 		serverVersion: buildinfo.Version(),
 	}
@@ -893,7 +892,18 @@ func (s *Server) SetAgent(agent string) error {
 // Records go through internal/logging, which scrubs credentials and encodes
 // control characters; build the logger with logging.New (a plain slog handler
 // bypasses that).
-func (s *Server) SetLogger(l *slog.Logger) { s.logger, s.loggerSet = l, true }
+func (s *Server) SetLogger(l *slog.Logger) { s.logger = l }
+
+// stderrLogger is the default: the hardened logger writing readable text to
+// stderr, never to the process default (which an embedder may point at stdout,
+// the JSON-RPC channel).
+func stderrLogger() *slog.Logger {
+	l, err := logging.New(logging.WithStderr(), logging.WithFormat(logging.FormatText), logging.WithComponent("mcp"))
+	if err != nil {
+		return nil
+	}
+	return l
+}
 
 func isTimeout(err error) bool {
 	var ne net.Error
@@ -912,12 +922,7 @@ func (s *Server) unreachable(tool string, err error) (string, bool) {
 }
 
 // log returns the logger to use, or nil when logging is disabled.
-func (s *Server) log() *slog.Logger {
-	if s.loggerSet {
-		return s.logger
-	}
-	return logging.For("mcp")
-}
+func (s *Server) log() *slog.Logger { return s.logger }
 
 // logError records a backend failure. The error text can name the backend URL
 // and echo request data, so it travels as an attribute and is scrubbed by the

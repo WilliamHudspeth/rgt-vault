@@ -270,7 +270,7 @@ func TestTokenNeverLoggedOrPrinted(t *testing.T) {
 		}
 	}
 	// Positive control: path and the short id ARE shown.
-	if !strings.Contains(logs.String(), tokenPath) || !strings.Contains(logs.String(), "Token ID: ") {
+	if !strings.Contains(logs.String(), quoted(tokenPath)) || !strings.Contains(logs.String(), "Token ID: ") {
 		t.Errorf("log lacks token path/id:\n%s", logs.String())
 	}
 	if !strings.Contains(out.String(), "id ") || !strings.Contains(out.String(), tokenPath) {

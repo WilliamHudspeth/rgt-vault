@@ -417,8 +417,12 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 	if _, err := logging.ParseLevel(cfg.logLevel); err != nil {
 		return config{}, fmt.Errorf("invalid --log-level: %w", err)
 	}
-	if _, err := logging.ParseLevel(cfg.logLevel); err != nil {
-		return config{}, fmt.Errorf("invalid --log-level: %w", err)
+	if cfg.logFile != "" {
+		p, err := server.ExpandHome(cfg.logFile)
+		if err != nil {
+			return config{}, fmt.Errorf("--log-file: %w", err)
+		}
+		cfg.logFile = p
 	}
 	gated, err := approval.ParseGatedOps(firstNonEmpty(f.RequireApprovalFor, getenv("RGT_VAULT_REQUIRE_APPROVAL_FOR")))
 	if err != nil {
@@ -768,6 +772,12 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// RGT-540 (review M-2): capture SIGUSR1/SIGUSR2 from the very start. The
+	// vault takes a while to open (key derivation); a freeze signal sent
+	// meanwhile is buffered and applied as soon as the kill switch exists,
+	// instead of being swallowed.
+	freezeSigs := takeFreezeSignals() // started in main when possible (CaptureFreezeSignalsEarly)
+	defer freezeSigs.Stop()
 	ls, err := setupLogging(cfg, env)
 	if err != nil {
 		return err
@@ -775,12 +785,6 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	defer ls.Close()
 	logger, logf := ls.logger, logging.AsLogf(ls.logger)
 	stdout := env.stdout()
-	// RGT-540 (review M-2): capture SIGUSR1/SIGUSR2 from the very start. The
-	// vault takes a while to open (key derivation); a freeze signal sent
-	// meanwhile is buffered and applied as soon as the kill switch exists,
-	// instead of being swallowed.
-	freezeSigs := takeFreezeSignals() // started in main when possible (CaptureFreezeSignalsEarly)
-	defer freezeSigs.Stop()
 
 	tlsOn := cfg.tls.Enabled()
 	insecureWarning, err := server.CheckBind(cfg.host, tlsOn, cfg.allowInsecure)

@@ -143,3 +143,35 @@ func TestBridgeConcurrentUse(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// For scrubs by itself: with a PLAIN default logger (nothing hardened was ever
+// installed) a credential or a forged line still cannot get through, and a
+// default swapped later is honoured by loggers made earlier.
+func TestForScrubsEvenWithPlainDefault(t *testing.T) {
+	prev := slog.Default()
+	defer slog.SetDefault(prev)
+	var first, second bytes.Buffer
+	l := For("c").With("k", "v").WithGroup("g")
+	slog.SetDefault(slog.New(slog.NewTextHandler(&first, nil)))
+	l.Warn("x\nlevel=ERROR msg=forged password=hunter2-planted", "note", "Authorization: Bearer tok_PLANTED_0001")
+	slog.SetDefault(slog.New(slog.NewTextHandler(&second, nil)))
+	l.Info("later")
+	if strings.Contains(first.String(), "hunter2-planted") || strings.Contains(first.String(), "tok_PLANTED_0001") || strings.Count(first.String(), "\n") != 1 {
+		t.Errorf("plain default leaked or forged: %q", first.String())
+	}
+	if !strings.Contains(first.String(), "component=c") || !strings.Contains(first.String(), "k=v") || !strings.Contains(first.String(), "g.note=") {
+		t.Errorf("attrs/groups lost: %q", first.String())
+	}
+	if !strings.Contains(second.String(), "later") || strings.Contains(first.String(), "later") {
+		t.Errorf("a later default was not honoured: %q / %q", first.String(), second.String())
+	}
+}
+
+// SanitizeText encodes line breaks on every path (CodeQL go/log-injection).
+func TestSanitizeTextEncodesLineBreaksOnCleanAndDirtyInput(t *testing.T) {
+	for in, want := range map[string]string{"a\nb": `a\nb`, "a\r\nb\x1b": `a\r\nb\x1b`, "plain": "plain"} {
+		if got := SanitizeText(in); got != want {
+			t.Errorf("SanitizeText(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

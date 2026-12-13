@@ -78,35 +78,40 @@ func (f NotifierFunc) Notify(ctx context.Context, e Event) { f(ctx, e) }
 // LogNotifier writes every event as one WARNING log record through the
 // hardened logger (internal/logging): credentials are scrubbed from every
 // field and control characters are encoded, so a request-derived field can
-// never forge or split a log line.
+// never forge or split a log line. The fields are cleaned here too, so even a
+// plain logger passed in cannot be made to leak or be forged.
 type LogNotifier struct {
 	// Logger receives the record; nil means the process logger (slog.Default,
-	// which `rgt-vault serve` replaces with the hardened logger).
+	// which `rgt-vault serve` replaces with the hardened logger). It takes
+	// precedence over Logf.
 	Logger *slog.Logger
-	// Logf, when set, takes precedence and receives one pre-formatted line (all
-	// values quoted with strconv.Quote). It is kept for callers and tests that
-	// supply their own sink; the sink is responsible for scrubbing.
+	// Logf, used only when Logger is nil, receives one pre-formatted line (all
+	// values scrubbed and quoted with strconv.Quote). It is kept for callers and
+	// tests that supply their own sink.
 	Logf func(format string, args ...any)
 }
 
 // Notify implements Notifier.
 func (l LogNotifier) Notify(ctx context.Context, e Event) {
-	if l.Logf != nil {
+	if l.Logger == nil && l.Logf != nil {
+		// Quoted first (a newline can never survive), then scrubbed.
+		q := func(s string) string { return logging.Scrub(strconv.Quote(s)) }
 		l.Logf("WARNING: security event %s request=%s agent=%s operator=%s detail=%s",
-			string(e.Kind), strconv.Quote(e.RequestID), strconv.Quote(e.Agent),
-			strconv.Quote(e.Operator), strconv.Quote(e.Detail))
+			string(e.Kind), q(e.RequestID), q(e.Agent), q(e.Operator), q(e.Detail))
 		return
 	}
+	request, agent := logging.Scrub(e.RequestID), logging.Scrub(e.Agent)
+	operator, detail := logging.Scrub(e.Operator), logging.Scrub(e.Detail)
 	lg := l.Logger
 	if lg == nil {
 		lg = logging.For("approval")
 	}
 	lg.LogAttrs(ctx, slog.LevelWarn, "security event "+string(e.Kind),
 		slog.String(logging.FieldEvent, string(e.Kind)),
-		slog.String(logging.FieldRequestID, e.RequestID),
-		slog.String(logging.FieldAgent, e.Agent),
-		slog.String("operator", e.Operator),
-		slog.String("detail", e.Detail))
+		slog.String(logging.FieldRequestID, request),
+		slog.String(logging.FieldAgent, agent),
+		slog.String("operator", operator),
+		slog.String("detail", detail))
 }
 
 // Multi fans an event out to every notifier, in order.

@@ -1,6 +1,7 @@
 package servecmd
 
 import (
+	"errors"
 	"log"
 	"log/slog"
 
@@ -45,13 +46,23 @@ func setupLogging(cfg config, env Env) (*logSetup, error) {
 		if err != nil {
 			return nil, err
 		}
-		ls.file, _ = closer.(*logging.FileWriter)
+		fw, ok := closer.(*logging.FileWriter)
+		if !ok {
+			_ = closer.Close()
+			return nil, errors.New("logging: --log-file did not yield a reopenable file writer")
+		}
+		ls.file = fw
 		ls.logger = logging.Multi(text, jsonLogger)
 	}
 
 	prev, prevOut, prevFlags := slog.Default(), log.Writer(), log.Flags()
 	slog.SetDefault(ls.logger)
 	ls.restore = func() {
+		// Only undo what this run did: if something else installed another
+		// default since (a nested Run, a test), leave it alone.
+		if slog.Default() != ls.logger {
+			return
+		}
 		slog.SetDefault(prev)
 		// SetDefault redirected the log package into the handler and does not
 		// undo that when the previous default is put back.
@@ -68,6 +79,7 @@ func (l *logSetup) Close() {
 	}
 	if l.restore != nil {
 		l.restore()
+		l.restore = nil
 	}
 	if l.file != nil {
 		_ = l.file.Close()
