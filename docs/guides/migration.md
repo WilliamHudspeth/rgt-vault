@@ -334,7 +334,7 @@ logging and auditing them. It is removed in the next release and never
 relaxes a secret that already has an entry. The Python line does not enforce
 this list.
 
-Two more changes in the same release can break a working setup (RGT-542, RGT-509):
+Three more changes in the same release can break a working setup (RGT-542, RGT-509):
 
 - **Short and very long secrets stop working with the HTTP actions.** A secret with
   fewer than 16 non-whitespace bytes, or more than 8192 bytes, is refused by
@@ -351,6 +351,23 @@ Two more changes in the same release can break a working setup (RGT-542, RGT-509
   vault's own listen address is refused for every secret.
 - Plain `http://` is accepted only to loopback (still needs `--allow-private-network`);
   any other `http://` URL is refused unless the library override is set.
+- **Plain-http webhooks stop working (RGT-509).** The security webhook
+  (`--security-webhook-url`, `RGT_VAULT_SECURITY_WEBHOOK_URL`) and the hook webhook
+  (`webhook.url` of `hook: webhook`) now need `https://`, or `http://` to
+  `localhost`/a loopback address. `serve` refuses to start with an error that names
+  the setting; the CLI (`token mint` and friends) prints a warning and sends nothing.
+  **Before upgrading:** (1) put the receiver behind TLS and change the URL to
+  `https://` (a reverse proxy or the receiver's own certificate; the client
+  verifies it); or (2) run the receiver on the same host and use `http://127.0.0.1:PORT`;
+  or (3) only if neither is possible, accept the risk explicitly with
+  `--security-webhook-allow-insecure-http` (CLI: `RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP=1`,
+  hook: `webhook.allow_insecure_http: true`): events, agent names and the bearer
+  token then cross the network in clear text. A URL that carries credentials
+  (`https://user:pw@host/...`) is refused in every case (it used to be accepted):
+  move the key into the path, or the bearer token setting. `allow_remote` /
+  `--security-webhook-allow-remote` is unchanged and independent: it lets the
+  webhook reach a non-loopback host, the new override lets it use plain http there.
+  The warning for the override is logged at every start.
 
 ```yaml
 rules:

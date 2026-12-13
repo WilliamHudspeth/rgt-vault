@@ -44,6 +44,17 @@ const (
 	// up the delivery slots a lockout alert needs; the event webhook gives it
 	// a budget of its own.
 	EventHoneytoken EventKind = "HONEYTOKEN_TRIGGERED"
+	// EventReplayPressure: the capability-token replay cache is filling up, or
+	// one agent hit its quota in it (RGT-510). Not Critical(): a flooder
+	// raises it, so it uses the ordinary delivery budget, and the cache
+	// itself rate-limits it to one event per kind and agent per minute.
+	EventReplayPressure EventKind = "CAPABILITY_REPLAY_PRESSURE"
+	// EventVerifierUnavailable: a correct-looking approval could not be
+	// checked because the TOTP verifier's replay state is unusable (corrupt,
+	// unwritable, locked). The code was refused and not counted as a bad
+	// attempt (RGT-510 review). Not Critical(): the operator's own call raises
+	// it; it is coalesced like a throttle.
+	EventVerifierUnavailable EventKind = "APPROVAL_VERIFIER_UNAVAILABLE"
 )
 
 // Critical reports whether the event is one a flood of ordinary events must

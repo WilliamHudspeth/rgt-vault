@@ -631,3 +631,32 @@ func TestRequestsView_ShowsActionAndDestination(t *testing.T) {
 		}
 	}
 }
+
+// RGT-510: the confirmation and the 2FA prompt show who really asked (the
+// server's authenticated token id) and the time left; nothing hostile reaches
+// the terminal; a server that sends neither shows no extra line.
+func TestRequestsView_ShowsRequesterTokenAndExpiry(t *testing.T) {
+	reqs := twoRequests()
+	in := 87.0
+	reqs[0].RequesterTokenID, reqs[0].RequesterAgent, reqs[0].ExpiresIn = "tok_0123abcd", "bot-one", &in
+	reqs[1].RequesterTokenID = "tok_\x1b[31m9999"
+	m := loadedModel(t, &fakeApprover{reqs: reqs})
+	m, _ = step(m, key("a"))
+	v := m.View()
+	i := strings.Index(v, "Approve bot-one's request for prod/plain-secret")
+	if i < 0 || !strings.Contains(v[i:], "requested by token tok_0123abcd, auto-denied in 87s") {
+		t.Fatalf("confirm view:\n%s", v)
+	}
+	m, _ = step(m, key("n"))
+	m, _ = step(m, key("j"))
+	m, _ = step(m, key("a"))
+	v = m.View()
+	if strings.Contains(v, "\x1b") || !strings.Contains(v, "requested by token tok_") {
+		t.Fatalf("2FA view:\n%s", v)
+	}
+	m = loadedModel(t, &fakeApprover{reqs: twoRequests()})
+	m, _ = step(m, key("a"))
+	if strings.Contains(m.View(), "requested by token") || strings.Contains(m.View(), "auto-denied in") {
+		t.Fatalf("a request without the fields shows them:\n%s", m.View())
+	}
+}

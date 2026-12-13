@@ -142,7 +142,7 @@ testssl.sh --protocols --ciphers vault.example.com:8765
 ## Known limits
 
 - The daemon's per-source authentication-failure limiter keys on the TCP peer address. Behind a reverse proxy every client appears as the proxy's address, and the daemon ignores `X-Forwarded-For` on purpose (it is client-controlled). Rate-limit at the proxy (`limit_req` in the nginx example) until a trusted-proxy setting exists.
-- Outbound webhooks and built-in actions may still use `http://` URLs chosen by the operator; see the follow-up in `V9-TLS.md`.
+- Outbound webhooks (the security webhook, the hook webhook) and the built-in actions follow the same rule as the client (RGT-509): `https://`, or `http://` to a loopback host. Plain `http://` to another host is refused at start-up unless the operator sets the explicit override (`--security-webhook-allow-insecure-http`, `webhook.allow_insecure_http`, `actions.Config.AllowInsecureHTTP`).
 - Clients do not check, at dial time, that a resolved address is loopback for `http://` URLs: the check is on the URL's host name. A follow-up could pin it in the dialer.
 - The session-ticket policy trades a few milliseconds per new connection for forward secrecy against memory disclosure.
 - Not verified here: the nginx and Caddy files were written against their documentation but not run in CI (no nginx/Caddy on the runner); run `nginx -t` / `caddy validate` before use.

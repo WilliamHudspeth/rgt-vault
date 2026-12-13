@@ -87,6 +87,9 @@ type StackOptions struct {
 	// request is refused (429), not queued.
 	ApprovalMaxPending         int
 	ApprovalMaxPendingPerAgent int
+	// ApprovalUnavailableBackoff is how long the broker stops calling an
+	// unusable TOTP verifier after repeated failures (default 10 s).
+	ApprovalUnavailableBackoff time.Duration
 	// TOTPSecretFile is the base32 TOTP secret (rgt-vault enroll-2fa) that
 	// approving a require_2fa secret needs. Optional.
 	TOTPSecretFile string
@@ -105,6 +108,11 @@ type StackOptions struct {
 	// token goes to exactly one verifier by its version ("v": 2 -> HMAC,
 	// 3 -> Ed25519, anything else refused; captoken.VersionDispatcher).
 	HarnessPubKeyFiles []string
+	// ReplayAgentQuota is how many live single-use capability tokens one agent
+	// may hold in the replay cache (RGT-510); 0 means
+	// captoken.DefaultReplayAgentQuota. A token stays in the cache until it
+	// expires, so the sustainable call rate is quota / token lifetime.
+	ReplayAgentQuota int
 
 	// AllowPrivateNetwork lets the built-in HTTP actions reach loopback and
 	// private addresses (python --allow-private-network; SSRF risk).
@@ -344,7 +352,13 @@ func capabilityVerifier(o StackOptions) (captoken.TokenVerifier, string, error) 
 	}
 	// Capability tokens are single-use by default: the guard remembers each
 	// token id until the token expires (batch H2, RGT-338).
-	return captoken.NewReplayGuard(inner), desc, nil
+	// RGT-510: one agent cannot fill the cache (per-agent quota), and the
+	// operator is told when an agent hits its quota or the cache passes 75 %.
+	gopts := []captoken.ReplayGuardOption{captoken.WithReplayObserver(replayAlerter(o.Notifier))}
+	if o.ReplayAgentQuota > 0 {
+		gopts = append(gopts, captoken.WithReplayAgentQuota(o.ReplayAgentQuota))
+	}
+	return captoken.NewReplayGuard(inner, gopts...), desc, nil
 }
 
 // OpenStack opens the vault described by o, with the built-in actions and
@@ -380,6 +394,7 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 		opts := []approval.BrokerOption{
 			approval.WithAttemptLimits(o.ApprovalCodeAttempts, o.ApprovalOperatorFails, o.ApprovalLockout),
 			approval.WithPendingLimits(o.ApprovalMaxPending, o.ApprovalMaxPendingPerAgent),
+			approval.WithUnavailableBackoff(o.ApprovalUnavailableBackoff),
 		}
 		if o.ApprovalTimeout > 0 {
 			opts = append(opts, approval.WithTimeout(o.ApprovalTimeout))
@@ -393,7 +408,13 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 			// and a reuse is reported (audited and notified) as a replay.
 			// The last accepted step is kept in a file next to the secret,
 			// so a restart does not reopen the replay window (RGT-510).
-			v, err := totp.NewReplayGuardedVerifier(string(secret), totp.WithStateFile(secretPath+".state"))
+			topts := []totp.Option{totp.WithStateFile(secretPath + ".state")}
+			if fi, serr := os.Stat(secretPath); serr == nil {
+				// A secret younger than the window cannot have had a code used
+				// (cold-start guard of a missing state file, RGT-510).
+				topts = append(topts, totp.WithEnrolledAt(fi.ModTime()))
+			}
+			v, err := totp.NewReplayGuardedVerifier(string(secret), topts...)
 			if err != nil {
 				return nil, fmt.Errorf("TOTP secret: %w", err)
 			}
@@ -403,6 +424,8 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 					return approval.CodeOK
 				case totp.ResultReplay:
 					return approval.CodeReplay
+				case totp.ResultUnavailable:
+					return approval.CodeUnavailable
 				}
 				return approval.CodeInvalid
 			}))
@@ -561,7 +584,7 @@ func newHook(o StackOptions) (hooks.Hook, []string, error) {
 				"): another user could delete or redirect the file and lift the freeze")
 		}
 	}
-	h, err := hooks.FromConfig(hooks.Config{Mode: o.HookMode, FreezeFile: freezeFile})
+	h, err := hooks.FromConfig(hooks.Config{Mode: o.HookMode, FreezeFile: freezeFile, ReplayObserver: replayAlerter(o.Notifier)})
 	return h, warnings, err
 }
 
