@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -348,5 +349,106 @@ func TestTightenRefusesReparsePoint(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("the target's ACL was rewritten through the link: %v", aclSIDs(t, target))
+	}
+}
+
+func ownerSID(t *testing.T, path string) string {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, _, err := sd.Owner()
+	if err != nil || o == nil {
+		t.Fatalf("owner of %s: %v", path, err)
+	}
+	return o.String()
+}
+
+// setForeignOwner makes a well-known service account the owner, with icacls
+// (it enables the restore privilege that an elevated administrator holds);
+// the test is skipped where that is not possible.
+func setForeignOwner(t *testing.T, path string) {
+	t.Helper()
+	out, err := exec.Command("icacls", path, "/setowner", `NT AUTHORITY\LOCAL SERVICE`).CombinedOutput()
+	if err != nil {
+		t.Skipf("cannot make another account the owner here (not an elevated administrator?): %v %s", err, out)
+	}
+	if got := ownerSID(t, path); got != "S-1-5-19" {
+		t.Skipf("owner is %s, not LOCAL SERVICE", got)
+	}
+}
+
+// RGT-551 review LOW-3: a hard link to another file is refused, and the other
+// file's ACL is untouched.
+func TestTightenRefusesHardLinks(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	winacltest.Loosen(t, victim)
+	before := dacl(t, victim)
+	link := filepath.Join(dir, "link.bin")
+	if err := os.Link(victim, link); err != nil {
+		t.Skipf("no hard links here: %v", err)
+	}
+	for name, fn := range map[string]func() error{
+		"TightenFile": func() error { return TightenFile(link) },
+		"RepairACL":   func() error { return RepairACL(link, false) },
+		"service":     func() error { return RepairACL(link, true) },
+	} {
+		if err := fn(); err == nil || !errors.Is(err, ErrInsecure) || !strings.Contains(err.Error(), "hard links") {
+			t.Errorf("%s followed a hard link: %v", name, err)
+		}
+	}
+	if after := dacl(t, victim); after != before {
+		t.Errorf("the other name's ACL changed: %s -> %s", before, after)
+	}
+}
+
+// RGT-551 review LOW-1: with the service layout the owner must become
+// Administrators (SYSTEM refuses a file owned by anyone else), or the call
+// must fail; it never succeeds on a blob SYSTEM will refuse.
+func TestRepairACLServiceMakesAdministratorsTheOwner(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "sealed.bin")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setForeignOwner(t, p)
+	setDACL(t, p, "D:P(A;;FA;;;"+meSID(t)+")(A;;FA;;;SY)")
+	// Without the service flag the foreign owner is reported (after the ACL is replaced).
+	if err := RepairACL(p, false); err == nil || !strings.Contains(err.Error(), "owned by") {
+		t.Fatalf("a foreign owner was accepted: %v", err)
+	}
+	setForeignOwner(t, p)
+	if err := RepairACL(p, true); err != nil {
+		if !errors.Is(err, errNeedElevation) {
+			t.Fatalf("unexpected: %v", err)
+		}
+		t.Skipf("this account cannot take ownership for Administrators: %v", err)
+	}
+	if got := ownerSID(t, p); got != "S-1-5-32-544" {
+		t.Fatalf("owner is %s, not Administrators", got)
+	}
+	got := aclSIDs(t, p)
+	if len(got) != 2 || got[0] != "S-1-5-18" || got[1] != "S-1-5-32-544" {
+		t.Fatalf("layout: %v", got)
+	}
+}
+
+// RGT-551 review LOW-2: a NULL DACL does not hide a foreign owner.
+func TestRepairACLNullDACLForeignOwner(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "sealed.bin")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setDACL(t, p, "") // NULL DACL: everyone has full access
+	setForeignOwner(t, p)
+	if err := RepairACL(p, false); err == nil || !strings.Contains(err.Error(), "owned by") {
+		t.Fatalf("a NULL DACL hid the foreign owner: %v", err)
+	}
+	if err := TightenFile(p); err == nil || !strings.Contains(err.Error(), "owned by") {
+		t.Fatalf("TightenFile: %v", err)
 	}
 }

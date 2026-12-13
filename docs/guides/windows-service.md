@@ -167,13 +167,19 @@ backup (it keeps the folder's ACL, usually with `Users:(RX)`). The error names t
 & 'C:\Program Files\rgt-vault\rgt-vault.exe' provider repair-acl C:\ProgramData\rgt-vault\sealed.bin
 ```
 
-`deploy\windows\install-rgt-vault-task.ps1` now does the first for the blob it is given. Plain `icacls` needs two
-steps, because `icacls /inheritance:r /grant:r ...` removes only the *inherited* entries and leaves an explicit one
-for the sealing user (checked on the lab VM; works the same from `cmd.exe`, without the quotes):
+`--system-service` also makes Administrators the owner of the file (a `SYSTEM` `serve` refuses a blob owned by anyone
+else): run it from an **elevated** prompt; from any other it fails and changes nothing, instead of printing success for
+a blob the task would refuse. `deploy\windows\install-rgt-vault-task.ps1` now does the first for the blob it is given.
+Plain `icacls` needs two steps, because `icacls /inheritance:r /grant:r ...` removes only the *inherited* entries and
+leaves an explicit one for the sealing user. Do them in this order (the other way round, `icacls /reset` first makes the
+file inherit the folder's `Users:(RX)` for a moment, and anyone who reads it then can unseal it); the first command
+makes the owner-only set, the second removes the sealer (`whoami` is the account that is running, that is, the one that
+sealed it; checked on the lab VM from PowerShell and from a `.bat` file; at a `cmd.exe` prompt write
+`for /f %i in ('whoami') do icacls ...\sealed.bin /remove:g %i`):
 
 ```powershell
-icacls C:\ProgramData\rgt-vault\sealed.bin /reset
 icacls C:\ProgramData\rgt-vault\sealed.bin /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F'
+icacls C:\ProgramData\rgt-vault\sealed.bin /remove:g (whoami)
 ```
 
 (or `provider seal dpapi --force --system-service` again with the same key, `--master-file`).
@@ -308,8 +314,7 @@ same on the unchanged master build.
 
 **Run under `SYSTEM` (2026-12-13, review of the change above).** `serve` started by a one-shot scheduled task as
 `NT AUTHORITY\SYSTEM` against a blob sealed by the elevated `tester` (`WINPRO\tester:(F)  SYSTEM:(F)`): refused (`an ACE
-grants access to WINPRO\tester`). After `icacls <blob> /reset` + `icacls <blob> /inheritance:r /grant:r '*S-1-5-18:F'
-'*S-1-5-32-544:F'` (from PowerShell and from `cmd.exe`), after `provider repair-acl --system-service`, and for a blob made
+grants access to WINPRO\tester`). After `icacls <blob> /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F'` + `icacls <blob> /remove:g (whoami)` (from PowerShell and from a batch file), after `provider repair-acl --system-service`, and for a blob made
 by `provider seal dpapi --system-service` (`SYSTEM:(F)  Administrators:(F)`) it listened. With only `icacls /inheritance:r
 /grant:r` the explicit `tester:(F)` entry stayed. `install-rgt-vault-task.ps1 -Start` turned `SYSTEM:(F) tester:(F)` into
 `SYSTEM:(F) Administrators:(F)`, the task ran and `/healthz` answered; `vault.db` was then `SYSTEM:(F) Administrators:(F)`.

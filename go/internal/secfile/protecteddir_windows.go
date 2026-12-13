@@ -64,7 +64,7 @@ func CheckProtectedDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	resolved, err := filepath.EvalSymlinks(abs)
+	resolved, err := RealPath(abs)
 	if err != nil {
 		return fmt.Errorf("directory %s: %w", dir, err)
 	}

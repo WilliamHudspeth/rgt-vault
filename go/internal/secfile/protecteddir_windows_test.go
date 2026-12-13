@@ -4,6 +4,7 @@ package secfile
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -276,5 +277,89 @@ func TestCheckProtectedFile(t *testing.T) {
 	setDACL(t, f, "D:P(A;;FA;;;"+me+")(A;;FA;;;SY)(A;;FR;;;BU)(A;;0x2;;;BU)")
 	if err := CheckProtectedFile(f); err != nil {
 		t.Errorf("read and overwrite do not lift a freeze: %v", err)
+	}
+}
+
+// RealPath resolves 8.3 short names and a subst drive (RGT-553 review LOW-5).
+func TestRealPathShortNames(t *testing.T) {
+	base := t.TempDir()
+	long := filepath.Join(base, "A Long Directory Name Here")
+	if err := os.Mkdir(long, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	short := shortPath(t, long)
+	got, err := RealPath(short)
+	if err != nil || !strings.EqualFold(got, want) || strings.Contains(got, "~") {
+		t.Fatalf("RealPath(%s) = %q %v, want %q", short, got, err, want)
+	}
+	if got, err := RealPath(filepath.Join(long, "..")); err != nil || !strings.EqualFold(got, filepath.Dir(want)) {
+		t.Fatalf("parent: %q %v", got, err)
+	}
+	if _, err := RealPath(filepath.Join(long, "missing")); err == nil {
+		t.Error("a missing directory resolved")
+	}
+}
+
+func shortPath(t *testing.T, p string) string {
+	t.Helper()
+	in, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]uint16, 520)
+	n, err := windows.GetShortPathName(in, &buf[0], uint32(len(buf)))
+	if err != nil || n == 0 {
+		t.Skipf("no 8.3 names on this volume: %v", err)
+	}
+	return windows.UTF16ToString(buf[:n])
+}
+
+// A subst drive hides the real ancestors from filepath.EvalSymlinks: the
+// check must walk the real ones. outer lets Users rename inner; X:\ is
+// subst'ed to inner.
+func TestCheckProtectedDirThroughSubst(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer := filepath.Join(base, "outer")
+	inner := filepath.Join(outer, "inner")
+	if err := os.MkdirAll(filepath.Join(inner, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	me := meSID(t)
+	own := "D:P(A;OICI;FA;;;" + me + ")(A;OICI;FA;;;SY)"
+	setDACL(t, filepath.Join(inner, "sub"), own)
+	setDACL(t, inner, own)
+	setDACL(t, outer, own+"(A;;0x40;;;BU)") // Users may delete from outer: rename inner away
+	var letter string
+	for _, l := range "QRSTUVWXYZ" {
+		if _, err := os.Stat(string(l) + `:\`); err != nil {
+			if out, err := exec.Command("subst", string(l)+":", inner).CombinedOutput(); err == nil {
+				letter = string(l)
+				break
+			} else {
+				t.Logf("subst %c: %v %s", l, err, out)
+			}
+		}
+	}
+	if letter == "" {
+		t.Skip("no free drive letter or no subst")
+	}
+	defer exec.Command("subst", letter+":", "/D").Run()
+	drive := letter + `:\sub`
+	if got, err := RealPath(drive); err != nil || !strings.EqualFold(got, filepath.Join(inner, "sub")) {
+		t.Fatalf("RealPath(%s) = %q %v, want the real directory", drive, got, err)
+	}
+	if err := CheckProtectedDir(drive); err == nil || !strings.Contains(err.Error(), "Users") {
+		t.Fatalf("a folder above the subst'ed directory that Users may rename was not seen: %v", err)
+	}
+	setDACL(t, outer, own)
+	if err := CheckProtectedDir(drive); err != nil {
+		t.Fatalf("clean real chain refused: %v", err)
 	}
 }

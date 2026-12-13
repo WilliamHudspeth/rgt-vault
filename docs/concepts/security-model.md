@@ -60,7 +60,7 @@ Checks at start-up:
   owner, and no ancestor's ACL may let another account delete, rename or re-permission it (read access is fine).
   An entry that only applies to what is made in the directory later (inherit-only, object-inherit) counts when it
   grants delete, change-permissions or ownership, because the freeze file made later inherits it; a conditional
-  allow entry counts as an allow entry; a drive root is refused; an existing freeze file's own ACL is checked.
+  allow entry counts as an allow entry; a drive root is refused; an existing freeze file's own ACL is checked; a `subst` or mapped drive is resolved to its real directory first (the server watches that path).
   Otherwise `serve` refuses to start; `--allow-writable-freeze-dir` accepts it with a warning. Make the directory with `icacls <dir> /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"`.
 
 An agent running as the same Unix user as `serve` can still send `SIGUSR2` (which never lifts the file's freeze) or

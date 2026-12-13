@@ -49,7 +49,7 @@ func resolveFreezeFile(raw string) (resolved string, problems []string, err erro
 	if err == nil {
 		// Canonical spelling (Windows: long names, case), the same that
 		// filepath.EvalSymlinks gives anyone comparing paths.
-		rdir, err = filepath.EvalSymlinks(rdir)
+		rdir, err = secfile.RealPath(rdir) // Windows: also a subst or mapped drive's real directory
 	}
 	if err == nil {
 		var fi os.FileInfo
