@@ -125,7 +125,7 @@ func CheckDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	resolved, err := filepath.EvalSymlinks(abs)
+	resolved, err := ResolveLinks(abs) // the folder of every symlink on the way is checked too
 	if err != nil {
 		return fmt.Errorf("directory %s: %w", dir, err)
 	}
@@ -133,8 +133,11 @@ func CheckDir(dir string) error {
 }
 
 // CheckCreatable checks, without creating anything, that dir could be made
-// by [EnsureDir]: dir itself if it exists, otherwise its nearest existing
-// ancestor, must pass [CheckDir].
+// by [EnsureDir]: dir itself, if it exists, must pass [CheckDir]. If it does
+// not, its nearest existing ancestor must be a place where a new private
+// folder can be made: it passes [CheckDir] too, or it is a root-owned sticky
+// folder (such as /tmp), where nobody else can remove or rename what you
+// create. A shared parent is never advised to be chmod'ed.
 func CheckCreatable(dir string) error {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -142,7 +145,10 @@ func CheckCreatable(dir string) error {
 	}
 	for d := abs; ; {
 		if _, err := os.Lstat(d); err == nil {
-			return CheckDir(d)
+			if d == abs {
+				return CheckDir(d)
+			}
+			return checkNewDirParent(d, abs)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("directory %s: %w", d, err)
 		}
@@ -211,7 +217,7 @@ func checkedParent(path string) (string, error) {
 		return "", err
 	}
 	parent := filepath.Dir(abs)
-	resolved, err := filepath.EvalSymlinks(parent)
+	resolved, err := ResolveLinks(parent)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("directory %s does not exist: %w", parent, err)

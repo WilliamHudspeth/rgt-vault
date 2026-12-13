@@ -25,3 +25,6 @@ func CheckEntryDir(path string) error {
 	}
 	return CheckDir(filepath.Dir(path))
 }
+
+// checkNewDirParent: on this platform the parent is judged like any folder.
+func checkNewDirParent(parent, _ string) error { return CheckDir(parent) }

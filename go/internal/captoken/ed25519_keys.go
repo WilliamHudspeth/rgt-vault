@@ -160,7 +160,7 @@ func readPublicKeyFile(path string) ([]byte, error) {
 // readKeyFile opens path, checks the permission bits of the OPENED file
 // (no stat/open race), and reads at most maxKeyFile bytes.
 func readKeyFile(path string, forbidden os.FileMode) ([]byte, error) {
-	f, err := os.Open(path) // #nosec G304 -- operator-supplied key path
+	f, err := openKeyNoFollow(path)
 	if err != nil {
 		return nil, keyErr(path, "cannot open")
 	}

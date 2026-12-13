@@ -249,3 +249,26 @@ func TestPublicKeyInRootOwnedStickyFolder(t *testing.T) {
 		t.Errorf("file in a user-owned sticky folder: %v", err)
 	}
 }
+
+// RGT-546 review: the (already resolved) public key file is opened without
+// following a symlink that appears at the last component.
+func TestReadKeyFileDoesNotFollowSymlink(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "t")
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "l")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readKeyFile(link, 0o022); !errors.Is(err, ErrValidation) {
+		t.Fatalf("readKeyFile through a symlink: %v", err)
+	}
+	if _, err := readKeyFile(target, 0o022); err != nil {
+		t.Fatalf("readKeyFile of a regular file: %v", err)
+	}
+}

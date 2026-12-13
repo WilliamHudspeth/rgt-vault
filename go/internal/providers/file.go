@@ -567,11 +567,18 @@ func (p *FileProvider) ConfirmMasterSecret(vaultID string, master []byte) error 
 func (p *FileProvider) cleanStaleFiles(prev string) {
 	dir, base := filepath.Dir(p.path), filepath.Base(p.path)
 	owner := PrevOwnerPath(p.path)
+	// Exact names only: "."+base+".tmp-"+16 hex digits (secfile.ReplaceSecret).
+	// A glob would treat "[" or "*" in the key's name as a pattern and could
+	// match the in-progress temp file of a DIFFERENT key (master[12].key).
 	temps := func() []string {
 		var out []string
-		for _, pat := range []string{"." + base + ".tmp-*", "." + base + ".prev.vault-id.tmp-*"} {
-			m, _ := filepath.Glob(filepath.Join(dir, pat))
-			out = append(out, m...)
+		ents, _ := os.ReadDir(dir)
+		for _, e := range ents {
+			for _, prefix := range []string{"." + base + ".tmp-", "." + base + ".prev.vault-id.tmp-"} {
+				if suf, ok := strings.CutPrefix(e.Name(), prefix); ok && isReplaceSuffix(suf) {
+					out = append(out, filepath.Join(dir, e.Name()))
+				}
+			}
 		}
 		return out
 	}
@@ -600,6 +607,20 @@ func (p *FileProvider) cleanStaleFiles(prev string) {
 			_ = os.Remove(t)
 		}
 	}
+}
+
+// isReplaceSuffix reports whether s is the random part secfile.ReplaceSecret
+// appends to its temp files: 8 random bytes, hex encoded.
+func isReplaceSuffix(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // RecoveryHint says how to roll back to the previous key.

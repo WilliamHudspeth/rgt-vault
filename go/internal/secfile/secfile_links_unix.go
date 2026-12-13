@@ -118,13 +118,43 @@ func withWhy(err error, why string) error {
 }
 
 // stickyRootFolder reports whether dir is owned by root and has the sticky bit.
-func stickyRootFolder(dir string) bool {
+func stickyRootFolder(dir string) bool { return stickyRootFolderFn(dir) }
+
+// stickyRootFolderFn is a seam for tests (a root-owned directory cannot be made without root).
+var stickyRootFolderFn = isStickyRootFolder
+
+func isStickyRootFolder(dir string) bool {
 	fi, err := os.Lstat(dir)
 	if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSticky == 0 {
 		return false
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	return ok && st.Uid == 0
+}
+
+// checkNewDirParent checks parent, the nearest existing folder above a folder
+// that does not exist yet (target): it is where the new private folder will be
+// made, so it is judged as a parent (see [CheckCreatable]).
+func checkNewDirParent(parent, target string) error {
+	resolved, err := ResolveLinks(parent)
+	if err != nil {
+		return fmt.Errorf("directory %s: %w", parent, err)
+	}
+	err = checkDirChain(resolved)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrInsecure) && stickyRootFolder(resolved) && checkDirChain(filepath.Dir(resolved)) == nil {
+		return nil
+	}
+	reason := strings.TrimPrefix(err.Error(), ErrInsecure.Error()+": ")
+	for _, cut := range []string{": run ", "; move"} {
+		if i := strings.Index(reason, cut); i >= 0 {
+			reason = reason[:i]
+		}
+	}
+	return fmt.Errorf("%w: cannot create %s: %s; choose a location inside a folder only you can write to",
+		ErrInsecure, target, reason)
 }
 
 func ownedByRootOrEuid(fi fs.FileInfo) bool {

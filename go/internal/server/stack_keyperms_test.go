@@ -130,3 +130,43 @@ func TestStackHarnessKeyThroughLinks(t *testing.T) {
 		t.Errorf("a chain with a hop in a 0777 folder: %v", err)
 	}
 }
+
+// RGT-546 review: an HMAC key delivered by systemd LoadCredential= (root-owned,
+// group-readable through an ACL, 0440, on a read-only tmpfs) is accepted like
+// the file provider accepts its master credential. A real credential cannot
+// be made without root, so the credential check is stood in for: the test
+// shows that serve asks for the credential rule (Options.Credential) at all.
+func TestStackHarnessKeyFromCredential(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root: ownership rules differ")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hk := filepath.Join(dir, "harness-credential")
+	if err := os.WriteFile(hk, []byte(strings.Repeat("ab", 32)+"\n"), 0o440); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hk, 0o440); err != nil {
+		t.Fatal(err)
+	}
+	// Without the credential rule a group-readable key is refused...
+	if _, err := openCapStack(t, StackOptions{HarnessKeyFile: hk}); !errors.Is(err, secfile.ErrInsecure) {
+		t.Fatalf("a 0440 key that is not a credential: %v", err)
+	}
+	// ...and accepted when it looks like what systemd delivers.
+	var asked []string
+	secfile.SetCredentialCheckForTest(t.Cleanup, func(p string) error { asked = append(asked, p); return nil })
+	if _, err := openCapStack(t, StackOptions{HarnessKeyFile: hk}); err != nil {
+		t.Fatalf("a credential-looking HMAC key: %v", err)
+	}
+	if len(asked) == 0 {
+		t.Fatal("the credential rule was never consulted")
+	}
+	// A credential that fails the rule is still refused, with the container advice.
+	secfile.SetCredentialCheckForTest(t.Cleanup, func(string) error { return errors.New("not on a tmpfs") })
+	if _, err := openCapStack(t, StackOptions{HarnessKeyFile: hk}); !errors.Is(err, secfile.ErrInsecure) {
+		t.Fatalf("a 0440 key that fails the credential rule: %v", err)
+	}
+}

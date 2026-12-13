@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // RGT-546 (review): every link on the way is checked, not only the folder
@@ -77,8 +78,15 @@ func TestResolveLinksChecksEveryHop(t *testing.T) {
 	a, b := filepath.Join(safe2, "la"), filepath.Join(safe2, "lb")
 	_ = os.Symlink(b, a)
 	_ = os.Symlink(a, b)
-	if _, err := ResolveLinks(a); err == nil || !strings.Contains(err.Error(), "symbolic links") {
-		t.Errorf("link loop: %v", err)
+	loop := make(chan error, 1)
+	go func() { _, err := ResolveLinks(a); loop <- err }()
+	select {
+	case err := <-loop:
+		if err == nil || !strings.Contains(err.Error(), "symbolic links") {
+			t.Errorf("link loop: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ResolveLinks does not stop on a link loop (hop limit broken)")
 	}
 
 	// OpenSecret goes through the same walk: a private key reached through
@@ -147,6 +155,16 @@ func TestResolveLinksStickyRootFolder(t *testing.T) {
 	if got, err := ResolveLinks(direct); err != nil || got != resolveReal(t, key) {
 		t.Errorf("link in /tmp: %q, %v", got, err)
 	}
+	// The same link, if it belonged to SOMEONE ELSE (the sticky bit stops
+	// others from re-pointing a link only when its owner is root or us): the
+	// process pretends to run as another uid, so the link looks foreign.
+	realEuid := geteuid
+	geteuid = func() int { return realEuid() + 1 }
+	_, ferr := ResolveLinks(direct)
+	geteuid = realEuid
+	if !errors.Is(ferr, ErrInsecure) {
+		t.Errorf("a link owned by another user in a sticky folder: %v", ferr)
+	}
 	// CheckEntryDir: a public-key-like file directly in /tmp owned by us.
 	f := filepath.Join("/tmp", filepath.Base(link)+"-pub")
 	if err := os.WriteFile(f, []byte("p"), 0o644); err != nil {
@@ -164,5 +182,132 @@ func TestResolveLinksStickyRootFolder(t *testing.T) {
 	defer os.Remove(s)
 	if _, err := OpenSecret(s, Options{}); !errors.Is(err, ErrInsecure) {
 		t.Errorf("secret directly in /tmp: %v", err)
+	}
+}
+
+// The sticky folder's own parents must still pass: a "root-owned sticky"
+// folder inside a world-writable one (the seam stands in for root ownership)
+// is refused, so the exception cannot be reached through an unsafe parent.
+func TestStickyRootFolderParentsStillChecked(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses the ownership rules under test")
+	}
+	root := keyDir(t)
+	parent := filepath.Join(root, "shared")
+	sticky := filepath.Join(parent, "mount")
+	for _, d := range []string{parent, sticky} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(parent, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sticky, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(root, "k")
+	writeKey(t, key, 0o600)
+	link := filepath.Join(sticky, "k")
+	if err := os.Symlink(key, link); err != nil {
+		t.Fatal(err)
+	}
+	realSticky := resolveReal(t, sticky)
+	old := stickyRootFolderFn
+	stickyRootFolderFn = func(d string) bool { return d == realSticky }
+	defer func() { stickyRootFolderFn = old }()
+	if _, err := ResolveLinks(link); !errors.Is(err, ErrInsecure) {
+		t.Fatalf("sticky folder under a world-writable parent: %v", err)
+	}
+	// With a safe parent the same layout is accepted (the seam test itself works).
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveLinks(link); err != nil {
+		t.Fatalf("sticky folder under a safe parent: %v", err)
+	}
+}
+
+// RGT-546 review LOW-2: a folder that does not exist yet is judged by its
+// nearest existing parent AS A PARENT: a root-owned sticky world-writable one
+// (/tmp) passes, a world-writable non-sticky one does not, and the refusal
+// never tells you to chmod the shared parent.
+func TestCheckCreatableNewFolderUnderSharedParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses the ownership rules under test")
+	}
+	if stickyRootFolder("/tmp") && checkDirChain("/") == nil {
+		missing := filepath.Join("/tmp", "rgt-new-"+filepath.Base(t.TempDir()), "sub")
+		if err := CheckCreatable(missing); err != nil {
+			t.Errorf("a new folder under /tmp: %v", err)
+		}
+		if err := CheckCreatable("/tmp"); !errors.Is(err, ErrInsecure) {
+			t.Errorf("/tmp itself as the key folder: %v", err)
+		}
+	}
+	root := keyDir(t)
+	for _, mode := range []os.FileMode{0o777, 0o775, 0o757} {
+		shared := filepath.Join(root, "shared"+mode.String())
+		if err := os.Mkdir(shared, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(shared, mode); err != nil {
+			t.Fatal(err)
+		}
+		err := CheckCreatable(filepath.Join(shared, "new", "deeper"))
+		if !errors.Is(err, ErrInsecure) {
+			t.Errorf("a new folder under a %v non-sticky parent: %v", mode, err)
+			continue
+		}
+		if strings.Contains(err.Error(), "chmod") || strings.Contains(err.Error(), "chown") || !strings.Contains(err.Error(), "writable") {
+			t.Errorf("the refusal advises changing the shared parent, or lost its reason: %v", err)
+		}
+	}
+}
+
+// RGT-546 review LOW-3: CheckDir and CheckCreatable look at the folder of
+// every symlink on the way (gw2/link -> a 0700 folder: gw2 is group-writable,
+// so anyone in the group can re-point link).
+func TestCheckDirChecksLinkFolders(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses the ownership rules under test")
+	}
+	root := keyDir(t)
+	safe := filepath.Join(root, "safe")
+	gw := filepath.Join(root, "gw2")
+	for _, d := range []string{safe, gw} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(gw, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(gw, "link")
+	if err := os.Symlink(safe, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckDir(link); !errors.Is(err, ErrInsecure) {
+		t.Errorf("CheckDir through a link in a group-writable folder: %v", err)
+	}
+	if err := CheckCreatable(filepath.Join(link, "new")); !errors.Is(err, ErrInsecure) {
+		t.Errorf("CheckCreatable through a link in a group-writable folder: %v", err)
+	}
+	if err := EnsureDir(filepath.Join(link, "made")); !errors.Is(err, ErrInsecure) {
+		t.Errorf("EnsureDir through a link in a group-writable folder: %v", err)
+	}
+	if err := CreateSecret(filepath.Join(link, "s"), []byte("x")); !errors.Is(err, ErrInsecure) {
+		t.Errorf("CreateSecret through a link in a group-writable folder: %v", err)
+	}
+	// A link in a safe folder is fine.
+	ok := filepath.Join(root, "oklink")
+	if err := os.Symlink(safe, ok); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckDir(ok); err != nil {
+		t.Errorf("CheckDir through a link in a safe folder: %v", err)
+	}
+	if err := CheckCreatable(filepath.Join(ok, "new")); err != nil {
+		t.Errorf("CheckCreatable through a link in a safe folder: %v", err)
 	}
 }

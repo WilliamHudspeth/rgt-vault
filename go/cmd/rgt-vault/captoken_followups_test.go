@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
 // RGT-546 (PR #72 review): when the public key cannot be written, keygen
@@ -157,5 +159,91 @@ func TestInitHarnessKeyFolderCheckedFirst(t *testing.T) {
 	}
 	if _, err := os.Stat(e.db); !os.IsNotExist(err) {
 		t.Fatalf("the vault was created before the harness key folder was checked: %v", err)
+	}
+}
+
+// stickyTmp skips unless /tmp is a world-writable sticky folder owned by root
+// and returns a unique, not yet existing folder name inside it.
+func stickyTmpSubdir(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX modes, non-root")
+	}
+	fi, err := os.Lstat("/tmp")
+	if err != nil || fi.Mode()&os.ModeSticky == 0 || fi.Mode().Perm()&0o002 == 0 {
+		t.Skip("/tmp is not a world-writable sticky folder here")
+	}
+	d := filepath.Join("/tmp", "rgt-new-"+filepath.Base(t.TempDir()))
+	t.Cleanup(func() { _ = os.RemoveAll(d) })
+	return d
+}
+
+// RGT-546 review LOW-2: a NEW folder under a shared root-owned sticky parent
+// such as /tmp is fine (serve accepts a key in a new 0700 folder there); the
+// check must not refuse it with advice to chmod /tmp.
+func TestKeyFoldersNewUnderStickyTmp(t *testing.T) {
+	d := stickyTmpSubdir(t)
+	e := newVaultEnv(t)
+	hk := filepath.Join(d, "harness.key")
+	if code, _, stderr := runCLI(t, "", e.args(e.initArgs("--harness-key-file", hk)...)...); code != 0 {
+		t.Fatalf("init --harness-key-file in a new folder under /tmp: %d %q", code, stderr)
+	}
+	if _, err := os.Stat(hk); err != nil {
+		t.Fatal(err)
+	}
+	// serve's loader accepts it.
+	if _, err := secfile.OpenSecret(hk, secfile.Options{}); err != nil {
+		t.Fatalf("serve would refuse the key: %v", err)
+	}
+	isolateEnv(t)
+	d2 := d + "-pub"
+	t.Cleanup(func() { _ = os.RemoveAll(d2) })
+	priv, pub := filepath.Join(privateDir(t), "a.key"), filepath.Join(d2, "a.pub")
+	if code, _, stderr := runCLI(t, "", "captoken", "keygen", "--out-private", priv, "--out-public", pub); code != 0 {
+		t.Fatalf("keygen --out-public in a new folder under /tmp: %d %q", code, stderr)
+	}
+}
+
+// RGT-546 review LOW-3: a link in a group-writable folder is a hop whoever is
+// in the group can re-point, even if it points at a 0700 folder. The checks
+// before writing look at it, so nothing is created on refusal.
+func TestKeyFoldersThroughUnsafeLinkRefusedFirst(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX modes, non-root")
+	}
+	e := newVaultEnv(t)
+	gw := filepath.Join(e.dir, "gw2")
+	safe := filepath.Join(e.dir, "safe")
+	for _, d := range []string{gw, safe} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(gw, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(gw, "link")
+	if err := os.Symlink(safe, link); err != nil {
+		t.Fatal(err)
+	}
+
+	hk := filepath.Join(link, "harness.key")
+	code, _, stderr := runCLI(t, "", e.args(e.initArgs("--harness-key-file", hk)...)...)
+	if code == 0 || !strings.Contains(stderr, "nothing was created") {
+		t.Fatalf("init through a link in a group-writable folder: %d %q", code, stderr)
+	}
+	if _, err := os.Lstat(filepath.Join(safe, "harness.key")); !os.IsNotExist(err) {
+		t.Fatalf("the harness key was written: %v", err)
+	}
+
+	priv, pub := filepath.Join(e.dir, "a.key"), filepath.Join(link, "pub.pem")
+	code, _, stderr = runCLI(t, "", "captoken", "keygen", "--out-private", priv, "--out-public", pub)
+	if code == 0 || !strings.Contains(stderr, "nothing was created") {
+		t.Fatalf("keygen through a link in a group-writable folder: %d %q", code, stderr)
+	}
+	for _, p := range []string{priv, filepath.Join(safe, "pub.pem")} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s was written before the check: %v", p, err)
+		}
 	}
 }

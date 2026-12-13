@@ -208,11 +208,17 @@ A mounted secret is usually root-owned, and Kubernetes sets its
 mode (`defaultMode`) and group (`fsGroup`), so a key that a non-root process may read is group-readable, which
 the "no group or other bits" rule refuses (`chmod 600` cannot be done on a read-only mount). Two layouts work:
 
-1. Run the container as root and mount the secret with `defaultMode: 0400`
-   (`secret.defaultMode: 256`). The key is then owned by the user that reads it, with no group or other bits.
-2. Keep a non-root user and add an init container that copies the secret into an `emptyDir` (mode 0700, owned
-   by that user: `securityContext.fsGroup` unset, `chown`/`chmod 0400` in the init container) and point
-   `--master-key-file` / `--harness-key-file` at the copy.
+1. Run the container as root and mount the secret with `defaultMode: 0400` (`secret.defaultMode: 256`) and
+   **without `fsGroup`**. The key is then owned by the user that reads it, with no group or other bits. (A
+   root-owned 0440 key whose group is the `fsGroup` is refused even for root.)
+2. Keep a non-root user and add an init container that copies the secret to a folder only the service user can
+   write to. The folder must be owned by the service user with mode 0700 itself: a normal disk-backed
+   `emptyDir` is root-owned 0777, so a 0700 subfolder inside it is refused (its ancestor is world-writable),
+   and a non-root init container cannot `chown`/`chmod` it. So the init container runs as root
+   (`securityContext.runAsUser: 0`) and does `chown <uid> /keys && chmod 700 /keys && install -o <uid> -m 0400
+   /secret/key /keys/key`, with `/keys` the `emptyDir` mount. Alternative: `emptyDir: {medium: Memory}`
+   (a root-owned 1777 tmpfs, accepted as a parent) with a 0700 subfolder made by the init container.
+   Point `--master-key-file` / `--harness-key-file` at the copy.
 
 Not accepted: a root-owned 0440 file with `fsGroup`, because rgt-vault cannot tell a group that holds only the
 service from a group that holds other users; accepting it would make the mode check meaningless. (The systemd

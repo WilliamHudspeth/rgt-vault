@@ -324,3 +324,48 @@ func TestConfirmCleansOrphanTempFiles(t *testing.T) {
 		t.Fatalf("key damaged: %v", err)
 	}
 }
+
+// RGT-546 review LOW-1: the temp-file cleanup matches exact names. A key
+// called master[12].key must not delete the in-progress temp file of ANOTHER
+// key (master1.key) in the same folder, which is under that key's own lock.
+func TestOrphanCleanupMatchesExactNames(t *testing.T) {
+	dir := secureDir(t)
+	path := filepath.Join(dir, "master[12].key")
+	mp, err := NewFileProvider(FileOptions{Path: path, Getenv: env(nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := mp.(*FileProvider)
+	t.Cleanup(func() { _ = p.Close() })
+	if err := p.BindVault("vault-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.BootstrapMasterSecret(); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := p.GetMasterSecret()
+	mine := filepath.Join(dir, ".master[12].key.tmp-0123456789abcdef")
+	others := []string{
+		filepath.Join(dir, ".master1.key.tmp-0123456789abcdef"),                  // the glob would match it
+		filepath.Join(dir, ".master[12].key.tmp-0123456789abcdeX"),               // not hex
+		filepath.Join(dir, ".master[12].key.tmp-0123456789abcdef0"),              // too long
+		filepath.Join(dir, ".master[12].key.prev.vault-id.tmp-short"),            // too short
+		filepath.Join(dir, ".master[12].key.tmp-0123456789abcdef.prev.vault-id"), // a different file
+	}
+	for _, f := range append([]string{mine}, others...) {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.ConfirmMasterSecret("vault-1", key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(mine); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("this key's orphan temp file survived")
+	}
+	for _, f := range others {
+		if _, err := os.Lstat(f); err != nil {
+			t.Errorf("%s was removed: %v", filepath.Base(f), err)
+		}
+	}
+}
