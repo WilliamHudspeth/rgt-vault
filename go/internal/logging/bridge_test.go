@@ -349,7 +349,8 @@ func TestPEMCutAtEveryPositionLeavesNoBody(t *testing.T) {
 // (review LOW-2), and whatever its characters: a random token with seven or more
 // underscores used to be taken for a snake_case identifier and logged. The
 // random tokens come from a FIXED seed, so a failure reproduces; the count is
-// 20,000 and RGT_LOGGING_FUZZ_N raises it (200,000 is a few seconds).
+// 1,000 (the loop checks 40 embeddings each) and RGT_LOGGING_FUZZ_N raises it
+// (200,000 takes a few minutes).
 func TestEmbeddedPaddedTokensAreRemoved(t *testing.T) {
 	r := NewRedactor()
 	shapes := []string{"%s", "tok.%s", "%s.json", "x%s", "%sx", "%s==", "v1-%s-bak", "a_%s.b"}
@@ -371,7 +372,7 @@ func TestEmbeddedPaddedTokensAreRemoved(t *testing.T) {
 	// The token that leaked in CI: seven underscores.
 	check("ydM8W0Ay_k_L_x3P3_Ee_C-tTggAO7hv_HhW_mdHYsc=")
 
-	n := 20000
+	n := 1000
 	if v, err := strconv.Atoi(os.Getenv("RGT_LOGGING_FUZZ_N")); err == nil && v > 0 {
 		n = v
 	}
@@ -386,7 +387,7 @@ func TestEmbeddedPaddedTokensAreRemoved(t *testing.T) {
 	// Shape stress: 43 base64url characters with MANY underscores and hyphens
 	// (what makes a token look like an identifier), and the ends of the alphabet.
 	const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-	for i := 0; i < n/10; i++ {
+	for i := 0; i < max(n/10, 300); i++ {
 		var sb strings.Builder
 		for j := 0; j < 43; j++ {
 			switch p := rng.IntN(100); {

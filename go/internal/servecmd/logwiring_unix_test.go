@@ -13,13 +13,20 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/tlstest"
 )
 
-func reopenLogFile(t *testing.T, r *tlsRun) {
+// reopenLogFile sends SIGHUP five times, each one only after the previous was
+// handled (a "log file reopened" record in the file). A signal still in flight
+// when the daemon stops would arrive with no handler left and kill the test
+// binary ("signal: hangup") under load.
+func reopenLogFile(t *testing.T, logPath string) {
 	t.Helper()
-	for i := 0; i < 10; i++ {
+	for i := 1; i <= 5; i++ {
 		if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(5 * time.Millisecond)
+		waitFor(t, "the SIGHUP to be handled", func() bool {
+			b, _ := os.ReadFile(logPath)
+			return strings.Count(string(b), "log file reopened") >= i
+		})
 	}
 }
 
