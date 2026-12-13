@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -242,23 +243,47 @@ func TestConcurrentFirstOpenKill9(t *testing.T) {
 			}
 			cmd := exec.Command(os.Args[0], "-test.run=^TestConcurrentOpenKillHelper$", "-test.count=1")
 			cmd.Env = append(os.Environ(), envKillDir+"="+dir, envKillPoint+"="+point)
+			// The child's output is read only after Wait has returned (exec's
+			// copy goroutines finish before it does): `done` is closed after
+			// result is set, and nothing reads result before it sees `done`.
 			var childOut bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &childOut, &childOut
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
 			var (
-				waited  = make(chan struct{})
-				waitErr error
+				done   = make(chan struct{})
+				result string // "<exit status>\n<output>", valid after <-done
 			)
-			go func() { waitErr = cmd.Wait(); close(waited) }()
-			t.Cleanup(func() { _ = cmd.Process.Kill(); <-waited })
-			// childGone fails the test with what the child said and how it
-			// ended: a child that exits before the kill means the scenario
-			// "killed while holding the lock" was NOT tested.
+			go func() {
+				err := cmd.Wait()
+				result = fmt.Sprintf("%v\n%s", err, childOut.String())
+				close(done)
+			}()
+			t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
+			exited := func() bool {
+				select {
+				case <-done:
+					return true
+				default:
+					return false
+				}
+			}
+			// report is what the child said and how it ended, waiting briefly
+			// for a child that is on its way out.
+			report := func() string {
+				select {
+				case <-done:
+					return result
+				case <-time.After(5 * time.Second):
+					return "(the child is still running)"
+				}
+			}
+			// A child that ends before the kill means the scenario "killed
+			// while holding the lock" was NOT tested: say why.
 			childGone := func(when string) {
 				t.Helper()
-				t.Fatalf("the child exited %s (%v); it must stay parked until it is killed. Its output:\n%s", when, waitErr, childOut.String())
+				t.Fatalf("the child exited %s; it must stay parked until it is killed. Exit status and output:\n%s", when, report())
 			}
 
 			// 1. Readiness: the child says it is parked (marker file), or it died.
@@ -268,39 +293,44 @@ func TestConcurrentFirstOpenKill9(t *testing.T) {
 				if _, err := os.Stat(marker); err == nil {
 					break
 				}
-				select {
-				case <-waited:
+				if exited() {
 					childGone("before it reached the stall point")
-				default:
 				}
 				if time.Now().After(deadline) {
-					t.Fatalf("the child never reached the stall point; its output so far:\n%s", childOut.String())
+					_ = cmd.Process.Kill() // then read its output: only after it is gone
+					t.Fatalf("the child never reached the stall point. Exit status and output:\n%s", report())
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
 			// 2. It is parked, alive, and really holds what it should hold.
-			select {
-			case <-waited:
+			if exited() {
 				childGone("right after it reached the stall point")
-			default:
 			}
 			_, kcErr := os.Stat(filepath.Join(dir, "keychain.json"))
 			if (point == "created") != (kcErr == nil) {
 				t.Fatalf("keychain.json present = %v at stall point %q", kcErr == nil, point)
 			}
-			if unlock, err := secfile.TryLock(filepath.Join(dir, "keychain.json.init.lock"), 50*time.Millisecond); err == nil {
+			lockPath := filepath.Join(dir, "keychain.json.init.lock")
+			if unlock, err := secfile.TryLock(lockPath, 50*time.Millisecond); err == nil {
 				unlock()
-				t.Fatalf("the child is parked at %q but does not hold the init lock", point)
+				// The lock is free: either the child died after the check above
+				// (its lock went with it) or it never held it. Say which.
+				t.Fatalf("the child is parked at %q but does not hold the init lock. Exit status and output:\n%s", point, report())
 			} else if !errors.Is(err, secfile.ErrLockTimeout) {
 				t.Fatalf("lock probe: %v", err)
 			}
 
-			// 3. The openers start, and the test waits until every one of them
-			// has seen "no keychain" (it is about to queue on the init lock)
-			// before it kills the child.
-			var wg sync.WaitGroup
-			errs := make([]error, n)
-			queued := make(chan struct{}, n)
+			// 3. The openers start. In the bootstrap case they must queue on the
+			// lock the child holds: all but one use a polling stand-in for the
+			// blocking lock (same flock, retried every 10 ms) that counts its
+			// failed attempts, so the test KNOWS they are waiting on another
+			// process; the last one uses the production blocking Lock.
+			var (
+				wg      sync.WaitGroup
+				errs    = make([]error, n)
+				waiting [n]atomic.Int64 // failed attempts per polling opener
+				queued  = make(chan struct{}, n)
+			)
 			for i := 0; i < n; i++ {
 				wg.Add(1)
 				go func(i int) {
@@ -308,6 +338,21 @@ func TestConcurrentFirstOpenKill9(t *testing.T) {
 					cfg := Config{DBPath: filepath.Join(dir, "vault.db"),
 						Provider: providerstest.NewMemoryFixed(key), PolicyYAML: allowAllPolicy, KDFParams: testParams, RateLimit: 1_000_000}
 					cfg.testKeychainSeenMissing = func(string) { queued <- struct{}{} }
+					if i < n-1 {
+						cfg.testInitLock = func(path string) (func(), error) {
+							for {
+								unlock, err := secfile.TryLock(path, 0)
+								if err == nil {
+									return unlock, nil
+								}
+								if !errors.Is(err, secfile.ErrLockTimeout) {
+									return nil, err
+								}
+								waiting[i].Add(1)
+								time.Sleep(10 * time.Millisecond)
+							}
+						}
+					}
 					v, err := Open(context.Background(), cfg)
 					if err != nil {
 						errs[i] = err
@@ -319,8 +364,7 @@ func TestConcurrentFirstOpenKill9(t *testing.T) {
 				}(i)
 			}
 			if point == "bootstrap" {
-				// No keychain.json yet: every opener sees "missing" and queues on
-				// the init lock the child holds.
+				// No keychain.json yet: every opener sees "missing" and queues.
 				for i := 0; i < n; i++ {
 					select {
 					case <-queued:
@@ -328,14 +372,24 @@ func TestConcurrentFirstOpenKill9(t *testing.T) {
 						t.Fatalf("only %d of %d openers reached the init lock", i, n)
 					}
 				}
-				time.Sleep(100 * time.Millisecond) // from "about to lock" to "blocked in flock"
+				for i := 0; i < n-1; i++ { // each polling opener has been refused the lock
+					for waiting[i].Load() == 0 {
+						if exited() {
+							childGone("while the openers were queued behind it")
+						}
+						if time.Now().After(deadline.Add(60 * time.Second)) {
+							t.Fatalf("opener %d never waited for the init lock", i)
+						}
+						time.Sleep(2 * time.Millisecond)
+					}
+				}
 			} else {
 				// keychain.json exists: the openers load it and finish WITHOUT the
 				// lock, while the child is still parked holding it.
-				done := make(chan struct{})
-				go func() { wg.Wait(); close(done) }()
+				finished := make(chan struct{})
+				go func() { wg.Wait(); close(finished) }()
 				select {
-				case <-done:
+				case <-finished:
 				case <-time.After(60 * time.Second):
 					t.Fatalf("the openers did not finish while the child held the lock after creating keychain.json")
 				}
@@ -345,17 +399,15 @@ func TestConcurrentFirstOpenKill9(t *testing.T) {
 					}
 				}
 			}
-			select {
-			case <-waited:
+			if exited() {
 				childGone("while the openers were queued behind it")
-			default:
 			}
 
 			// 4. kill -9 the lock holder; the lock dies with it.
 			if err := cmd.Process.Kill(); err != nil {
-				t.Fatalf("kill: %v (the child had already ended: %v)\n%s", err, waitErr, childOut.String())
+				t.Fatalf("kill: %v. Exit status and output:\n%s", err, report())
 			}
-			<-waited
+			<-done
 			wg.Wait()
 			for i, err := range errs {
 				if err != nil {
