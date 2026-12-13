@@ -280,6 +280,39 @@ func TestCheckProtectedFile(t *testing.T) {
 	}
 }
 
+// CheckWriteProtectedFile also refuses an entry that lets another account
+// write or append (RGT-510 review); reading, and the checks of the freeze file,
+// still hold. Mutation check: using fileRemoveMask lets "users write" pass.
+func TestCheckWriteProtectedFile(t *testing.T) {
+	dir := t.TempDir()
+	me := meSID(t)
+	f := filepath.Join(dir, "state")
+	if err := CheckWriteProtectedFile(f); err != nil {
+		t.Fatalf("a missing file must be fine: %v", err)
+	}
+	if err := os.WriteFile(f, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := "D:P(A;;FA;;;" + me + ")(A;;FA;;;SY)"
+	setDACL(t, f, base+"(A;;FR;;;BU)")
+	if err := CheckWriteProtectedFile(f); err != nil {
+		t.Fatalf("read access for others is not a write: %v", err)
+	}
+	for name, extra := range map[string]string{
+		"users write data": "(A;;0x2;;;BU)",
+		"users append":     "(A;;0x4;;;BU)",
+		"users generic w":  "(A;;GW;;;BU)",
+		"users modify":     "(A;;0x1301bf;;;BU)",
+		"users delete":     "(A;;0x10000;;;BU)",
+		"everyone full":    "(A;;FA;;;WD)",
+	} {
+		setDACL(t, f, base+extra)
+		if err := CheckWriteProtectedFile(f); err == nil || !strings.Contains(err.Error(), "state file") {
+			t.Errorf("%s: accepted or unclear: %v", name, err)
+		}
+	}
+}
+
 // RealPath resolves 8.3 short names and a subst drive (RGT-553 review LOW-5).
 func TestRealPathShortNames(t *testing.T) {
 	base := t.TempDir()

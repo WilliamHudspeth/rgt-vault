@@ -463,3 +463,19 @@ func TestStateYoungSecretStartsWithoutTheColdStartWait(t *testing.T) {
 		t.Fatalf("an hour old secret with no state file = %v, want replay", r)
 	}
 }
+
+// A secret "created" in the future (clock skew, a copied mtime) is treated as
+// unknown, so the cold-start guard still applies. Mutation check: dropping the
+// age >= 0 test makes the future timestamp count as young and fails this test.
+func TestStateFutureEnrolledAtDoesNotDisableTheGuard(t *testing.T) {
+	at := time.Unix(stateTestNow, 0)
+	code, _ := Generate(stateSecret(), at)
+	v, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(filepath.Join(t.TempDir(), "s")),
+		WithClock(func() time.Time { return at }), WithEnrolledAt(at.Add(48*time.Hour)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := v.VerifyResultAt(code, at); r != ResultReplay {
+		t.Fatalf("a secret dated 48 h in the future = %v, want the cold-start refusal", r)
+	}
+}

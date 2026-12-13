@@ -116,6 +116,7 @@ func (h *Handlers) reportApprovalFailure(w http.ResponseWriter, r *http.Request,
 
 	var ce *approval.CodeError
 	var te *approval.ThrottleError
+	var ue *approval.UnavailableError
 	switch {
 	case errors.As(err, &ce):
 		kind := approval.EventBadCode
@@ -133,6 +134,9 @@ func (h *Handlers) reportApprovalFailure(w http.ResponseWriter, r *http.Request,
 		w.Header().Set("Retry-After", strconv.Itoa(int(te.RetryAfter.Seconds())+1))
 		row(approval.EventThrottled, " reason=operator locked out")
 	case errors.Is(err, approval.ErrVerifierUnavailable):
+		if errors.As(err, &ue) && ue.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(int(ue.RetryAfter.Seconds())+1))
+		}
 		row(approval.EventVerifierUnavailable, " reason=TOTP verifier state unusable; code not counted")
 	case errors.Is(err, approval.ErrSeparationOfDuties):
 		row(approval.EventSeparation, " reason=requester cannot approve its own request")

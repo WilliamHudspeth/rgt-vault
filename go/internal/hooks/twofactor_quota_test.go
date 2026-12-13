@@ -136,3 +136,23 @@ func TestTwoFactorReplayQuotaHitIsObserved(t *testing.T) {
 		t.Fatalf("no event a minute later: %d", len(evs))
 	}
 }
+
+// The observer is reachable from the production constructor, not only from
+// NewTwoFactorHook (Kilo, round 2). Mutation check: not passing it on in
+// fromConfig fails this test.
+func TestFromConfigWiresTheReplayObserver(t *testing.T) {
+	var got []captoken.ReplayEvent
+	h, err := FromConfig(Config{Mode: "two_factor", TwoFactor: &TwoFactorConfig{SharedSecret: string(testKey)},
+		ReplayObserver: func(e captoken.ReplayEvent) { got = append(got, e) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	th := h.(*TwoFactorHook)
+	th.quota = 1
+	far := time.Now().Unix() + 3600
+	th.accept("a", "id-1", far, "ok")
+	th.accept("a", "id-2", far, "ok")
+	if len(got) != 1 || got[0].Kind != captoken.ReplayAgentQuota || got[0].Agent != "a" {
+		t.Fatalf("events = %+v", got)
+	}
+}

@@ -95,7 +95,10 @@ func TestVerifierStateFailureIsNotABadCode(t *testing.T) {
 		t.Skip("POSIX modes")
 	}
 	var secretPath string
-	e := newH2Env(t, func(so *StackOptions) { secretPath = so.TOTPSecretFile })
+	e := newH2Env(t, func(so *StackOptions) {
+		secretPath = so.TOTPSecretFile
+		so.ApprovalUnavailableBackoff = 100 * time.Millisecond
+	})
 	e.seed("prod", "guarded", "SENTINEL", true)
 	done := e.useAsync("prod", "guarded")
 	id := e.pending(1)[0]["request_id"].(string)
@@ -103,11 +106,18 @@ func TestVerifierStateFailureIsNotABadCode(t *testing.T) {
 	if err := os.Chmod(secretPath+".state", 0o644); err != nil {
 		t.Fatal(err)
 	}
+	sawRetryAfter := false
 	for i := 0; i < 15; i++ { // more than the request cap (5) and the operator cap (10)
-		code, body, _ := e.approve(e.opA, id, e.goodCode())
+		code, body, hdr := e.approve(e.opA, id, e.goodCode())
+		if hdr.Get("Retry-After") != "" {
+			sawRetryAfter = true // the verifier is being rested: the answer says when to retry
+		}
 		if code != 503 || body["error"] != "ApprovalVerifierUnavailable" && !strings.Contains(fmt.Sprint(body), "ApprovalVerifierUnavailable") {
 			t.Fatalf("attempt %d: %d %v", i, code, body)
 		}
+	}
+	if !sawRetryAfter {
+		t.Fatal("no answer carried Retry-After while the verifier was being rested")
 	}
 	if n := e.notes.count(approval.EventVerifierUnavailable); n < 1 {
 		t.Fatalf("no %s event: %v", approval.EventVerifierUnavailable, e.notes.kinds())
@@ -120,10 +130,12 @@ func TestVerifierStateFailureIsNotABadCode(t *testing.T) {
 	if len(e.pending(1)) != 1 {
 		t.Fatal("the request did not stay pending")
 	}
-	// Repair the state: the same operator approves at once (not locked out).
+	// Repair the state: after the (short) backoff the same operator approves
+	// (not locked out).
 	if err := os.Chmod(secretPath+".state", 0o600); err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(150 * time.Millisecond)
 	if c, m, _ := e.approve(e.opA, id, e.goodCode()); c != 200 {
 		t.Fatalf("approve after the repair: %d %v", c, m)
 	}

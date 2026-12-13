@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks/pyfmt"
 )
 
@@ -21,6 +22,10 @@ type Config struct {
 	FreezeFile string           `json:"freeze_file" yaml:"freeze_file"`
 	Webhook    *WebhookConfig   `json:"webhook" yaml:"webhook"`
 	TwoFactor  *TwoFactorConfig `json:"two_factor" yaml:"two_factor"`
+	// ReplayObserver, when set, is told when an agent hits its quota in the
+	// two_factor hook's replay cache (not a file setting; the embedding server
+	// supplies it, RGT-510).
+	ReplayObserver captoken.ReplayObserver `json:"-" yaml:"-"`
 }
 
 // WebhookConfig configures the webhook mode.
@@ -104,7 +109,7 @@ func fromConfig(cfg Config, getenv func(string) string) (Hook, error) {
 		if maxTTL == 0 {
 			maxTTL = 3600
 		}
-		th, err := NewTwoFactorHook([]byte(secret), WithMaxTTL(maxTTL))
+		th, err := NewTwoFactorHook([]byte(secret), WithMaxTTL(maxTTL), WithReplayObserver(cfg.ReplayObserver))
 		if err != nil {
 			return nil, err
 		}

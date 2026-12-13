@@ -429,7 +429,7 @@ func (v *ReplayGuardedVerifier) readState() (counter int64, found bool, err erro
 	// Windows: nobody but you, SYSTEM and the administrators may change or
 	// delete it or its ACL (a no-op elsewhere; the mode check above is the
 	// Unix equivalent).
-	if err := secfile.CheckProtectedFile(path); err != nil {
+	if err := secfile.CheckWriteProtectedFile(path); err != nil {
 		return -1, false, fmt.Errorf("TOTP state file: %w", err)
 	}
 	f, err := os.Open(path)
@@ -480,8 +480,15 @@ func (v *ReplayGuardedVerifier) loadState() error {
 		return err
 	}
 	now := v.p.now()
-	young := !v.p.enrolledAt.IsZero() &&
-		now.Sub(v.p.enrolledAt) < time.Duration((v.p.window+1)*v.p.period)*time.Second
+	age := now.Sub(v.p.enrolledAt)
+	if !v.p.enrolledAt.IsZero() && age < 0 {
+		// A creation time in the future (clock skew, a file copied with its
+		// timestamp, the clock set back) proves nothing: the guard applies.
+		logging.For("totp").Warn("the TOTP secret file's time is in the future; ignoring it for the cold-start guard",
+			slog.String("state", filepath.Base(v.p.stateFile)))
+	}
+	young := !v.p.enrolledAt.IsZero() && age >= 0 &&
+		age < time.Duration((v.p.window+1)*v.p.period)*time.Second
 	if !found && !young {
 		n = stepAt(now, v.p.period) + int64(v.p.window)
 		logging.For("totp").Warn("no TOTP state file: refusing every code of the current time step and its window "+

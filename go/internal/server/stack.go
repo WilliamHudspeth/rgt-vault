@@ -87,6 +87,9 @@ type StackOptions struct {
 	// request is refused (429), not queued.
 	ApprovalMaxPending         int
 	ApprovalMaxPendingPerAgent int
+	// ApprovalUnavailableBackoff is how long the broker stops calling an
+	// unusable TOTP verifier after repeated failures (default 10 s).
+	ApprovalUnavailableBackoff time.Duration
 	// TOTPSecretFile is the base32 TOTP secret (rgt-vault enroll-2fa) that
 	// approving a require_2fa secret needs. Optional.
 	TOTPSecretFile string
@@ -391,6 +394,7 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 		opts := []approval.BrokerOption{
 			approval.WithAttemptLimits(o.ApprovalCodeAttempts, o.ApprovalOperatorFails, o.ApprovalLockout),
 			approval.WithPendingLimits(o.ApprovalMaxPending, o.ApprovalMaxPendingPerAgent),
+			approval.WithUnavailableBackoff(o.ApprovalUnavailableBackoff),
 		}
 		if o.ApprovalTimeout > 0 {
 			opts = append(opts, approval.WithTimeout(o.ApprovalTimeout))
@@ -580,7 +584,7 @@ func newHook(o StackOptions) (hooks.Hook, []string, error) {
 				"): another user could delete or redirect the file and lift the freeze")
 		}
 	}
-	h, err := hooks.FromConfig(hooks.Config{Mode: o.HookMode, FreezeFile: freezeFile})
+	h, err := hooks.FromConfig(hooks.Config{Mode: o.HookMode, FreezeFile: freezeFile, ReplayObserver: replayAlerter(o.Notifier)})
 	return h, warnings, err
 }
 

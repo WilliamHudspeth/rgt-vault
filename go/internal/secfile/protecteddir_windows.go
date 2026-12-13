@@ -18,6 +18,7 @@ import (
 // (0x2) and FILE_DELETE_CHILD is 0x40.
 const (
 	rightAddFile     = 0x00000002
+	rightAppendData  = 0x00000004
 	rightDeleteChild = 0x00000040
 	rightDelete      = 0x00010000
 	rightWriteDAC    = 0x00040000
@@ -35,6 +36,9 @@ const (
 	// files in the directory inherit (object-inherit, also when it is
 	// inherit-only) gives on the file made later
 	fileRemoveMask = rightDelete | rightWriteDAC | rightWriteOwner | rightGenericAll
+	// who can also change what is IN the file (a state file whose content is
+	// trusted): fileRemoveMask plus writing and appending data
+	fileWriteMask = fileRemoveMask | rightAddFile | rightAppendData | rightGenericWrt
 )
 
 // CheckProtectedDir checks that dir (a freeze-file directory, say) cannot be
@@ -157,6 +161,19 @@ func evalDirACL(kind, dir string, owner *windows.SID, hasDACL bool, daclErr erro
 // let another account delete it or change its ACL or owner. A missing file
 // is fine.
 func CheckProtectedFile(path string) error {
+	return checkProtectedFile(path, "freeze file", fileRemoveMask)
+}
+
+// CheckWriteProtectedFile is [CheckProtectedFile] for a file whose CONTENT is
+// trusted (the TOTP replay state): on top of deleting it and changing its ACL
+// or owner, no allow entry may let another account write or append to it
+// (FILE_WRITE_DATA, FILE_APPEND_DATA, GENERIC_WRITE). A missing file is fine.
+// Reading is not checked: the content is a counter and a short fingerprint.
+func CheckWriteProtectedFile(path string) error {
+	return checkProtectedFile(path, "state file", fileWriteMask)
+}
+
+func checkProtectedFile(path, kind string, mask uint32) error {
 	if _, err := os.Lstat(path); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -177,7 +194,7 @@ func CheckProtectedFile(path string) error {
 		owner = nil
 	}
 	dacl, _, err := sd.DACL()
-	return evalDirACL("freeze file", path, owner, dacl != nil, err, sd.String(), fileRemoveMask, 0, false, trusted)
+	return evalDirACL(kind, path, owner, dacl != nil, err, sd.String(), mask, 0, false, trusted)
 }
 
 // writerACE returns the account an ACE gives access that matters to, or ""
