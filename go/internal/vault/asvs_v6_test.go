@@ -19,6 +19,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/cryptopolicy"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/keychain"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 )
 
@@ -105,10 +106,8 @@ func TestASVSV6_VaultCiphertextStructure12ByteNonce(t *testing.T) {
 
 	// Manually decrypt the raw SQLite BLOB using stdlib AES-256-GCM directly
 	// to prove wire format and AAD binding independently of internal/crypto.
-	v.mu.RLock()
-	dek := append([]byte(nil), v.dek...)
-	v.mu.RUnlock()
-	defer keychain.Wipe(dek)
+	dek := v.activeDEKForTest(t)
+	defer memwipe.Wipe(dek)
 
 	if len(dek) != 32 {
 		t.Fatalf("DEK length = %d, want 32 (AES-256)", len(dek))
@@ -218,10 +217,8 @@ func TestASVSV6_VaultPlaintextAndDEKNeverOnDisk(t *testing.T) {
 		t.Fatalf("SetSecret: %v", err)
 	}
 
-	v.mu.RLock()
-	dek := append([]byte(nil), v.dek...)
-	v.mu.RUnlock()
-	defer keychain.Wipe(dek)
+	dek := v.activeDEKForTest(t)
+	defer memwipe.Wipe(dek)
 
 	// Force a WAL checkpoint and close so everything is flushed into vault.db.
 	if _, err := v.aux.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
@@ -383,7 +380,7 @@ func TestASVSV6_VaultTamperingFailsClosedGenerically(t *testing.T) {
 // TestASVSV6_VaultCloseAndLeaseZeroizeKeyMaterial verifies ASVS 6.4.2 (RGT-408)
 // best-effort zeroization in Go:
 // - Lease() overwrites the plaintext buffer after callback return (and on error);
-// - Close() overwrites v.dek in-place with zero bytes.
+// - Close() drops the DEK cipher and wipes the Manager's DEK.
 func TestASVSV6_VaultCloseAndLeaseZeroizeKeyMaterial(t *testing.T) {
 	ctx := context.Background()
 	prov := &asvsRotatableProvider{secret: bytes.Repeat([]byte{0x55}, 32)}
@@ -434,20 +431,25 @@ func TestASVSV6_VaultCloseAndLeaseZeroizeKeyMaterial(t *testing.T) {
 		}
 	}
 
-	// Capture backing array of v.dek and verify Close() zeroes it in-place.
+	// The vault holds no DEK bytes of its own any more (RGT-517): the one copy
+	// is the keychain.Manager's, which keychain.TestCloseWipes proves is zeroed
+	// in place. Here: Close drops the cipher and the Manager refuses to serve
+	// the DEK.
 	v.mu.RLock()
-	dekBacking := v.dek
+	km := v.km
+	hadCipher := v.dekCipher != nil
 	v.mu.RUnlock()
-	if len(dekBacking) != 32 {
-		t.Fatalf("v.dek len = %d, want 32", len(dekBacking))
+	if !hadCipher {
+		t.Fatal("open vault has no DEK cipher")
 	}
 	if err := v.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	for i, b := range dekBacking {
-		if b != 0 {
-			t.Fatalf("v.dek byte %d not zeroed after Vault.Close (got 0x%02x)", i, b)
-		}
+	if v.dekCipher != nil {
+		t.Fatal("Close kept the DEK cipher")
+	}
+	if _, err := km.ActiveDEK(); !errors.Is(err, keychain.ErrDEKNotLoaded) {
+		t.Fatalf("Manager still serves a DEK after Vault.Close: %v", err)
 	}
 }
 
@@ -483,10 +485,8 @@ func TestASVSV6_VaultRotationAndPolicyAlignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v.mu.RLock()
-	dek1 := append([]byte(nil), v.dek...)
-	v.mu.RUnlock()
-	defer keychain.Wipe(dek1)
+	dek1 := v.activeDEKForTest(t)
+	defer memwipe.Wipe(dek1)
 
 	var ct1 []byte
 	if err := v.aux.QueryRowContext(ctx, "SELECT ciphertext FROM secrets WHERE name = 'rot'").Scan(&ct1); err != nil {
@@ -500,10 +500,8 @@ func TestASVSV6_VaultRotationAndPolicyAlignment(t *testing.T) {
 	if v.KeyEpoch() != 2 {
 		t.Fatalf("KeyEpoch after RotateDEK = %d, want 2", v.KeyEpoch())
 	}
-	v.mu.RLock()
-	dek2 := append([]byte(nil), v.dek...)
-	v.mu.RUnlock()
-	defer keychain.Wipe(dek2)
+	dek2 := v.activeDEKForTest(t)
+	defer memwipe.Wipe(dek2)
 	if bytes.Equal(dek1, dek2) {
 		t.Fatal("RotateDEK did not replace DEK")
 	}

@@ -124,5 +124,23 @@ for gu in rgt-vault-go.service rgt-vault-go-file.service; do
         fi
     done
 done
+# Memory hygiene (RGT-514): both Go units must say LimitCORE=0 and MemorySwapMax=0.
+for gu in rgt-vault-go.service rgt-vault-go-file.service; do
+    for spec in \
+        'LimitCORE|/^LimitCORE=/d' 'LimitCORE|s/^LimitCORE=.*/LimitCORE=infinity/' 'LimitCORE|s/^LimitCORE=.*/LimitCORE=0\nLimitCORE=infinity/' \
+        'MemorySwapMax|/^MemorySwapMax=/d' 'MemorySwapMax|s/^MemorySwapMax=.*/MemorySwapMax=infinity/' 'MemorySwapMax|s/^MemorySwapMax=.*/MemorySwapMax=64M/'; do
+        key="${spec%%|*}"; expr="${spec#*|}"
+        sed -E "$expr" "$here/../deploy/$gu" > "$tmp/m.service"
+        if err="$("$lint" "$tmp/m.service" 2>&1 >/dev/null)"; then
+            echo "FAIL: $gu mutation '$expr' was accepted" >&2
+            bad=$((bad + 1))
+        elif [[ "$err" != *"$key"* ]]; then
+            echo "FAIL: $gu mutation '$expr' rejected for the wrong reason: $err" >&2
+            bad=$((bad + 1))
+        else
+            echo "ok: $gu $key mutation rejected"
+        fi
+    done
+done
 [ "$bad" -eq 0 ] && echo "all lint tests passed"
 exit "$bad"

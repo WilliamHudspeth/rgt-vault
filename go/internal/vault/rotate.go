@@ -21,6 +21,7 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/crypto"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/keychain"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 )
 
@@ -146,7 +147,7 @@ func (v *Vault) pendingUnwraps(path string, master []byte, epoch int64) bool {
 	m := keychain.New(path)
 	defer func() { _ = m.Close() }()
 	dek, err := m.Load(master, v.vaultID, epoch)
-	keychain.Wipe(dek)
+	memwipe.Wipe(dek)
 	return err == nil
 }
 
@@ -170,10 +171,9 @@ func pendingEpoch(path string) (int64, bool) {
 // database but could not install the new key in memory; the caller holds
 // v.mu exclusively. Open completes the rotation from keychain.json.new.
 func (v *Vault) failAfterCommit(err error) error {
-	keychain.Wipe(v.dek)
-	v.dek = nil
+	v.dekCipher = nil
 	if v.km != nil {
-		_ = v.km.Close()
+		_ = v.km.Close() // wipes the DEK
 	}
 	v.broken = err
 	return newErr([]error{ErrInconsistent}, err, "%s: %v", ErrInconsistent.Error(), err)
@@ -225,7 +225,7 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer keychain.Wipe(oldMaster)
+	defer memwipe.Wipe(oldMaster)
 
 	// RGT-562: everything that touches keychain.json.new happens inside the
 	// transaction, so the key lock (taken above) and the database write lock
@@ -243,7 +243,7 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 	// The provider is rotated inside the transaction, after the epoch
 	// checks, so a failure before that point changes nothing.
 	var newMaster []byte
-	defer func() { keychain.Wipe(newMaster) }()
+	defer func() { memwipe.Wipe(newMaster) }()
 	newEpoch, err := v.inRotationTx(ctx, func(_ *sql.Tx, newEpoch int64) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -253,7 +253,7 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 		cur := keychain.New(v.keychainPath)
 		defer func() { _ = cur.Close() }()
 		staged, err := cur.Load(oldMaster, v.vaultID, v.keyEpoch)
-		keychain.Wipe(staged)
+		memwipe.Wipe(staged)
 		if err != nil {
 			return v.explainStagingFailure(newPath, err)
 		}
@@ -349,7 +349,7 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 	if err != nil {
 		return v.failAfterCommit(err)
 	}
-	keychain.Wipe(dek) // same DEK as v.dek
+	memwipe.Wipe(dek) // same DEK as the cached cipher's: nothing to rebuild
 	_ = v.km.Close()
 	v.km, v.keyEpoch = km, newEpoch
 	if r, ok := v.provider.(MasterRecovery); ok { // the new keychain is installed: drop the previous secret
@@ -428,7 +428,7 @@ func (v *Vault) rotateDEK(ctx context.Context, onlyIfOver bool) error {
 	// the leftover .new of that rotation (the only wrap under the new master)
 	// would be discarded and the vault re-keyed under the old master (RGT-562).
 	var master []byte
-	defer func() { keychain.Wipe(master) }()
+	defer func() { memwipe.Wipe(master) }()
 	if v.testBeforeDEKTx != nil {
 		v.testBeforeDEKTx()
 	}
@@ -437,7 +437,7 @@ func (v *Vault) rotateDEK(ctx context.Context, onlyIfOver bool) error {
 	pending := keychain.New(newPath)
 	defer func() { _ = pending.Close() }()
 	var newDEK []byte
-	defer func() { keychain.Wipe(newDEK) }()
+	defer func() { memwipe.Wipe(newDEK) }()
 	created := false // this call created newPath (RGT-562: only then may it remove it)
 
 	newEpoch, err := v.inRotationTx(ctx, func(tx *sql.Tx, newEpoch int64) error {
@@ -505,9 +505,15 @@ func (v *Vault) rotateDEK(ctx context.Context, onlyIfOver bool) error {
 	if err != nil {
 		return v.failAfterCommit(err)
 	}
-	keychain.Wipe(v.dek)
+	// Replace the cached cipher with one for the new DEK and wipe the old key:
+	// km.Close wipes the old Manager's copy, newDEKCipher the freshly loaded one.
+	c, err := newDEKCipher(dek) // wipes dek
+	if err != nil {
+		_ = km.Close()
+		return v.failAfterCommit(err)
+	}
 	_ = v.km.Close()
-	v.km, v.dek, v.keyEpoch = km, dek, newEpoch
+	v.km, v.dekCipher, v.keyEpoch = km, c, newEpoch
 	return v.logAudit(ctx, "ROTATE", store.Name("DEK"), "Data Encryption Key rotated successfully")
 }
 
@@ -569,7 +575,7 @@ func (v *Vault) requireKeychainOpens(newPath string, master []byte) error {
 	cur := keychain.New(v.keychainPath)
 	defer func() { _ = cur.Close() }()
 	dek, err := cur.Load(master, v.vaultID, v.keyEpoch)
-	keychain.Wipe(dek)
+	memwipe.Wipe(dek)
 	if err != nil {
 		return v.explainStagingFailure(newPath, err)
 	}
@@ -696,6 +702,10 @@ type rewriteRow struct {
 // rewriteAll re-encrypts every secret row under newDEK inside tx, paging by
 // id so memory stays bounded and no cursor is open across the UPDATEs.
 func (v *Vault) rewriteAll(ctx context.Context, tx *sql.Tx, newDEK []byte) error {
+	newCipher, err := crypto.NewCipher(newDEK) // one key schedule for the whole pass
+	if err != nil {
+		return err
+	}
 	bg := context.WithoutCancel(ctx)
 	var last int64 = -1 << 63
 	n := 0
@@ -717,7 +727,7 @@ func (v *Vault) rewriteAll(ctx context.Context, tx *sql.Tx, newDEK []byte) error
 				}
 			}
 			n++
-			ct, ok, err := v.reencrypt(r, newDEK)
+			ct, ok, err := v.reencrypt(r, newCipher)
 			if err != nil {
 				return err
 			}
@@ -759,7 +769,7 @@ func rewritePageRows(ctx context.Context, tx *sql.Tx, after int64) ([]rewriteRow
 
 // reencrypt returns the row's ciphertext under newDEK, or ok=false for a
 // non-ACTIVE row that cannot be decrypted (left unchanged).
-func (v *Vault) reencrypt(r rewriteRow, newDEK []byte) (ct []byte, ok bool, err error) {
+func (v *Vault) reencrypt(r rewriteRow, newCipher *crypto.Cipher) (ct []byte, ok bool, err error) {
 	active := r.status == store.StatusActive
 	if r.dekVersion != 1 {
 		if active {
@@ -769,15 +779,15 @@ func (v *Vault) reencrypt(r rewriteRow, newDEK []byte) (ct []byte, ok bool, err 
 		return nil, false, nil
 	}
 	aad := v.aad(r.namespace, r.name)
-	pt, err := crypto.Decrypt(r.ciphertext, v.dek, aad)
+	pt, err := v.dekCipher.Decrypt(r.ciphertext, aad)
 	if err != nil {
 		if active {
 			return nil, false, fmt.Errorf("vault: rotation: decrypt %s/%s (row %d): %w", r.namespace, r.name, r.id, err)
 		}
 		return nil, false, nil
 	}
-	defer keychain.Wipe(pt)
-	ct, err = crypto.Encrypt(pt, newDEK, aad)
+	defer memwipe.Wipe(pt)
+	ct, err = newCipher.Encrypt(pt, aad)
 	if err != nil {
 		return nil, false, err
 	}

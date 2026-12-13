@@ -70,6 +70,7 @@ import (
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 )
 
 const (
@@ -180,11 +181,11 @@ func (m *Manager) Initialize(master []byte, vaultID string, epoch int64, params 
 		return nil, fmt.Errorf("keychain: read random: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(m.path), dirMode); err != nil {
-		Wipe(dek)
+		memwipe.Wipe(dek)
 		return nil, fmt.Errorf("keychain: create directory: %w", err)
 	}
 	if err := writeWrapped(m.path, dek, master, vaultID, epoch, params); err != nil {
-		Wipe(dek)
+		memwipe.Wipe(dek)
 		return nil, err
 	}
 	out := clone(dek)
@@ -217,11 +218,11 @@ func (m *Manager) Create(master []byte, vaultID string, epoch int64, params kdf.
 		return nil, fmt.Errorf("keychain: read random: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(m.path), dirMode); err != nil {
-		Wipe(dek)
+		memwipe.Wipe(dek)
 		return nil, fmt.Errorf("keychain: create directory: %w", err)
 	}
 	if err := writeWrappedNew(m.path, dek, master, vaultID, epoch, params); err != nil {
-		Wipe(dek)
+		memwipe.Wipe(dek)
 		return nil, err
 	}
 	out := clone(dek)
@@ -334,18 +335,8 @@ func (m *Manager) Close() error {
 
 // setDEKLocked wipes the previous DEK and installs dek. m.mu must be held.
 func (m *Manager) setDEKLocked(dek []byte) {
-	Wipe(m.dek)
+	memwipe.Wipe(m.dek)
 	m.dek = dek
-}
-
-// Wipe overwrites b with zeros. It is best effort: the compiler is kept
-// from eliding the stores by runtime.KeepAlive, but copies made elsewhere
-// (by the GC, by crypto/cipher) are out of reach.
-func Wipe(b []byte) {
-	for i := range b {
-		b[i] = 0
-	}
-	runtime.KeepAlive(b)
 }
 
 func clone(b []byte) []byte {
@@ -382,7 +373,7 @@ func deriveAEAD(master, salt, context []byte, params kdf.Params) (cipher.AEAD, [
 	if err != nil {
 		return nil, [12]byte{}, fmt.Errorf("keychain: derive wrapping key: %w", err)
 	}
-	defer Wipe(km.Key[:])
+	defer memwipe.Wipe(km.Key[:])
 	block, err := aes.NewCipher(km.Key[:])
 	if err != nil {
 		return nil, [12]byte{}, fmt.Errorf("keychain: aes: %w", err)
@@ -412,7 +403,7 @@ func unwrap(wrapped, master, salt []byte, vaultID string, epoch int64, params kd
 		return nil, ErrUnwrapFailed
 	}
 	if len(dek) != DEKSize {
-		Wipe(dek)
+		memwipe.Wipe(dek)
 		return nil, fmt.Errorf("%w: unwrapped DEK has wrong length", ErrInvalidKeychain)
 	}
 	return dek, nil

@@ -10,8 +10,7 @@ import (
 	"fmt"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/crypto"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/keychain"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 )
 
@@ -143,7 +142,7 @@ func (v *Vault) setSecret(ctx context.Context, req SetSecretRequest) (needRotate
 	for attempt := 0; ; attempt++ {
 		staleWrite = false
 		err = v.withR(func() error {
-			ct, err := crypto.Encrypt(req.Value, v.dek, v.aad(req.Namespace, name))
+			ct, err := v.dekCipher.Encrypt(req.Value, v.aad(req.Namespace, name))
 			if err != nil {
 				return err
 			}
@@ -222,7 +221,7 @@ func (v *Vault) Lease(ctx context.Context, req LeaseRequest, fn func(secret []by
 		return err
 	}
 	defer func() {
-		keychain.Wipe(buf)
+		memwipe.Wipe(buf)
 		// Close the lease in the chain even if a failed rotation marked the
 		// vault inconsistent meanwhile; only Close stops it.
 		v.mu.RLock()
@@ -376,7 +375,7 @@ func (v *Vault) unseal(ctx context.Context, req LeaseRequest) ([]byte, error) {
 			if dekVersion != 1 {
 				return unsupportedDEKErr(dekVersion)
 			}
-			if pt, err = crypto.Decrypt(ct, v.dek, v.aad(ns, name)); err != nil {
+			if pt, err = v.dekCipher.Decrypt(ct, v.aad(ns, name)); err != nil {
 				if v.epochMoved(ctx) { // not tampering: another process re-keyed the vault
 					v.stale.Store(true)
 					return errStaleRead
@@ -384,7 +383,7 @@ func (v *Vault) unseal(ctx context.Context, req LeaseRequest) ([]byte, error) {
 				return err
 			}
 			if err := v.logAudit(ctx, "LEASE_GRANTED", store.Name(name), "Agent: "+agent); err != nil {
-				keychain.Wipe(pt)
+				memwipe.Wipe(pt)
 				pt = nil
 				return err
 			}

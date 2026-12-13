@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
@@ -542,7 +543,7 @@ func (p *KeyringProvider) RotateMasterSecret() ([]byte, error) {
 		return nil, err
 	}
 	if err := p.CommitMasterSecret(raw); err != nil {
-		Wipe(raw)
+		memwipe.Wipe(raw)
 		return nil, err
 	}
 	return raw, nil
@@ -589,7 +590,7 @@ func (p *KeyringProvider) CommitMasterSecret(raw []byte) error {
 	if cs, err := decodeKeyringSecret(cur); err != nil {
 		return err
 	} else {
-		Wipe(cs)
+		memwipe.Wipe(cs)
 	}
 	prevAcct := PrevAccount(p.User, p.vaultID)
 	switch prev, err := p.kOwnGet(p.Service, prevAcct); {
@@ -629,7 +630,7 @@ func (p *KeyringProvider) BootstrapMasterSecret() error {
 		p.mode = modeOwn
 	}
 	secret, err := p.InitializeIfMissing()
-	Wipe(secret)
+	memwipe.Wipe(secret)
 	if err == nil && p.mode == modeOwn {
 		p.recordOwn()
 	}
@@ -658,7 +659,7 @@ func (p *KeyringProvider) InitializeIfMissing() ([]byte, error) {
 		return nil, err
 	}
 	if err := p.setActive(base64.URLEncoding.EncodeToString(raw)); err != nil {
-		Wipe(raw)
+		memwipe.Wipe(raw)
 		return nil, p.writeErr(p.account(), err)
 	}
 	return raw, nil
@@ -737,7 +738,7 @@ func (p *KeyringProvider) ConfirmMasterSecret(vaultID string, master []byte) err
 		return nil
 	}
 	same := subtle.ConstantTimeCompare(cur, master) == 1
-	Wipe(cur)
+	memwipe.Wipe(cur)
 	if !same {
 		return nil // the entry changed since master was read: keep the previous secret
 	}
@@ -849,7 +850,7 @@ func (p *KeyringProvider) MigrateToOwnEntry(verify func() error) error {
 	if err != nil {
 		return err
 	}
-	Wipe(raw)
+	memwipe.Wipe(raw)
 	own := OwnAccount(p.User, p.vaultID)
 	// Under the lock: another migrate may have finished since this vault
 	// was bound (and its own entry may have been rotated since): never
@@ -913,7 +914,7 @@ func (p *KeyringProvider) RestorePreviousSecret(verify func() error) error {
 	if err != nil {
 		return err
 	}
-	Wipe(raw)
+	memwipe.Wipe(raw)
 	if err := p.setActive(prev); err != nil {
 		return p.writeErr(p.account(), err)
 	}

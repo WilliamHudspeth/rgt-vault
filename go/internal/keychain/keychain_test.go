@@ -19,6 +19,7 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/crypto"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 )
 
 var small = kdf.Params{MemoryCost: 1024, TimeCost: 1, Parallelism: 1}
@@ -491,7 +492,7 @@ func TestCloseWipes(t *testing.T) {
 func TestReturnedDEKIsACopy(t *testing.T) {
 	mgr := New(filepath.Join(t.TempDir(), FileName))
 	dek, _ := mgr.Initialize([]byte("m"), "v", 1, small)
-	Wipe(dek)
+	memwipe.Wipe(dek)
 	active, _ := mgr.ActiveDEK()
 	if bytes.Equal(active, make([]byte, DEKSize)) {
 		t.Fatal("wiping the returned DEK wiped the manager's copy")
@@ -980,7 +981,7 @@ func TestRewrapNewIsExclusive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	Wipe(dek)
+	memwipe.Wipe(dek)
 	newMaster := bytes.Repeat([]byte{9}, 32)
 	newPath := filepath.Join(dir, "keychain.json.new")
 	if err := m.RewrapNew(newPath, newMaster, "vault-x", 2, small); err != nil {
@@ -992,7 +993,7 @@ func TestRewrapNewIsExclusive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	Wipe(got)
+	memwipe.Wipe(got)
 	if fi, _ := os.Stat(newPath); fi.Mode().Perm() != 0o600 && runtime.GOOS != "windows" {
 		t.Fatalf("mode %v", fi.Mode())
 	}

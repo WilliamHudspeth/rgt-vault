@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
@@ -265,7 +266,7 @@ func (p *FileProvider) Probe() error {
 	if p.path != "" {
 		if _, err := os.Lstat(p.path); err == nil {
 			secret, err := p.GetMasterSecret()
-			Wipe(secret)
+			memwipe.Wipe(secret)
 			return err
 		}
 		return secfile.CheckCreatable(filepath.Dir(p.path))
@@ -396,7 +397,7 @@ func (p *FileProvider) RotateMasterSecret() ([]byte, error) {
 		return nil, err
 	}
 	if err := p.CommitMasterSecret(raw); err != nil {
-		Wipe(raw)
+		memwipe.Wipe(raw)
 		return nil, err
 	}
 	return raw, nil
@@ -463,12 +464,12 @@ func (p *FileProvider) CommitMasterSecret(raw []byte) (err error) {
 		return fmt.Errorf("read the current master key file: %w", err)
 	}
 	err = secfile.CreateSecret(prev, old)
-	Wipe(old)
+	memwipe.Wipe(old)
 	if err != nil {
 		return fmt.Errorf("keep the previous master key: %w", err)
 	}
 	text := EncodeKeyFile(raw)
-	defer Wipe(text)
+	defer memwipe.Wipe(text)
 	if p.BeforeKeyReplace != nil {
 		p.BeforeKeyReplace()
 	}
@@ -576,7 +577,7 @@ func (p *FileProvider) ConfirmMasterSecret(vaultID string, master []byte) error 
 	defer unlock()
 	cur, err := readKeyFile(p.path, p.opts, func() error { return fs.ErrNotExist })
 	same := err == nil && subtle.ConstantTimeCompare(cur, master) == 1
-	Wipe(cur)
+	memwipe.Wipe(cur)
 	if confirmHook != nil {
 		confirmHook()
 	}
@@ -708,9 +709,9 @@ func writeNewKey(path string) (created bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	defer Wipe(raw)
+	defer memwipe.Wipe(raw)
 	text := EncodeKeyFile(raw)
-	defer Wipe(text)
+	defer memwipe.Wipe(text)
 	if err := secfile.CreateSecret(path, text); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return false, nil // lost a race with another init: use that file
@@ -726,7 +727,7 @@ func (p *CredentialProvider) Location() string { return p.path }
 // Probe reads the credential once.
 func (p *CredentialProvider) Probe() error {
 	secret, err := p.GetMasterSecret()
-	Wipe(secret)
+	memwipe.Wipe(secret)
 	return err
 }
 
@@ -747,7 +748,7 @@ func readKeyFile(path string, opts secfile.Options, missing func() error) ([]byt
 		}
 		return nil, fmt.Errorf("%w: master key file refused: %w", ErrMasterSecretUnavailable, err)
 	}
-	defer Wipe(b)
+	defer memwipe.Wipe(b)
 	raw, err := DecodeKeyFile(b)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrMasterSecretUnavailable, path, err)
@@ -798,7 +799,7 @@ func DecodeKeyFile(b []byte) ([]byte, error) {
 		return nil, errKeyFormat
 	}
 	if len(raw) != MasterSecretSize {
-		Wipe(raw)
+		memwipe.Wipe(raw)
 		return nil, errKeyFormat
 	}
 	return raw, nil

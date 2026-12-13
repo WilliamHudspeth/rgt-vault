@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
@@ -72,7 +73,7 @@ func (p *DPAPIProvider) GetMasterSecret() ([]byte, error) {
 		return nil, fmt.Errorf("%w: read DPAPI blob: %w", ErrMasterSecretUnavailable, err)
 	}
 	blob, err := decodeStdBase64(string(text))
-	Wipe(text)
+	memwipe.Wipe(text)
 	if err != nil {
 		return nil, fmt.Errorf("%w: DPAPI blob file is not valid base64", ErrMasterSecretUnavailable)
 	}
@@ -95,7 +96,7 @@ func (p *DPAPIProvider) RotateMasterSecret() ([]byte, error) {
 		return nil, err
 	}
 	if err := p.CommitMasterSecret(secret); err != nil {
-		Wipe(secret)
+		memwipe.Wipe(secret)
 		return nil, err
 	}
 	return secret, nil

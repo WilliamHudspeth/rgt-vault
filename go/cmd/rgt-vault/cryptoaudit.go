@@ -11,6 +11,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/cryptopolicy"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/keychain"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
@@ -121,7 +122,7 @@ func runCryptoAudit(policyPath, keychainPath string, jsonOut bool, out io.Writer
 	// Probe OS CSPRNG via crypto/rand.
 	csprng := csprngAuditInfo{Source: "crypto/rand (OS CSPRNG)", OK: true}
 	probe := make([]byte, 32)
-	defer keychain.Wipe(probe)
+	defer memwipe.Wipe(probe)
 	if n, err := cryptoAuditRandRead(probe); err != nil || n != len(probe) {
 		csprng.OK = false
 		if err != nil {

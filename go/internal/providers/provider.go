@@ -23,6 +23,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 )
 
 // MasterSecretSize is the length in bytes of a freshly generated master
@@ -93,9 +94,13 @@ func Bootstrap(p MasterProvider) error {
 	return nil
 }
 
-// Wipe overwrites b with zeros. It is best-effort hygiene for secret buffers.
+// Wipe overwrites b with zeros.
+//
+// Deprecated: use memwipe.Wipe. This forwarder stays only so that code in
+// flight (the TPM and macOS providers) keeps compiling; it will be removed
+// once those have moved over (RGT-515).
 func Wipe(b []byte) {
-	clear(b)
+	memwipe.Wipe(b)
 }
 
 // newMasterSecret returns MasterSecretSize random bytes from the OS CSPRNG.
