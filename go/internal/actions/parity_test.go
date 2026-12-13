@@ -133,7 +133,7 @@ func TestParityURLs(t *testing.T) {
 	seenDev := map[string]bool{}
 	for _, r := range v.URLs {
 		reg, reached := reachDial(t, Config{AllowPrivateNetwork: r.AllowPrivate, AllowInsecureHTTP: true}, v.FakeDNS)
-		_, _ = reg.Execute(context.Background(), "http_get_with_auth", []byte("tok"), map[string]any{"url": r.URL})
+		_, _ = reg.Execute(context.Background(), "http_get_with_auth", []byte("tok_parity_secret"), map[string]any{"url": r.URL})
 		got := verdict(reached.Load() > 0)
 		want := r.E2E
 		if dev, ok := urlDeviations[r.ID]; ok {
@@ -200,7 +200,11 @@ func TestParityActions(t *testing.T) {
 	seenDev := map[string]bool{}
 	for _, r := range v.Actions {
 		reg, reached := reachDial(t, Config{AllowPrivateNetwork: r.AllowPrivate, AllowInsecureHTTP: true}, v.FakeDNS)
-		out, err := reg.Execute(context.Background(), r.Action, []byte("SECRET-TOKEN"), r.Params)
+		secret := []byte("SECRET-TOKEN-0123456789") // the HTTP actions need 16+ non-space bytes (RGT-542)
+		if r.Action == "echo" {
+			secret = []byte("SECRET-TOKEN") // the vectors record its length
+		}
+		out, err := reg.Execute(context.Background(), r.Action, secret, r.Params)
 		got := "reject"
 		if err == nil || reached.Load() > 0 {
 			got = "accept"

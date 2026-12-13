@@ -145,6 +145,11 @@ type StackOptions struct {
 	Logf func(format string, args ...any)
 	// Logger receives the built-in actions' records (nil = the process logger).
 	Logger *slog.Logger
+	// OwnAddrs is the list of the server's own listen addresses (host:port);
+	// the HTTP actions refuse them as destinations (RGT-509). serve creates it
+	// with the configured address and sets the address the listener really
+	// bound once it listens (--port 0). nil means none.
+	OwnAddrs *actions.AddrSet
 }
 
 // HookModes are the values StackOptions.HookMode accepts.
@@ -418,6 +423,7 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 		return nil, err
 	}
 	acfg := actions.Config{AllowPrivateNetwork: o.AllowPrivateNetwork, Destinations: dest, Logger: stackLogger(o.Logger),
+		OwnAddrSet: o.OwnAddrs,
 		// RGT-527: one ACTION_EXECUTED row per HTTP action that was sent.
 		OnExecuted: func(ctx context.Context, e actions.Executed) error {
 			if opened == nil {
