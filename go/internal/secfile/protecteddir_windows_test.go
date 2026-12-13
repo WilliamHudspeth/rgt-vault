@@ -177,7 +177,13 @@ func TestMasks(t *testing.T) {
 // The ancestors are really walked: a leaf with a perfect ACL under a folder
 // that lets Users delete or rename it is refused.
 func TestCheckProtectedDirWalksAncestors(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "outer")
+	// The check reports resolved (long) names; the runner's TEMP is an 8.3
+	// short name (C:\Users\RUNNER~1\...), so compare against the resolved path.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "outer")
 	if err := os.Mkdir(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
