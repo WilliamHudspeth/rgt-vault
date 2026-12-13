@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -142,13 +140,13 @@ func TestTPMScratchSkipsRefusedBase(t *testing.T) {
 		}
 		return nil
 	}
-	dir, err := newTPMScratch(t.TempDir())
+	sc, err := newTPMScratch(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer removeScratch(dir)
-	if filepath.Dir(dir) != good {
-		t.Fatalf("scratch %s not under %s", dir, good)
+	defer sc.Remove()
+	if filepath.Dir(sc.Dir) != good {
+		t.Fatalf("scratch %s not under %s", sc.Dir, good)
 	}
 	if left := dirNames(t, bad); len(left) != 0 {
 		t.Fatalf("refused base was used: %v", left)
@@ -208,90 +206,268 @@ func TestTPMScratchRemovedOnToolFailure(t *testing.T) {
 	}
 }
 
+// aged makes path look old.
+func aged(t *testing.T, path string, age time.Duration) {
+	t.Helper()
+	old := time.Now().Add(-age)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// mkScratch makes a scratch-looking directory with a plaintext file and, when
+// withLock, a (free) lock file; both are aged.
+func mkScratch(t *testing.T, base, name string, withLock bool, age time.Duration) string {
+	t.Helper()
+	d := filepath.Join(base, name)
+	if err := os.Mkdir(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, "unseal.out"), []byte("PLAINTEXT"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if withLock {
+		l := filepath.Join(d, scratchLockName)
+		if err := os.WriteFile(l, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		aged(t, l, age)
+	}
+	aged(t, d, age)
+	return d
+}
+
+func exists(p string) bool { _, err := os.Lstat(p); return err == nil }
+
 // A killed process cannot run its defers: the next start removes the scratch
-// directory (with the plaintext) it left, but never a live process's.
+// directory it left, judged by its LOCK (not by a process id, which is wrong
+// across PID namespaces), and only unlinks it.
 func TestTPMScratchStaleSweep(t *testing.T) {
 	base := useScratchBase(t)
-	mk := func(name string, age time.Duration) string {
-		d := filepath.Join(base, name)
-		if err := os.Mkdir(d, 0o700); err != nil {
-			t.Fatal(err)
+	oldGrace := scratchLockGrace
+	scratchLockGrace = time.Second
+	t.Cleanup(func() { scratchLockGrace = oldGrace })
+
+	if scratchLocksSupported {
+		freeLock := mkScratch(t, base, scratchPrefix+"free-lock", true, time.Minute) // owner gone
+		if runtime.GOOS == "linux" {
+			// A handle kept open shows what the sweeper does to the file: unlink only.
+			held, err := os.Open(filepath.Join(freeLock, "unseal.out"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer held.Close()
+			sweepScratch(base, scratchPrefix)
+			got := make([]byte, 9)
+			if _, err := held.Read(got); err != nil || string(got) != "PLAINTEXT" {
+				t.Errorf("sweeper must not overwrite files, read %q %v", got, err)
+			}
+		} else {
+			sweepScratch(base, scratchPrefix)
 		}
-		if err := os.WriteFile(filepath.Join(d, "unseal.out"), []byte("PLAINTEXT"), 0o600); err != nil {
-			t.Fatal(err)
+		if exists(freeLock) {
+			t.Error("a directory with a free lock survived")
 		}
-		if age > 0 {
-			old := time.Now().Add(-age)
-			_ = os.Chtimes(d, old, old)
+
+		fresh := mkScratch(t, base, scratchPrefix+"fresh-lock", true, 0)
+		sweepScratch(base, scratchPrefix)
+		if !exists(fresh) {
+			t.Error("a directory whose lock file was just created must be spared (owner about to lock it)")
 		}
-		return d
 	}
-	oldNoPid := mk(scratchPrefix+"123456789", 2*scratchStaleAge) // no pid in the name: age rule
-	oldOtherPid := mk(scratchPrefix+"1-abc", 2*scratchStaleAge)  // pid 1 is alive, but the directory is ancient
-	freshOwn := mk(scratchPrefix+strconv.Itoa(os.Getpid())+"-live", 0)
-	ancientOwn := mk(scratchPrefix+strconv.Itoa(os.Getpid())+"-slow", 2*scratchStaleAge) // our own process: never swept
-	freshNoPid := mk(scratchPrefix+"987654321", 0)
-	foreign := mk("unrelated-dir", 2*scratchStaleAge)
-	link := filepath.Join(base, scratchPrefix+"1-link")
+
+	// No lock file: age rule only, and a future mtime is never old.
+	oldNoLock := mkScratch(t, base, scratchPrefix+"old-nolock", false, 2*scratchStaleAge)
+	youngNoLock := mkScratch(t, base, scratchPrefix+"young-nolock", false, time.Hour)
+	future := mkScratch(t, base, scratchPrefix+"future-nolock", false, -48*time.Hour)
+	foreign := mkScratch(t, base, "unrelated-dir", true, 2*scratchStaleAge)
+	link := filepath.Join(base, scratchPrefix+"link")
 	if err := os.Symlink(foreign, link); err != nil && runtime.GOOS != "windows" {
 		t.Fatal(err)
 	}
-	var deadPid string
-	if runtime.GOOS == "linux" {
-		c := exec.Command("true")
-		if err := c.Run(); err != nil {
-			t.Fatal(err)
-		}
-		deadPid = strconv.Itoa(c.Process.Pid)
-	}
-	deadDir := ""
-	if deadPid != "" {
-		deadDir = mk(scratchPrefix+deadPid+"-x", 0) // fresh, but its process is gone
-	}
-
 	sweepScratch(base, scratchPrefix)
+	if exists(oldNoLock) {
+		t.Error("an old directory without a lock survived")
+	}
+	for _, d := range []string{youngNoLock, future, foreign} {
+		if !exists(filepath.Join(d, "unseal.out")) {
+			t.Errorf("%s must not be touched", filepath.Base(d))
+		}
+	}
+	if exists(link) {
+		if !exists(filepath.Join(foreign, "unseal.out")) {
+			t.Error("sweep followed a symlink")
+		}
+	}
 
-	for _, d := range []string{oldNoPid, oldOtherPid, deadDir} {
-		if d == "" {
-			continue
-		}
-		if _, err := os.Stat(d); !os.IsNotExist(err) {
-			t.Errorf("stale scratch %s survived: %v", filepath.Base(d), err)
-		}
-	}
-	for _, d := range []string{freshOwn, ancientOwn, freshNoPid, foreign} {
-		if _, err := os.Stat(filepath.Join(d, "unseal.out")); err != nil {
-			t.Errorf("%s must not be touched: %v", filepath.Base(d), err)
-		}
-	}
-	if _, err := os.Lstat(link); err == nil {
-		if _, err := os.Stat(filepath.Join(foreign, "unseal.out")); err != nil {
-			t.Errorf("sweep followed a symlink: %v", err)
+	// A directory that is not ours is left alone, whatever its lock.
+	if scratchLocksSupported {
+		theirs := mkScratch(t, base, scratchPrefix+"theirs", true, time.Minute)
+		old := scratchOwnedByUs
+		scratchOwnedByUs = func(os.FileInfo) bool { return false }
+		sweepScratch(base, scratchPrefix)
+		scratchOwnedByUs = old
+		if !exists(theirs) {
+			t.Error("a directory owned by someone else was removed")
 		}
 	}
 }
 
-// newTPMScratch itself sweeps before creating, so the next unseal after a kill
-// cleans up without any separate call.
-func TestTPMScratchSweptAtNextStart(t *testing.T) {
+// A live owner's directory is never removed, however old, and whatever name it
+// has: its lock says it is alive (the case the old process-id test got wrong in
+// another PID namespace).
+func TestTPMScratchLiveOwnerSurvivesSweep(t *testing.T) {
+	if !scratchLocksSupported {
+		t.Skip("no scratch locks on this OS")
+	}
 	base := useScratchBase(t)
-	stale := filepath.Join(base, scratchPrefix+"55555555")
-	if err := os.Mkdir(stale, 0o700); err != nil {
+	oldGrace := scratchLockGrace
+	scratchLockGrace = 0
+	t.Cleanup(func() { scratchLockGrace = oldGrace })
+	sc, err := newTPMScratch(t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
-	old := time.Now().Add(-2 * scratchStaleAge)
-	_ = os.Chtimes(stale, old, old)
-	_, priv, pub := sealedFixture(t)
-	p, _ := NewTPMProvider(priv, pub, WithRunner(newFakeTPM([]byte("s")).Run))
-	if _, err := p.GetMasterSecret(); err != nil {
+	defer sc.Remove()
+	out := filepath.Join(sc.Dir, "unseal.out")
+	if err := os.WriteFile(out, []byte("PLAINTEXT"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if left := dirNames(t, base); len(left) != 0 {
-		t.Fatalf("stale scratch not swept: %v", left)
+	aged(t, filepath.Join(sc.Dir, scratchLockName), 48*time.Hour)
+	aged(t, sc.Dir, 48*time.Hour)
+	for i := 0; i < 3; i++ {
+		sweepScratch(base, scratchPrefix)
+	}
+	if b, err := os.ReadFile(out); err != nil || string(b) != "PLAINTEXT" {
+		t.Fatalf("live scratch damaged: %q %v", b, err)
+	}
+	sc.Remove()
+	if exists(sc.Dir) {
+		t.Error("Remove left the directory")
 	}
 }
 
-// removeScratch overwrites the plaintext with zeros before it unlinks it. An
+// Many unseals racing a sweeper (the sweeper another process of the same user,
+// in another PID namespace, sharing the tmpfs) never see a damaged secret: not
+// an error, and above all not an all-zero secret.
+func TestTPMScratchVictimVersusSweeper(t *testing.T) {
+	if !scratchLocksSupported {
+		t.Skip("no scratch locks on this OS")
+	}
+	base := useScratchBase(t)
+	oldGrace := scratchLockGrace
+	scratchLockGrace = 0 // the worst case for the victim
+	t.Cleanup(func() { scratchLockGrace = oldGrace })
+	_, priv, pub := sealedFixture(t)
+	want := bytes.Repeat([]byte{0x5a}, 32)
+	f := newFakeTPM(want)
+	p, _ := NewTPMProvider(priv, pub, WithRunner(f.Run))
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				sweepScratch(base, scratchPrefix)
+			}
+		}
+	}()
+	n := 100
+	if testing.Short() {
+		n = 40
+	}
+	for i := 0; i < n; i++ {
+		got, err := p.GetMasterSecret()
+		if err != nil || !bytes.Equal(got, want) {
+			close(stop)
+			<-done
+			t.Fatalf("iteration %d: %x %v", i, got, err)
+		}
+	}
+	close(stop)
+	<-done
+}
+
+// An all-zero unseal result is refused (a wiped file, a bug), not returned.
+func TestTPMUnsealRefusesAllZeroSecret(t *testing.T) {
+	useScratchBase(t)
+	_, priv, pub := sealedFixture(t)
+	f := newFakeTPM(make([]byte, 32))
+	p, _ := NewTPMProvider(priv, pub, WithRunner(f.Run))
+	got, err := p.GetMasterSecret()
+	if !errors.Is(err, ErrTPM) || got != nil {
+		t.Fatalf("got %x %v", got, err)
+	}
+	// A secret with a single non-zero byte is fine.
+	b := make([]byte, 32)
+	b[31] = 1
+	p2, _ := NewTPMProvider(priv, pub, WithRunner(newFakeTPM(b).Run))
+	if got, err := p2.GetMasterSecret(); err != nil || !bytes.Equal(got, b) {
+		t.Fatalf("%x %v", got, err)
+	}
+}
+
+// verifyPrivateDir: ours, a directory, 0700.
+func TestVerifyPrivateDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix modes")
+	}
+	root := t.TempDir()
+	ok := filepath.Join(root, "ok")
+	_ = os.Mkdir(ok, 0o700)
+	_ = os.Chmod(ok, 0o700)
+	if err := verifyPrivateDir(ok); err != nil {
+		t.Fatalf("0700 dir refused: %v", err)
+	}
+	open := filepath.Join(root, "open")
+	_ = os.Mkdir(open, 0o755)
+	_ = os.Chmod(open, 0o755)
+	if verifyPrivateDir(open) == nil {
+		t.Error("0755 directory accepted")
+	}
+	file := filepath.Join(root, "file")
+	_ = os.WriteFile(file, nil, 0o700)
+	if verifyPrivateDir(file) == nil {
+		t.Error("a file accepted")
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(ok, link); err != nil {
+		t.Fatal(err)
+	}
+	if verifyPrivateDir(link) == nil {
+		t.Error("a symlink to a 0700 directory accepted")
+	}
+	if verifyPrivateDir(filepath.Join(root, "missing")) == nil {
+		t.Error("a missing path accepted")
+	}
+}
+
+// zeroAndRemove never follows a symlink: the link goes, its target is kept.
+func TestZeroAndRemoveDoesNotFollowSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	_ = os.WriteFile(target, []byte("KEEP-ME"), 0o600)
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	zeroAndRemove(link)
+	if b, _ := os.ReadFile(target); string(b) != "KEEP-ME" {
+		t.Fatalf("the symlink's target was overwritten: %q", b)
+	}
+	if exists(link) {
+		t.Error("link not removed")
+	}
+}
+
+// Remove overwrites the plaintext with zeros before it unlinks it. An
 // open handle keeps the inode readable after the unlink, which is how the zeros
 // are seen; Windows refuses to delete an open file, so there only the removal
 // is checked.
@@ -302,7 +478,7 @@ func TestRemoveScratchZeroesFiles(t *testing.T) {
 	f := filepath.Join(d, "unseal.out")
 	_ = os.WriteFile(f, []byte("PLAINTEXT"), 0o600)
 	if runtime.GOOS == "windows" {
-		removeScratch(d)
+		(&tpmScratch{Dir: d}).Remove()
 		if _, err := os.Stat(d); !os.IsNotExist(err) {
 			t.Fatal("directory not removed")
 		}
@@ -313,7 +489,7 @@ func TestRemoveScratchZeroesFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer held.Close()
-	removeScratch(d)
+	(&tpmScratch{Dir: d}).Remove()
 	if _, err := os.Stat(d); !os.IsNotExist(err) {
 		t.Fatal("directory not removed")
 	}
@@ -323,5 +499,20 @@ func TestRemoveScratchZeroesFiles(t *testing.T) {
 	}
 	if !bytes.Equal(got, make([]byte, 9)) {
 		t.Fatalf("file content not wiped before the unlink: %q", got)
+	}
+}
+
+// newTPMScratch itself sweeps before creating, so the next unseal after a kill
+// cleans up without any separate call.
+func TestTPMScratchSweptAtNextStart(t *testing.T) {
+	base := useScratchBase(t)
+	stale := mkScratch(t, base, scratchPrefix+"killed", false, 2*scratchStaleAge)
+	_, priv, pub := sealedFixture(t)
+	p, _ := NewTPMProvider(priv, pub, WithRunner(newFakeTPM([]byte("s")).Run))
+	if _, err := p.GetMasterSecret(); err != nil {
+		t.Fatal(err)
+	}
+	if exists(stale) {
+		t.Fatalf("stale scratch not swept: %v", dirNames(t, base))
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -18,8 +19,12 @@ import (
 // Live tests never touch the developer's keychains (RGT-507). prepareLiveKeychain
 // creates a keychain FILE of its own in the test's temp directory, unlocks it,
 // and aims every `security` command of the package at it by naming it as the
-// trailing keychain argument (macOSKeychainFile). Nothing is added to the
-// default keychain or to the search list, and the file is deleted afterwards.
+// trailing keychain argument (macOSKeychainFile). The default keychain is never
+// changed. `security create-keychain` ADDS the new file to the user's keychain
+// search list, so the list is put back to what it was right after the creation
+// (and the file is deleted, and with it its search-list entry, afterwards). A
+// run killed in between (Ctrl-C, SIGKILL) can leave the file and that entry
+// behind: the next run deletes such leftovers older than a day.
 //
 // Every call is bounded by a short deadline (liveSecurityTimeout), so a Keychain
 // dialog that no one can answer fails the test in seconds, with the reason,
@@ -56,7 +61,21 @@ func prepareLiveKeychain(t *testing.T) {
 			unavailable("%s failed: %v (%s)", what, err, strings.TrimSpace(out))
 		}
 	}
+	sweepStaleTestKeychains(t)
+	userListBefore := securityOut(t, "list-keychains", "-d", "user")
 	step("create-keychain", "create-keychain", "-p", password, path)
+	if got := securityOut(t, "list-keychains"); got != listBefore {
+		t.Logf("create-keychain added the file to the search list; restoring it")
+		args := []string{"list-keychains", "-d", "user", "-s"}
+		for _, m := range quotedPath.FindAllStringSubmatch(userListBefore, -1) {
+			args = append(args, m[1])
+		}
+		step("restore the keychain search list", args...)
+		if got := securityOut(t, "list-keychains"); got != listBefore {
+			_, _ = runSecurity(liveSecurityTimeout, "delete-keychain", path)
+			t.Fatalf("the keychain search list could not be restored: %q -> %q", listBefore, got)
+		}
+	}
 	t.Cleanup(func() {
 		_, _ = runSecurity(liveSecurityTimeout, "delete-keychain", path)
 		_ = os.Remove(path)
@@ -124,4 +143,21 @@ func randHex(t *testing.T, n int) string {
 		t.Fatal(err)
 	}
 	return hex.EncodeToString(b)
+}
+
+var sweepOnce sync.Once
+
+// sweepStaleTestKeychains deletes throw-away keychains a killed earlier run left
+// in the temp directory (and their search-list entries), older than a day.
+func sweepStaleTestKeychains(t *testing.T) {
+	sweepOnce.Do(func() {
+		matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "Test*", "*", "rgt-test-*.keychain-db"))
+		for _, m := range matches {
+			if fi, err := os.Lstat(m); err == nil && fi.Mode().IsRegular() && time.Since(fi.ModTime()) > 24*time.Hour {
+				t.Logf("removing a stale test keychain: %s", m)
+				_, _ = runSecurity(liveSecurityTimeout, "delete-keychain", m)
+				_ = os.Remove(m)
+			}
+		}
+	})
 }

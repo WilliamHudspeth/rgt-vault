@@ -41,6 +41,21 @@ func TestCheckThrowawayKeychain(t *testing.T) {
 	if err := checkThrowawayKeychain(good, tmp, real); err == nil {
 		t.Error("existing keychain accepted")
 	}
+	// A symlink in the test directory to a real keychain that is ALSO there is
+	// refused (resolved to the same file, and in any case it already exists:
+	// resolving the final component is defence in depth, not the only barrier).
+	if runtime.GOOS != "windows" {
+		tmp2 := t.TempDir()
+		realInside := filepath.Join(tmp2, "login.keychain-db")
+		_ = os.WriteFile(realInside, nil, 0o600)
+		link := filepath.Join(tmp2, "rgt-test-9.keychain-db")
+		if err := os.Symlink(realInside, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkThrowawayKeychain(link, tmp2, []string{realInside}); err == nil {
+			t.Error("a symlink to a real keychain in the same directory accepted")
+		}
+	}
 	// A symlink to a real keychain does not pass for a throw-away file.
 	if runtime.GOOS != "windows" {
 		realDir := t.TempDir()

@@ -17,8 +17,9 @@ const (
 // command of this package is aimed at, as its trailing keychain argument,
 // instead of the user's default keychain search list. Production never sets it.
 // The live tests set it to a throw-away keychain they created, so that they
-// can never read or write the developer's login keychain and need neither a
-// changed default keychain nor a changed search list (RGT-507).
+// can never read or write the developer's login keychain, and need no changed
+// default keychain (they only undo the search-list entry that
+// `security create-keychain` adds; RGT-507).
 var macOSKeychainFile string
 
 // keychainArg is the trailing keychain argument of a security command.

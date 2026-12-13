@@ -3,10 +3,13 @@
 package providers
 
 import (
+	"bufio"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func isTmpfs(t *testing.T, dir string) bool {
@@ -97,5 +100,100 @@ func TestTPMUnsealRealScratchIsTmpfs(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Dir(out)); !os.IsNotExist(err) {
 		t.Errorf("scratch survived: %v", err)
+	}
+}
+
+// checkBaseOwnership: another user's private directory is refused, a
+// world-writable one only when sticky, our own accepted.
+func TestCheckBaseOwnership(t *testing.T) {
+	const me, other = 1000, 2000
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		uid  int
+		ok   bool
+	}{
+		{"mine 0700", 0o700, me, true},
+		{"mine 0755", 0o755, me, true},
+		{"theirs 0700", 0o700, other, false},
+		{"theirs 0755", 0o755, other, false},
+		{"theirs 1777", os.ModeSticky | 0o777, other, true},
+		{"mine 0777 not sticky", 0o777, me, false},
+		{"theirs 0770 not sticky", 0o770, other, false},
+	} {
+		err := checkBaseOwnership(tc.mode, tc.uid, me)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err=%v, want ok=%v", tc.name, err, tc.ok)
+		}
+	}
+}
+
+// The helper process of TestTPMScratchLockAcrossProcesses: it creates a scratch
+// directory on the base it is given, prints the path, and holds it until its
+// stdin closes or it is killed.
+func TestScratchHolderProcess(t *testing.T) {
+	base := os.Getenv("RGT_SCRATCH_HOLDER_BASE")
+	if base == "" {
+		t.Skip("helper process of TestTPMScratchLockAcrossProcesses")
+	}
+	sc, err := createScratchIn(base, scratchPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sc.Dir, "unseal.out"), []byte("PLAINTEXT"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout.WriteString(sc.Dir + "\n")
+	buf := make([]byte, 1)
+	_, _ = os.Stdin.Read(buf)
+	sc.Remove()
+}
+
+// The real thing across PROCESSES: while the holder lives, a sweep here leaves
+// its directory (and its files, byte for byte) alone; once it is killed -9 the
+// next sweep removes the directory.
+func TestTPMScratchLockAcrossProcesses(t *testing.T) {
+	base := useScratchBase(t)
+	oldGrace := scratchLockGrace
+	scratchLockGrace = 0
+	t.Cleanup(func() { scratchLockGrace = oldGrace })
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestScratchHolderProcess$")
+	cmd.Env = append(os.Environ(), "RGT_SCRATCH_HOLDER_BASE="+base)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }()
+	defer stdin.Close()
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil {
+		t.Fatalf("holder did not report a directory: %v", err)
+	}
+	dir := line[:len(line)-1]
+
+	aged(t, filepath.Join(dir, scratchLockName), time.Hour)
+	aged(t, dir, 48*time.Hour)
+	for i := 0; i < 3; i++ {
+		sweepScratch(base, scratchPrefix)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "unseal.out")); err != nil || string(b) != "PLAINTEXT" {
+		t.Fatalf("a live process's scratch was damaged: %q %v", b, err)
+	}
+
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = cmd.Process.Wait()
+	sweepScratch(base, scratchPrefix)
+	if exists(dir) {
+		t.Fatal("the scratch of a killed process was not swept")
 	}
 }

@@ -173,10 +173,10 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 		}
 		return nil, fmt.Errorf("%w: cannot create unseal scratch directory: %w", ErrTPM, err)
 	}
-	outPath := filepath.Join(scratch, "unseal.out")
-	ctxPath := filepath.Join(scratch, "child.ctx")
-	primaryCtx := filepath.Join(scratch, "primary.ctx")
-	sessionPath := filepath.Join(scratch, "session.ctx")
+	outPath := filepath.Join(scratch.Dir, "unseal.out")
+	ctxPath := filepath.Join(scratch.Dir, "child.ctx")
+	primaryCtx := filepath.Join(scratch.Dir, "primary.ctx")
+	sessionPath := filepath.Join(scratch.Dir, "session.ctx")
 
 	// Deferred, so that an error, a panic in a Runner or a caller that recovers
 	// all wipe and remove the directory; a SIGKILL cannot run it, and the sweep
@@ -193,7 +193,7 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 				_ = tpmRun(ctx, p.run, "tpm2_flushcontext", h)
 			}
 		}
-		removeScratch(scratch)
+		scratch.Remove()
 	}()
 
 	out, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -230,7 +230,23 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 	if len(secret) == 0 {
 		return nil, fmt.Errorf("%w: unsealed empty secret \u2013 PCR policy may have rejected release", ErrTPM)
 	}
+	// Defence in depth (RGT-518 review): a file that was wiped under us reads as
+	// zeros, and a vault must never be wrapped under an all-zero master secret.
+	// A real sealed secret is random bytes or ASCII, never all zeros.
+	if allZero(secret) {
+		Wipe(secret)
+		return nil, fmt.Errorf("%w: unsealed secret is all zero bytes; refusing it", ErrTPM)
+	}
 	return secret, nil
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return len(b) > 0
 }
 
 // zeroAndRemove overwrites a (plaintext) file with zeros before unlinking it,
@@ -613,12 +629,12 @@ func sealTPM(ctx context.Context, run Runner, masterSecret []byte, outDir string
 		}
 		return "", "", fmt.Errorf("%w: cannot create seal scratch directory: %w", ErrTPM, err)
 	}
-	secretFile := filepath.Join(scratch, "secret.in")
-	primaryCtx := filepath.Join(scratch, "primary.ctx")
-	policyDigest := filepath.Join(scratch, "policy.digest")
+	secretFile := filepath.Join(scratch.Dir, "secret.in")
+	primaryCtx := filepath.Join(scratch.Dir, "primary.ctx")
+	policyDigest := filepath.Join(scratch.Dir, "policy.digest")
 	defer func() {
 		zeroAndRemove(secretFile)
-		removeScratch(scratch)
+		scratch.Remove()
 		// Flush the transient primary from TPM memory; failures are ignored.
 		_, _ = run(ctx, "tpm2_flushcontext", []string{"-t"}, nil)
 	}()

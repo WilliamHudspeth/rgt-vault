@@ -400,11 +400,18 @@ jobs:
       - name: Nothing leaked into the login keychain
         if: always()
         run: |
-          if security dump-keychain "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | grep -Eq 'rgt[-_](vault|canary)'; then
+          # The dump must itself succeed: a failing `security dump-keychain` piped
+          # into `grep -q` would otherwise read as "clean".
+          dump="$(security dump-keychain "$HOME/Library/Keychains/login.keychain-db" 2>&1)" || {
+            echo "::error::could not dump the login keychain to check it"; echo "$dump" | head -5; exit 1; }
+          if [ -z "$dump" ]; then
+            echo "::error::the login keychain dump is empty, so it proves nothing"; exit 1
+          fi
+          if echo "$dump" | grep -Eq 'rgt[-_](vault|canary)'; then
             echo "::error::the live tests left items in the login keychain"
             exit 1
           fi
-          echo "login keychain is clean"
+          echo "login keychain is clean ($(echo "$dump" | grep -c '^keychain:') dump header(s) read)"
 
   required-status:
     name: required-status-checks
