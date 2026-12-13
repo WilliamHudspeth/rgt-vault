@@ -817,3 +817,94 @@ func flipB64(s string) string {
 	b[len(b)-1] ^= 0x01
 	return base64.StdEncoding.EncodeToString(b)
 }
+
+// RGT-549: Create never replaces an existing keychain.json.
+func TestCreateIsExclusive(t *testing.T) {
+	p := filepath.Join(t.TempDir(), FileName)
+	a, err := New(p).Create([]byte("m"), "v", 1, small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(p)
+
+	mgr := New(p)
+	dek, err := mgr.Create([]byte("m"), "v", 1, small)
+	if !errors.Is(err, ErrKeychainExists) || dek != nil {
+		t.Fatalf("second Create: dek=%v err=%v; want ErrKeychainExists", dek != nil, err)
+	}
+	if _, err := mgr.ActiveDEK(); !errors.Is(err, ErrDEKNotLoaded) {
+		t.Fatalf("a refused Create must not load a DEK: %v", err)
+	}
+	after, _ := os.ReadFile(p)
+	if !bytes.Equal(before, after) {
+		t.Fatal("Create replaced an existing keychain.json")
+	}
+	got, err := New(p).Load([]byte("m"), "v", 1)
+	if err != nil || !bytes.Equal(got, a) {
+		t.Fatalf("the first DEK must still open the file: %v", err)
+	}
+	// No temp files are left behind by either call.
+	ents, _ := os.ReadDir(filepath.Dir(p))
+	if len(ents) != 1 {
+		t.Fatalf("directory holds %d entries, want only %s", len(ents), FileName)
+	}
+}
+
+// Many goroutines call Create on one path: exactly one wins, every loser gets
+// ErrKeychainExists, and the file opens with the winner's DEK.
+func TestCreateConcurrentSingleWinner(t *testing.T) {
+	p := filepath.Join(t.TempDir(), FileName)
+	const n = 16
+	var (
+		wg   sync.WaitGroup
+		deks = make([][]byte, n)
+		errs = make([]error, n)
+		gate = make(chan struct{})
+	)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-gate
+			deks[i], errs[i] = New(p).Create([]byte("m"), "v", 1, small)
+		}(i)
+	}
+	close(gate)
+	wg.Wait()
+	winner := -1
+	for i, err := range errs {
+		switch {
+		case err == nil:
+			if winner >= 0 {
+				t.Fatalf("two creators won: %d and %d", winner, i)
+			}
+			winner = i
+		case !errors.Is(err, ErrKeychainExists):
+			t.Fatalf("creator %d: %v", i, err)
+		}
+	}
+	if winner < 0 {
+		t.Fatal("nobody created the keychain")
+	}
+	got, err := New(p).Load([]byte("m"), "v", 1)
+	if err != nil || !bytes.Equal(got, deks[winner]) {
+		t.Fatalf("keychain does not hold the winner's DEK: %v", err)
+	}
+}
+
+// Create makes the same file Initialize does (mode, format).
+func TestCreateFileMatchesInitialize(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "sub", FileName)
+	if _, err := New(p).Create([]byte("m"), "v", 3, small); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(p)
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("mode %v err %v, want 0600", fi.Mode().Perm(), err)
+		}
+	}
+	if _, err := New(p).Load([]byte("m"), "v", 3); err != nil {
+		t.Fatal(err)
+	}
+}

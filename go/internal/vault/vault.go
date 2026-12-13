@@ -20,6 +20,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/keychain"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/policy"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/validation"
 )
@@ -262,6 +263,21 @@ func (v *Vault) load(ctx context.Context) error {
 					"(creating a new key would make them permanently unreadable)", v.keychainPath, n)
 		}
 		fresh = true
+		// RGT-549: two processes can both get here for the same new vault.
+		// Serialise the whole fresh path (bootstrap of the master secret,
+		// DEK creation, keychain.json) on a per-vault lock, then look again:
+		// the loser finds the winner's keychain and takes the normal Load
+		// path with it.
+		unlock, err := secfile.Lock(v.keychainPath + ".init.lock")
+		if err != nil {
+			return fmt.Errorf("vault: lock new-vault creation: %w", err)
+		}
+		defer unlock()
+		if _, err := os.Stat(v.keychainPath); err == nil {
+			fresh = false
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("vault: stat keychain: %w", err)
+		}
 	default:
 		return fmt.Errorf("vault: stat keychain: %w", statErr)
 	}
@@ -294,8 +310,15 @@ func (v *Vault) load(ctx context.Context) error {
 	km := keychain.New(v.keychainPath)
 	var dek []byte
 	if fresh {
-		dek, err = km.Initialize(master, v.vaultID, v.keyEpoch, v.kdfParams)
-	} else {
+		// Exclusive create: never replace a keychain.json another process
+		// wrote first (RGT-549). The init lock above makes this the only
+		// creator; the exclusive create is the backstop if it was bypassed.
+		dek, err = km.Create(master, v.vaultID, v.keyEpoch, v.kdfParams)
+		if errors.Is(err, keychain.ErrKeychainExists) {
+			fresh = false
+		}
+	}
+	if !fresh {
 		dek, err = km.Load(master, v.vaultID, v.keyEpoch)
 		if err != nil && (errors.Is(err, keychain.ErrRollback) || errors.Is(err, keychain.ErrUnwrapFailed) ||
 			errors.Is(err, fs.ErrNotExist)) {
