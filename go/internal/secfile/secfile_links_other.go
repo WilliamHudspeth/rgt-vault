@@ -28,3 +28,6 @@ func CheckEntryDir(path string) error {
 
 // checkNewDirParent: on this platform the parent is judged like any folder.
 func checkNewDirParent(parent, _ string) error { return CheckDir(parent) }
+
+// CheckNewEntryDir: on this platform the folder is judged like any folder.
+func CheckNewEntryDir(dir string) error { return CheckCreatable(dir) }

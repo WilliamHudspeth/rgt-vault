@@ -117,7 +117,7 @@ func runCapTokenKeygen(outPriv, outPub string, resume bool, out io.Writer) error
 	// public key in a folder others can write to; check it BEFORE writing
 	// anything, so a refusal leaves no file behind and a rerun is not blocked.
 	if !privExists || !pubExists {
-		if err := secfile.CheckCreatable(filepath.Dir(pubPath)); err != nil {
+		if err := secfile.CheckNewEntryDir(filepath.Dir(pubPath)); err != nil {
 			return fmt.Errorf("public key folder: serve would refuse a public key here: %w (nothing was created)", err)
 		}
 	}

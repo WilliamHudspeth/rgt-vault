@@ -154,8 +154,14 @@ func runInit(cmd *cobra.Command, vf *servecmd.VaultFlags, o initOptions, out io.
 		if err != nil {
 			return err
 		}
-		if err := secfile.CheckCreatable(filepath.Dir(hp)); err != nil {
-			return fmt.Errorf("--harness-key-file %s: serve would refuse a key in this folder: %w (nothing was created)", hp, err)
+		// An absolute folder, so a bare file name checks (and names) the
+		// working directory explicitly, not ".".
+		folder := filepath.Dir(hp)
+		if abs, err := filepath.Abs(hp); err == nil {
+			folder = filepath.Dir(abs)
+		}
+		if err := secfile.CheckCreatable(folder); err != nil {
+			return fmt.Errorf("--harness-key-file %s: serve would refuse a key in the folder %s: %w (nothing was created)", hp, folder, err)
 		}
 	}
 

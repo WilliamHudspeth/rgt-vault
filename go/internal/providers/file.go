@@ -86,6 +86,8 @@ type FileProvider struct {
 	created  []string // files this process created (init cleans them up on failure)
 	held     func()   // releases <key>.lock, held from LockForRotation to ConfirmMasterSecret/Close
 	opts     secfile.Options
+
+	warnedList, warnedRemove bool // cleanStaleFiles warns once per provider
 }
 
 // PrevPath is where the key from before an unconfirmed rotation is kept.
@@ -452,15 +454,25 @@ func (p *FileProvider) RotateMasterSecret() (raw []byte, err error) {
 // without that record (written before the record existed, or after it was
 // deleted) is kept by every open, so "re-open the vault" would never clear it.
 func (p *FileProvider) pendingPrevError(prev string) error {
-	rec, err := secfile.OpenSecret(PrevOwnerPath(p.path), secfile.Options{MaxSize: 256, InsecureACL: p.opts.InsecureACL, Warn: p.opts.Warn})
+	ownerPath := PrevOwnerPath(p.path)
+	rec, err := secfile.OpenSecret(ownerPath, secfile.Options{MaxSize: 256, InsecureACL: p.opts.InsecureACL, Warn: p.opts.Warn})
 	if err == nil && strings.TrimSpace(string(rec)) == p.vaultID {
 		return fmt.Errorf("file provider: refusing to rotate: %s exists from an earlier rotation that was not "+
 			"confirmed. Re-open the vault once (that removes it when the current key works), then rotate again", prev)
 	}
+	var why string
+	switch {
+	case err == nil:
+		why = fmt.Sprintf("%s names another vault (%s)", ownerPath, strings.TrimSpace(string(rec)))
+	case errors.Is(err, fs.ErrNotExist):
+		why = ownerPath + " is missing"
+	default: // the record is there but cannot be used: say what failed, not "missing"
+		why = fmt.Sprintf("%s exists but cannot be used (%v; fix its permissions or remove it)", ownerPath, err)
+	}
 	return fmt.Errorf("file provider: refusing to rotate: %s exists from an earlier rotation, and it is not recorded as "+
-		"this vault's previous key (%s is missing or names another vault), so opening the vault keeps it. Check that "+
-		"the vault opens with the current key and that %s is not needed, then remove %s and %s and rotate again",
-		prev, PrevOwnerPath(p.path), prev, prev, PrevOwnerPath(p.path))
+		"this vault's previous key (%s), so opening the vault keeps it. Check that the vault opens with the current "+
+		"key and that %s is not needed, then remove %s and %s and rotate again",
+		prev, why, prev, prev, ownerPath)
 }
 
 // PreviousMasterSecret returns the key kept in <key>.prev.
@@ -571,8 +583,13 @@ func (p *FileProvider) cleanStaleFiles(prev string) {
 	// A glob would treat "[" or "*" in the key's name as a pattern and could
 	// match the in-progress temp file of a DIFFERENT key (master[12].key).
 	temps := func() []string {
+		ents, err := os.ReadDir(dir)
+		if err != nil && !p.warnedList {
+			p.warnedList = true
+			p.warn("cannot list " + dir + " to remove leftover temp files of the master key (" + err.Error() +
+				"); they are harmless but hold key material: remove any .*.tmp-* files there by hand")
+		}
 		var out []string
-		ents, _ := os.ReadDir(dir)
 		for _, e := range ents {
 			for _, prefix := range []string{"." + base + ".tmp-", "." + base + ".prev.vault-id.tmp-"} {
 				if suf, ok := strings.CutPrefix(e.Name(), prefix); ok && isReplaceSuffix(suf) {
@@ -587,7 +604,8 @@ func (p *FileProvider) cleanStaleFiles(prev string) {
 	if _, err := os.Lstat(prev); err == nil {
 		staleOwner = false
 	}
-	if !staleOwner && len(temps()) == 0 {
+	found := temps()
+	if !staleOwner && len(found) == 0 {
 		return
 	}
 	if p.held == nil {
@@ -597,14 +615,28 @@ func (p *FileProvider) cleanStaleFiles(prev string) {
 		}
 		defer unlock()
 	}
+	// Only regular files with the exact names matched above are removed (the
+	// Lstat check below keeps symlinks and directories out). os.Remove, the
+	// only call used, unlinks the entry itself and never follows a symlink, and
+	// would remove an EMPTY directory at worst, so a name swapped between the
+	// check and the removal (it needs write access to this checked, private
+	// folder, and the key lock is held) cannot lead outside it. RemoveAll is
+	// never used.
+	remove := func(path, what string) {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) && !p.warnedRemove {
+			p.warnedRemove = true
+			p.warn("could not remove the leftover " + what + " " + path + " (" + err.Error() +
+				"); it is harmless, remove it by hand (the directory may be read-only)")
+		}
+	}
 	if staleOwner {
 		if _, err := os.Lstat(prev); err != nil { // .prev may have appeared while the lock was taken
-			_ = os.Remove(owner)
+			remove(owner, "record of an unfinished rotation")
 		}
 	}
 	for _, t := range temps() {
 		if fi, err := os.Lstat(t); err == nil && fi.Mode().IsRegular() {
-			_ = os.Remove(t)
+			remove(t, "temp file")
 		}
 	}
 }

@@ -2,11 +2,13 @@ package providers
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -366,6 +368,156 @@ func TestOrphanCleanupMatchesExactNames(t *testing.T) {
 	for _, f := range others {
 		if _, err := os.Lstat(f); err != nil {
 			t.Errorf("%s was removed: %v", filepath.Base(f), err)
+		}
+	}
+}
+
+func warnedProvider(t *testing.T, path string, warns *[]string) *FileProvider {
+	t.Helper()
+	mp, err := NewFileProvider(FileOptions{Path: path, Getenv: env(nil), Warn: func(s string) { *warns = append(*warns, s) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := mp.(*FileProvider)
+	if err := p.BindVault("vault-1"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	return p
+}
+
+// Kilo: a directory that cannot be listed leaves orphan temp files that hold
+// key material; the open still works, and says so once.
+func TestCleanupWarnsWhenDirectoryCannotBeListed(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX modes, non-root")
+	}
+	_, _, path, key := boundPair(t)
+	dir := filepath.Dir(path)
+	if err := os.Chmod(dir, 0o300); err != nil { // search + write, no read: the key opens, the listing fails
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	var warns []string
+	p := warnedProvider(t, path, &warns)
+	if err := p.ConfirmMasterSecret("vault-1", key); err != nil {
+		t.Fatalf("the open failed over a directory it cannot list: %v", err)
+	}
+	if err := p.ConfirmMasterSecret("vault-1", key); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, w := range warns {
+		if strings.Contains(w, "cannot list") && strings.Contains(w, "by hand") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("want one 'cannot list' warning, got %d in %q", n, warns)
+	}
+}
+
+// Kilo: a stale record that cannot be removed is reported, with what to do.
+func TestCleanupWarnsWhenStaleRecordCannotBeRemoved(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX modes, non-root")
+	}
+	_, _, path, key := boundPair(t)
+	if err := secfile.ReplaceSecret(PrevOwnerPath(path), []byte("vault-1\n")); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := secfile.Lock(LockPath(path)) // make the lock file exist, then free it
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	dir := filepath.Dir(path)
+	if err := os.Chmod(dir, 0o500); err != nil { // nothing can be removed
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	var warns []string
+	p := warnedProvider(t, path, &warns)
+	if err := p.ConfirmMasterSecret("vault-1", key); err != nil {
+		t.Fatalf("the open failed over a record it cannot remove: %v", err)
+	}
+	found := false
+	for _, w := range warns {
+		if strings.Contains(w, "could not remove the leftover record") && strings.Contains(w, PrevOwnerPath(path)) && strings.Contains(w, "by hand") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no warning about the record: %q", warns)
+	}
+	if _, err := os.Lstat(PrevOwnerPath(path)); err != nil {
+		t.Fatal("the record was removed from a read-only directory?")
+	}
+}
+
+// The cleanup only ever unlinks the exact entry: a swapped-in symlink is
+// removed as the link, never followed; a directory with the temp name is not
+// removed with its contents (os.Remove, never RemoveAll).
+func TestCleanupNeverFollowsOrRecurses(t *testing.T) {
+	_, b, path, key := boundPair(t)
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "."+base+".tmp-0123456789abcdef")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	subdir := filepath.Join(dir, "."+base+".tmp-fedcba9876543210")
+	if err := os.Mkdir(subdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(subdir, "keep")
+	if err := os.WriteFile(inside, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ConfirmMasterSecret("vault-1", key); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "precious" {
+		t.Fatalf("the link's target was touched: %q %v", got, err)
+	}
+	if _, err := os.ReadFile(inside); err != nil {
+		t.Fatalf("a directory with a temp-file name was removed with its contents: %v", err)
+	}
+}
+
+// Kilo: when the record cannot be read the refusal says that, not "missing".
+func TestRotateRefusalSaysWhyTheRecordIsUnusable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX modes")
+	}
+	a, b, path, _ := boundPair(t)
+	if _, err := a.RotateMasterSecret(); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.Close()
+	rec := PrevOwnerPath(path)
+	// In order: each case changes the record the next one starts from.
+	for _, c := range []struct {
+		name  string
+		setup func()
+		want  string
+		not   string
+	}{
+		{"group-readable record", func() { _ = os.Chmod(rec, 0o644) }, "exists but cannot be used", "is missing"},
+		{"oversized record", func() {
+			_ = os.Chmod(rec, 0o600)
+			_ = os.WriteFile(rec, bytes.Repeat([]byte("v"), 300), 0o600)
+		}, "exists but cannot be used", "is missing"},
+		{"another vault", func() { _ = os.WriteFile(rec, []byte("vault-9\n"), 0o600) }, "names another vault (vault-9)", "cannot be used"},
+		{"missing", func() { _ = os.Remove(rec) }, "is missing", "cannot be used"},
+	} {
+		c.setup()
+		_, err := b.RotateMasterSecret()
+		if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), c.not) {
+			t.Errorf("%s: %v", c.name, err)
 		}
 	}
 }

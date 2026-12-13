@@ -351,3 +351,35 @@ func TestParentRefusalUsesStructuredReason(t *testing.T) {
 		t.Errorf("text changed:\n got %q\nwant %q", err.Error(), want)
 	}
 }
+
+// CheckNewEntryDir is the write-time twin of CheckEntryDir (public files).
+func TestCheckNewEntryDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses the ownership rules under test")
+	}
+	if stickyRootFolder("/tmp") && checkDirChain("/") == nil {
+		if err := CheckNewEntryDir("/tmp"); err != nil {
+			t.Errorf("a public file directly in /tmp: %v", err)
+		}
+		if err := CheckCreatable("/tmp"); !errors.Is(err, ErrInsecure) {
+			t.Errorf("a SECRET's folder /tmp must stay refused: %v", err)
+		}
+	}
+	root := keyDir(t)
+	w := filepath.Join(root, "w")
+	if err := os.Mkdir(w, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(w, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckNewEntryDir(w); !errors.Is(err, ErrInsecure) {
+		t.Errorf("a world-writable non-sticky folder: %v", err)
+	}
+	if err := CheckNewEntryDir(filepath.Join(root, "missing", "deeper")); err != nil {
+		t.Errorf("a folder to be created in a safe one: %v", err)
+	}
+	if err := CheckNewEntryDir(filepath.Join(w, "missing")); !errors.Is(err, ErrInsecure) {
+		t.Errorf("a folder to be created in a world-writable one: %v", err)
+	}
+}

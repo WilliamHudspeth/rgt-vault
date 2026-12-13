@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
@@ -245,5 +246,51 @@ func TestKeyFoldersThroughUnsafeLinkRefusedFirst(t *testing.T) {
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {
 			t.Fatalf("%s was written before the check: %v", p, err)
 		}
+	}
+}
+
+// Kilo: a bare file name checks the working directory, and the refusal names
+// it (absolute), not ".".
+func TestInitHarnessKeyBareFileNameNamesTheFolder(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX modes, non-root")
+	}
+	e := newVaultEnv(t)
+	gw := filepath.Join(e.dir, "cwd")
+	if err := os.Mkdir(gw, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(gw, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := os.Getwd()
+	if err := os.Chdir(gw); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(old) })
+	code, _, stderr := runCLI(t, "", e.args(e.initArgs("--harness-key-file", "keyfile")...)...)
+	real, _ := filepath.EvalSymlinks(gw)
+	if code == 0 || !strings.Contains(stderr, "the folder "+real) || !strings.Contains(stderr, "nothing was created") {
+		t.Fatalf("init with a bare key file name in a group-writable cwd: %d %q", code, stderr)
+	}
+	if _, err := os.Lstat(filepath.Join(gw, "keyfile")); !os.IsNotExist(err) {
+		t.Fatalf("the key was written: %v", err)
+	}
+}
+
+// Kilo: keygen's check before writing uses the SAME rule as the loader that
+// reads the public key back: a public key directly in a root-owned sticky
+// folder (/tmp) that you own is accepted by serve, so keygen must not refuse it.
+func TestKeygenPublicKeyInStickyTmpMatchesLoader(t *testing.T) {
+	d := stickyTmpSubdir(t) // only used for the unique name and cleanup
+	isolateEnv(t)
+	pub := d + ".pub"
+	t.Cleanup(func() { _ = os.Remove(pub) })
+	priv := filepath.Join(privateDir(t), "a.key")
+	if code, _, stderr := runCLI(t, "", "captoken", "keygen", "--out-private", priv, "--out-public", pub); code != 0 {
+		t.Fatalf("keygen --out-public directly in /tmp: %d %q", code, stderr)
+	}
+	if _, err := captoken.LoadEd25519PublicKeyFile(pub); err != nil {
+		t.Fatalf("the loader refuses what keygen wrote: %v", err)
 	}
 }

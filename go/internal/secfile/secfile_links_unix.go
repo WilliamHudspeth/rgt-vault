@@ -93,15 +93,40 @@ func CheckEntryDir(path string) error {
 	return entryFolderOK(filepath.Dir(path), fi, "")
 }
 
+// CheckNewEntryDir is the check before WRITING a public (non-secret) file into
+// dir, with the rule [CheckEntryDir] will apply when the file is read back:
+// an existing dir passes the directory checks, or is a root-owned sticky
+// folder (the new file will be yours) whose parents pass; a dir that does not
+// exist yet is judged like [CheckCreatable].
+func CheckNewEntryDir(dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(abs); err != nil {
+		return CheckCreatable(abs)
+	}
+	resolved, err := ResolveLinks(abs)
+	if err != nil {
+		return fmt.Errorf("directory %s: %w", dir, err)
+	}
+	return folderAccepts(resolved, true, "")
+}
+
 // entryFolderOK accepts folder as the place of entry (a link or a file) when
 // it passes the directory checks, or when it is a root-owned sticky folder,
 // entry belongs to root or the euid, and the folder's parents pass.
 func entryFolderOK(folder string, entry fs.FileInfo, why string) error {
+	return folderAccepts(folder, ownedByRootOrEuid(entry), why)
+}
+
+// folderAccepts is entryFolderOK once the owner of the entry is known.
+func folderAccepts(folder string, entryOwnedOK bool, why string) error {
 	err := checkDirChain(folder)
 	if err == nil {
 		return nil
 	}
-	if !errors.Is(err, ErrInsecure) || !stickyRootFolder(folder) || !ownedByRootOrEuid(entry) {
+	if !errors.Is(err, ErrInsecure) || !stickyRootFolder(folder) || !entryOwnedOK {
 		return withWhy(err, why)
 	}
 	if perr := checkDirChain(filepath.Dir(folder)); perr != nil {
