@@ -146,9 +146,15 @@ func checkFileInfo(path string, fi fs.FileInfo) error {
 
 // checkDirChain checks dir (the key's own directory, already resolved) and
 // every ancestor up to the root.
-func checkDirChain(dir string) error {
+func checkDirChain(dir string) error { return checkChain(dir, true) }
+
+// checkAncestorChain checks dir and every ancestor up to the root with dir
+// itself judged as an ANCESTOR of a key (a root-owned sticky folder such as
+// /tmp is accepted), not as the key's own directory.
+func checkAncestorChain(dir string) error { return checkChain(dir, false) }
+
+func checkChain(dir string, own bool) error {
 	euid := geteuid()
-	own := true
 	for {
 		fi, err := os.Lstat(dir)
 		if err != nil {
@@ -165,8 +171,6 @@ func checkDirChain(dir string) error {
 	}
 }
 
-// checkDirInfo applies the directory rules. own is true for the key's own
-// directory, which may never be a writable sticky directory.
 // dirRefusal is a refused directory: what is wrong (Reason) and, separately,
 // what the owner of the key should do about it (Fix). Its text is
 // "insecure secret file: <Reason><sep><Fix>". Callers that judge the same
@@ -187,6 +191,8 @@ func (e *dirRefusal) Error() string {
 
 func (e *dirRefusal) Unwrap() error { return ErrInsecure }
 
+// checkDirInfo applies the directory rules. own is true for the key's own
+// directory, which may never be a writable sticky directory.
 func checkDirInfo(dir string, fi fs.FileInfo, euid int, own bool) error {
 	if !fi.IsDir() {
 		return &dirRefusal{Reason: fmt.Sprintf("%s is not a directory", dir)}

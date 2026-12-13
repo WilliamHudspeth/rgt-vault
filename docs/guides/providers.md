@@ -210,7 +210,8 @@ the "no group or other bits" rule refuses (`chmod 600` cannot be done on a read-
 
 1. Run the container as root and mount the secret with `defaultMode: 0400` (`secret.defaultMode: 256`) and
    **without `fsGroup`**. The key is then owned by the user that reads it, with no group or other bits. (A
-   root-owned 0440 key whose group is the `fsGroup` is refused even for root.)
+   0440 key, which is what `fsGroup` makes of a mounted secret, is refused by the mode rule below, whoever the
+   server runs as: only the owner may have access.)
 2. Keep a non-root user and add an init container that copies the secret to a folder only the service user can
    write to. The folder must be owned by the service user with mode 0700 itself: a normal disk-backed
    `emptyDir` is root-owned 0777, so a 0700 subfolder inside it is refused (its ancestor is world-writable),

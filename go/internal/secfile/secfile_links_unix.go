@@ -129,7 +129,9 @@ func folderAccepts(folder string, entryOwnedOK bool, why string) error {
 	if !errors.Is(err, ErrInsecure) || !stickyRootFolder(folder) || !entryOwnedOK {
 		return withWhy(err, why)
 	}
-	if perr := checkDirChain(filepath.Dir(folder)); perr != nil {
+	// The sticky folder is accepted; what is above it is an ancestor (a
+	// root-owned sticky /tmp above /tmp/mnt is fine as one).
+	if perr := checkAncestorChain(filepath.Dir(folder)); perr != nil {
 		return withWhy(perr, why)
 	}
 	return nil
@@ -166,13 +168,19 @@ func checkNewDirParent(parent, target string) error {
 		return fmt.Errorf("directory %s: %w", parent, err)
 	}
 	err = checkDirChain(resolved)
-	if err == nil {
-		return nil
+	if err != nil && errors.Is(err, ErrInsecure) && stickyRootFolder(resolved) && checkAncestorChain(filepath.Dir(resolved)) == nil {
+		err = nil
 	}
-	if errors.Is(err, ErrInsecure) && stickyRootFolder(resolved) && checkDirChain(filepath.Dir(resolved)) == nil {
-		return nil
+	if err != nil {
+		return parentRefusal(err, target)
 	}
-	return parentRefusal(err, target)
+	// Passing the checks is not being able to create something there:
+	// "/" is root-owned and safe, and a user cannot make /newdir in it.
+	if aerr := syscall.Access(resolved, 0x2|0x1); aerr != nil { // W_OK|X_OK
+		return fmt.Errorf("cannot create %s: you cannot write to %s (%w); choose a location inside a folder you own",
+			target, resolved, fs.ErrPermission)
+	}
+	return nil
 }
 
 // parentRefusal is the refusal of a folder that cannot hold a new private
@@ -180,13 +188,13 @@ func checkNewDirParent(parent, target string) error {
 // folder judged as the key's own would tell you to chmod a shared parent).
 // The reason comes from the structured refusal, never from its text.
 func parentRefusal(err error, target string) error {
-	reason := err.Error()
 	var dr *dirRefusal
-	if errors.As(err, &dr) {
-		reason = dr.Reason
+	if !errors.As(err, &dr) {
+		// Not a refusal (the folder vanished, an I/O error): not an insecurity.
+		return fmt.Errorf("cannot create %s: %w", target, err)
 	}
 	return fmt.Errorf("%w: cannot create %s: %s; choose a location inside a folder only you can write to",
-		ErrInsecure, target, reason)
+		ErrInsecure, target, dr.Reason)
 }
 
 func ownedByRootOrEuid(fi fs.FileInfo) bool {

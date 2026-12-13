@@ -3,6 +3,7 @@
 package secfile
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -29,7 +30,12 @@ func CheckEntryDir(path string) error {
 }
 
 // checkNewDirParent: on this platform the parent is judged like any folder.
-func checkNewDirParent(parent, _ string) error { return CheckDir(parent) }
+func checkNewDirParent(parent, target string) error {
+	if err := CheckDir(parent); err != nil {
+		return fmt.Errorf("cannot create %s: %w", target, err)
+	}
+	return nil
+}
 
 // CheckNewEntryDir: on this platform the folder is judged like any folder.
 func CheckNewEntryDir(dir string) error { return CheckCreatable(dir) }

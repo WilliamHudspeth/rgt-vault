@@ -496,8 +496,8 @@ curl -s -H "Authorization: Bearer $BOT_TOKEN" -H 'Content-Type: application/json
   stderr.
 - A key file that other users could read is refused. The private key (`mint --key`), the v2 HMAC key
   (`mint --hmac-key-file` **and** `serve --harness-key-file`) are read like a master key file: owned by you or
-  root, 0600 or stricter, one hard link, in a directory chain only you or root can write to; on Windows the
-  file's ACL must name only you, SYSTEM and Administrators (`icacls FILE /inheritance:r /grant:r "%USERNAME%:F"
+  root, 0600 or stricter, one hard link, in a directory chain only you or root can write to; on Windows every
+  allow entry of the file's ACL must name only you, SYSTEM or Administrators (`icacls FILE /inheritance:r /grant:r "%USERNAME%:F"
   /grant:r SYSTEM:F` fixes it). A public key file (`--harness-pubkey-file`) may be world-readable but not
   writable by group or others, and no folder it is reached through (the folder of the file, and the folder of
   every symlink on the way, ancestors included) may be one anyone else can write to. A root-owned sticky
@@ -510,7 +510,8 @@ curl -s -H "Authorization: Bearer $BOT_TOKEN" -H 'Content-Type: application/json
 - `init --harness-key-file` and `captoken keygen --out-public` check the target folder first and create nothing
   if `serve` or `mint` would refuse the key there (for example a group-writable folder under `umask 002`).
 - An empty `--harness-pubkey-file ""` or an empty entry in `RGT_VAULT_HARNESS_PUBKEY_FILE` (a stray `:`, `;;`)
-  is refused at start-up, not skipped.
+  is refused at start-up, not skipped; the variable is checked even when `--harness-pubkey-file` flags are
+  given and take precedence over it.
 - Tokens are single-use: the server remembers each token id until it expires, so mint one per call. A restart
   forgets the ids, which is one more reason to keep `--ttl` short.
 - With both `--harness-key-file` and `--harness-pubkey-file`, each token goes to exactly one verifier by its

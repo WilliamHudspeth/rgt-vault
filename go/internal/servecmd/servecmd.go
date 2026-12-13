@@ -362,11 +362,21 @@ func (c config) approvalActive() bool { return c.requireApproval || len(c.gatedO
 // (":" on Unix, ";" on Windows). An empty path is an error, not something to
 // skip (RGT-546): `--harness-pubkey-file ""` or RGT_VAULT_HARNESS_PUBKEY_FILE=":"
 // would otherwise start a server that silently trusts fewer issuers (or none)
-// than the operator meant to configure.
+// than the operator meant to configure. The variable is checked even when
+// flags win over it, so a stray separator in it is never silently ignored.
 func pubKeyFiles(flagVals []string, env string) ([]string, error) {
+	var envVals []string
+	if env != "" {
+		envVals = filepath.SplitList(env)
+		for i, p := range envVals {
+			if p == "" {
+				return nil, fmt.Errorf("RGT_VAULT_HARNESS_PUBKEY_FILE: path %d is empty (a stray separator, or an unset variable in the value?)", i+1)
+			}
+		}
+	}
 	src, from := flagVals, "--harness-pubkey-file"
-	if len(src) == 0 && env != "" {
-		src, from = filepath.SplitList(env), "RGT_VAULT_HARNESS_PUBKEY_FILE"
+	if len(src) == 0 {
+		src = envVals
 	}
 	var out []string
 	for i, p := range src {

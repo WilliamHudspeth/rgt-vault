@@ -38,8 +38,9 @@ Both versions share one replay cache (a token id is a hash of the signed payload
 
 ## Keys and rotation
 
-- Make a pair with `rgt-vault captoken keygen`, keep the private key on the issuer (0600; on Windows its ACL
-  must name only you, SYSTEM and Administrators, which `keygen` sets and `mint --key` checks), and give the
+- Make a pair with `rgt-vault captoken keygen`, keep the private key on the issuer (0600; on Windows every
+  allow entry of its ACL must name only you, SYSTEM or Administrators: `keygen` writes you and SYSTEM, and
+  `mint --key` refuses any other account), and give the
   public key to every server.
 - The key id is `hex(sha256(public key))[:16]`, printed by `keygen` and in the server's start-up log
   (`Capability tokens: v3 (Ed25519, key ids ...)`).

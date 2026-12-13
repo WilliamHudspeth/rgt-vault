@@ -5,9 +5,11 @@ package secfile
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -381,5 +383,82 @@ func TestCheckNewEntryDir(t *testing.T) {
 	}
 	if err := CheckNewEntryDir(filepath.Join(w, "missing")); !errors.Is(err, ErrInsecure) {
 		t.Errorf("a folder to be created in a world-writable one: %v", err)
+	}
+}
+
+// Kilo: passing the directory checks is not being able to create something
+// there. "/" is root-owned and safe, and a user cannot make /newdir in it: the
+// refusal says so, before anything is created.
+func TestCheckCreatableNeedsAWritableParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write anywhere")
+	}
+	if syscall.Access("/", 0x2) == nil {
+		t.Skip("/ is writable here")
+	}
+	if checkDirChain("/") != nil {
+		t.Skip("/ does not pass the folder checks here")
+	}
+	target := "/rgt-no-such-dir-" + filepath.Base(t.TempDir()) + "/sub"
+	err := CheckCreatable(target)
+	if err == nil || !errors.Is(err, fs.ErrPermission) || errors.Is(err, ErrInsecure) ||
+		!strings.Contains(err.Error(), "cannot write to /") {
+		t.Fatalf("a new folder under a parent the user cannot write: %v", err)
+	}
+	if _, serr := os.Lstat(target); serr == nil {
+		t.Fatal("CheckCreatable created something")
+	}
+	// A parent the user can write passes.
+	if err := CheckCreatable(filepath.Join(keyDir(t), "new")); err != nil {
+		t.Fatalf("a new folder under a private parent: %v", err)
+	}
+}
+
+// Kilo: the parent of a sticky "root-owned" folder is checked as an ANCESTOR
+// (a root-owned sticky /tmp above /tmp/mnt is fine as one), not as the key's
+// own directory, which refuses any writable sticky folder. The seam stands in
+// for root ownership of the nested folder.
+func TestStickyFolderUnderStickyAncestor(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses the ownership rules under test")
+	}
+	if !isStickyRootFolder("/tmp") || checkDirChain("/") != nil {
+		t.Skip("/tmp is not a root-owned sticky folder here")
+	}
+	d, err := os.MkdirTemp("/tmp", "rgt-nested-")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer os.RemoveAll(d)
+	if err := os.Chmod(d, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	real := resolveReal(t, d)
+	old := stickyRootFolderFn
+	stickyRootFolderFn = func(p string) bool { return p == real }
+	defer func() { stickyRootFolderFn = old }()
+	if err := CheckNewEntryDir(d); err != nil {
+		t.Errorf("a sticky folder nested under /tmp: %v", err)
+	}
+	f := filepath.Join(d, "f")
+	if err := os.WriteFile(f, []byte("p"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckEntryDir(f); err != nil {
+		t.Errorf("a file in a sticky folder nested under /tmp: %v", err)
+	}
+	if err := checkNewDirParent(d, filepath.Join(d, "sub")); err != nil {
+		t.Errorf("a new folder under a sticky folder nested under /tmp: %v", err)
+	}
+}
+
+// Kilo: only a real refusal is labelled insecure. A folder that vanished
+// between the link walk and the chain walk, or an I/O error, is returned as
+// what it is (with the context of what was being created).
+func TestParentRefusalDoesNotMislabelOtherErrors(t *testing.T) {
+	gone := fmt.Errorf("directory /x: %w", fs.ErrNotExist)
+	got := parentRefusal(gone, "/x/new")
+	if errors.Is(got, ErrInsecure) || !errors.Is(got, fs.ErrNotExist) || !strings.Contains(got.Error(), "cannot create /x/new") {
+		t.Fatalf("a vanished folder: %v", got)
 	}
 }

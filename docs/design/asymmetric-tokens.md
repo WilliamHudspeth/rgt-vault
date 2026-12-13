@@ -123,7 +123,7 @@ allows, so they are not refused.
 
 | File | Accepted contents | Rules |
 |---|---|---|
-| public key | PEM `PUBLIC KEY` (PKIX) **only** | owner is the process user or root; not writable by group or others (`& 0o022 == 0`); its directory chain, and that of the target when the name is a symlink, passes `secfile.CheckDir` (owned by the user or root, not group/other-writable). World-readable is allowed. On Windows only the real-directory check applies (RGT-546) |
+| public key | PEM `PUBLIC KEY` (PKIX) **only** | owner is the process user or root; not writable by group or others (`& 0o022 == 0`); every link on the way is resolved one at a time (`secfile.ResolveLinks`), the folder each link lives in, and the folder of the final file (`secfile.CheckEntryDir`), with their ancestors, must be owned by the user or root and not group/other-writable, except that a root-owned sticky folder (the root of a Kubernetes/Docker secret mount) is accepted for a link or file owned by root or the user, whose own ancestors still pass. World-readable is allowed. On Windows only the real-directory check applies (RGT-546) |
 | private key | PEM `PRIVATE KEY` (PKCS #8), or exactly 32 raw seed bytes | read with `secfile.OpenSecret`: owner is the process user or root; no group or other access at all (`0600` or stricter); one hard link; directory chain checked. On Windows the file's ACL must name only the user, SYSTEM and Administrators (RGT-546; before it was not checked) |
 
 Raw 32 bytes are accepted for private keys only. A raw 32-byte file could be
