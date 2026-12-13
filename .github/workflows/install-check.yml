@@ -89,7 +89,7 @@ jobs:
       - name: Record the archives' hashes (the next two steps build again and compare)
         run: |
           set -euo pipefail
-          (cd go/dist && sha256sum -- *.tar.gz *.zip) | tee first.sha256
+          (cd go/dist && sha256sum -- *.tar.gz *.zip) | tee "$RUNNER_TEMP/first.sha256"   # outside the checkout: an untracked file would make the build "dirty"
       - name: GoReleaser snapshot, second time
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de  # v7.3.0
         with:
@@ -102,8 +102,8 @@ jobs:
       - name: Compare the two builds
         run: |
           set -euo pipefail
-          (cd go/dist && sha256sum -- *.tar.gz *.zip) >second.sha256
-          diff first.sha256 second.sha256 && echo "reproducible: the six archives are byte-identical"
+          (cd go/dist && sha256sum -- *.tar.gz *.zip) >"$RUNNER_TEMP/second.sha256"
+          diff "$RUNNER_TEMP/first.sha256" "$RUNNER_TEMP/second.sha256" && echo "reproducible: the six archives are byte-identical"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dist
@@ -142,9 +142,13 @@ jobs:
           path: dist
       - name: Run the documented install commands (Linux, macOS)
         if: runner.os != 'Windows'
+        env:
+          INSTALL_CHECK_REQUIRE_CLEAN: '1'
         run: scripts/install-check.sh --dist dist
       - name: Run the documented install commands (Windows, PowerShell)
         if: runner.os == 'Windows'
+        env:
+          INSTALL_CHECK_REQUIRE_CLEAN: '1'
         run: scripts/install-check.sh --dist dist --platform windows
 
   # ---- 2 and 3. a published release ----------------------------------------------------------

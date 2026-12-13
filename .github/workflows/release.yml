@@ -225,4 +225,5 @@ jobs:
       - name: Run the documented install commands against the build
         env:
           TAG: ${{ needs.gate.outputs.tag }}
+          INSTALL_CHECK_REQUIRE_CLEAN: '1'   # a release binary that says "dirty" fails
         run: scripts/install-check.sh --dist dist --tag "$TAG"

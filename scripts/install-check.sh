@@ -33,6 +33,7 @@
 #
 # Environment:
 #   INSTALL_DOC   check another copy of installation.md
+#   INSTALL_CHECK_REQUIRE_CLEAN=1   fail if `rgt-vault version` says "dirty" (CI and the release set it)
 #
 # Needs: bash, curl, awk, sed, grep, sha256sum or shasum, python3 (--dist: a static file server),
 # git and go (go install). Run it from a checkout (the go install check clones it).
@@ -196,6 +197,10 @@ tampered_serve() {
 }
 
 check_version_output() { # OUTPUT-FILE LABEL
+  if [ -n "${INSTALL_CHECK_REQUIRE_CLEAN:-}" ] && grep -q -E ", dirty\)" "$1"; then
+    echo "--- output ---" >&2; cat "$1" >&2
+    die "$2: the binary says 'dirty': it was built from a modified tree"
+  fi
   grep -q -E "^rgt-vault version ${VERSION//./\\.} \(commit " "$1" || {
     echo "--- output ---" >&2; cat "$1" >&2
     die "$2: 'rgt-vault version' did not print 'rgt-vault version ${VERSION} (commit ...'"
