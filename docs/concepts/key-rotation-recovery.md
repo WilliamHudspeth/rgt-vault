@@ -55,6 +55,7 @@ provider's key lock from before the transaction until it ends.
 | `RotateMaster`, `.new` written, provider not yet switched (or `.prev` written but the key not yet replaced) | old `keychain.json` and old master (a `.prev` equal to the key) | opens as before; Open confirms and removes the `.prev`; the next rotation discards the `.new` |
 | `RotateMaster`, provider switched, epoch not committed | `keychain.json` no longer unwraps under the provider's master; `.new` does, at epoch + 1 | completes the rotation from `.new` (commits the epoch, renames) |
 | after step 4 (either) | database at epoch + 1, `keychain.json` at epoch, `.new` at epoch + 1 | renames `.new` into place |
+| TPM provider, killed between the renames of its three blobs (private, public, `.pcrs`) | a new private blob next to the old public blob (the TPM refuses the pair), a `<priv>.rgt-installing` record, `*.rgt-old-*` backups | the next unseal (`GetMasterSecret`) or install first **rolls the install back** under `<priv>.lock`: the backed-up blobs are put back and the record removed, so the old master opens the vault; the `.new` under the new master was never committed and the next rotation discards it. A kill after the last rename (`<priv>.rgt-installed` exists) rolls **forward**: only the backups are removed, and Open completes the rotation from `.new`. Nothing is left to do by hand |
 | a rotator that cannot split its switch (not one of the providers above), after the switch and before `.new` is written | `keychain.json` under the previous master only | **refuses**, says that the previous master opens it (only if the provider keeps one: the file and keyring providers do) and changes nothing. File provider: keep the current key (`cp -p <key> <key>.current`), then `mv <key>.prev <key>`; keyring: `rgt-vault --db <vault.db> provider keyring restore-previous`. A provider that keeps no previous secret loses the vault here, which is why every provider in this repository is two-phase |
 
 `.new` is trusted only if it unwraps under the provider's current master for
@@ -88,6 +89,11 @@ rotation, and the vault then failed to open with `Rollback attack detected!`
 A vault must still be opened by one process at a time while a **DEK** rotation
 runs for the rows to be re-encrypted consistently; the epoch check turns the
 silent corruption of a forgotten second process into a refusal.
+
+A rotation that failed to commit (the epoch reads back unchanged) cleans up
+nothing: an unchanged epoch does not prove that the `.new` on disk is still its
+own (another rotation may have discarded it, staged its own and switched the
+provider meanwhile), and the leftover is harmless.
 
 A refused rotation, a refused write and a read that fails to decrypt while the
 database's key epoch has moved all **mark the handle stale**; its next call

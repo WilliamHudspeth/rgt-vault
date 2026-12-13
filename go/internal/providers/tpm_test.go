@@ -462,7 +462,8 @@ func TestTPMRotate(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(dir, "master_secret.pcrs")); string(b) != "0 4\n" {
 		t.Fatalf("pcrs %q", b)
 	}
-	if left := dirNames(t, dir); len(left) != 3 {
+	// The three blobs and <priv>.lock (kept, like the file provider's): no scratch dir, backup or marker.
+	if left := dirNames(t, dir); len(left) != 4 {
 		t.Fatalf("leftover: %v", left)
 	}
 
@@ -474,7 +475,7 @@ func TestTPMRotate(t *testing.T) {
 	if _, err := p2.RotateMasterSecret(); !errors.Is(err, ErrTPM) {
 		t.Fatalf("got %v", err)
 	}
-	if left := dirNames(t, dir2); len(left) != 2 {
+	if left := dirNames(t, dir2); len(left) != 3 {
 		t.Fatalf("leftover after failed rotate: %v", left)
 	}
 
@@ -504,7 +505,7 @@ func TestTPMRotateRollsBackOnInstallFailure(t *testing.T) {
 	if b, _ := os.ReadFile(pcrs); string(b) != "0 7\n" {
 		t.Fatalf("pcrs changed: %q", b)
 	}
-	if left := dirNames(t, dir); !reflect.DeepEqual(left, []string{"master_secret.pcrs", "master_secret.priv", "master_secret.pub"}) {
+	if left := dirNames(t, dir); !reflect.DeepEqual(left, []string{"master_secret.pcrs", "master_secret.priv", "master_secret.priv.lock", "master_secret.pub"}) {
 		t.Fatalf("leftovers after rollback: %v", left)
 	}
 }

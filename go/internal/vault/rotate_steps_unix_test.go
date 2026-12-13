@@ -31,10 +31,19 @@ const envStepPhase = "RGT_STEP_PHASE"
 // (inside the switch, before the old secret is gone) and "afterswitch" (right
 // after the provider holds the new secret); any other phase leaves k alone.
 func stepKind(dir string, k provKind, phase string) provKind {
-	if phase != "prevonly" && phase != "afterswitch" {
+	if phase != "prevonly" && phase != "afterswitch" && !strings.HasPrefix(phase, "install") {
 		return k
 	}
 	switch k.name {
+	case "tpm":
+		// The three blobs are renamed one by one: die after the n-th ("prevonly":
+		// the first, "afterswitch": all of them, recorded complete, "installN").
+		at := map[string]int{"prevonly": 1, "afterswitch": -1, "install1": 1, "install2": 2, "install3": 3}[phase]
+		return tpmKind(func(n int) {
+			if n == at {
+				selfKill()
+			}
+		})
 	case "file":
 		return provKind{"file", func(t testing.TB, d string) MasterProvider {
 			p := k.mk(t, d)
@@ -158,8 +167,11 @@ func TestRotateKillAtEveryStep(t *testing.T) {
 	}
 	reps := rtRounds(1)
 	for r := 0; r < reps; r++ {
-		for _, k := range append(realProviders(), dpapiKind(nil)) {
+		for _, k := range append(realProviders(), dpapiKind(nil), tpmKind(nil)) {
 			for _, st := range steps {
+				if strings.HasPrefix(st.phase, "install") && k.name != "tpm" {
+					continue // kill points inside the TPM provider's three-blob install
+				}
 				for _, holderOp := range []string{"master", "dek"} {
 					label := fmt.Sprintf("%s %s:%s>%s@%s holder=%s", k.name, st.pre, st.preOp, st.op, st.phase, holderOp)
 					dir := t.TempDir()

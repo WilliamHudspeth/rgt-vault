@@ -53,6 +53,9 @@ func rtKind(name string) provKind {
 	if name == "dpapi" {
 		return dpapiKind(nil)
 	}
+	if name == "tpm" {
+		return tpmKind(nil)
+	}
 	for _, k := range tortureKinds() {
 		if k.name == name {
 			return k
@@ -583,5 +586,6 @@ func TestRotateTortureRandom(t *testing.T) {
 }
 
 // tortureKinds are the providers the torture runs: the file and keyring
-// providers, and a DPAPI-semantics one (no previous secret kept).
-func tortureKinds() []provKind { return append(realProviders(), dpapiKind(nil)) }
+// providers, a DPAPI-semantics one (no previous secret kept) and the real TPM
+// provider over a fake tpm2 runner (three blobs that must match).
+func tortureKinds() []provKind { return append(realProviders(), dpapiKind(nil), tpmKind(nil)) }

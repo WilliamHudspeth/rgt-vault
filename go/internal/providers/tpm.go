@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
 // Defaults of python/providers/__init__.py and linux_tpm.py.
@@ -34,6 +37,13 @@ type TPMProvider struct {
 	PCRBank     string
 	PCRList     []int
 	run         Runner
+
+	// AfterInstallStep, when set, runs in CommitMasterSecret after the n-th
+	// blob was renamed into place (n = 1 .. number of blobs installed), and
+	// once more, with n = -1, after the install was recorded as complete and
+	// before the backups are removed. A test seam (kill -9 at that point); nil
+	// in production.
+	AfterInstallStep func(n int)
 }
 
 // TPMOption customises a TPMProvider.
@@ -145,6 +155,7 @@ func tpmRun(ctx context.Context, run Runner, args ...string) error {
 // tpm2_startauthsession, tpm2_policypcr, tpm2_unseal.
 func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 	ctx := context.Background()
+	p.recoverInstall() // an install a killed process left half done (RGT-562)
 
 	// P0-1: everything the tools write (contexts and the plaintext unseal
 	// target) lives in a private 0700 scratch directory created next to the
@@ -255,6 +266,16 @@ func (p *TPMProvider) NewMasterSecret() ([]byte, error) { return newMasterSecret
 // keychain.json.new (RGT-562): a kill after the blobs are installed then leaves
 // a vault that Open completes.
 func (p *TPMProvider) CommitMasterSecret(secret []byte) error {
+	// <key>.lock: serialises installs and the recovery of an interrupted one (a
+	// live installer's marker must not be rolled back by a reader).
+	unlock, err := secfile.TryLock(p.lockPath(), tpmLockWait)
+	if err != nil {
+		return fmt.Errorf("%w: another process is installing the sealed blobs: %w", ErrTPM, err)
+	}
+	defer unlock()
+	if err := p.recoverInstallLocked(); err != nil {
+		return err
+	}
 	tmpDir, err := os.MkdirTemp(filepath.Dir(p.PrivatePath), ".rgt-rotate-")
 	if err != nil {
 		return fmt.Errorf("%w: cannot create rotation scratch dir: %w", ErrTPM, err)
@@ -270,8 +291,120 @@ func (p *TPMProvider) CommitMasterSecret(secret []byte) error {
 		{newPub, p.PublicPath, false},
 		{pcrsPath(newPriv), pcrsPath(p.PrivatePath), true},
 	}
-	if err := installAll(installs); err != nil {
+	if err := installAllMarked(p.installingPath(), p.installedPath(), installs, p.AfterInstallStep); err != nil {
 		return fmt.Errorf("%w: install rotated blobs: %w", ErrTPM, err)
+	}
+	return nil
+}
+
+// tpmLockWait bounds the wait for <priv>.lock in a rotation.
+var tpmLockWait = 5 * time.Second
+
+func (p *TPMProvider) lockPath() string       { return p.PrivatePath + ".lock" }
+func (p *TPMProvider) installingPath() string { return p.PrivatePath + ".rgt-installing" }
+func (p *TPMProvider) installedPath() string  { return p.PrivatePath + ".rgt-installed" }
+
+// recoverInstall finishes or undoes an install of the blob set that a process
+// died in the middle of (RGT-562). The blobs are three files and a TPM refuses
+// a private blob that does not belong to its public blob, so a kill between
+// two of the renames leaves a vault no unseal can open. It is called before
+// every unseal and every install; when nothing was interrupted it costs two
+// stat calls, and when another process is installing right now (it holds
+// <priv>.lock) it does nothing.
+func (p *TPMProvider) recoverInstall() {
+	if _, err := os.Lstat(p.installingPath()); err != nil {
+		if _, err := os.Lstat(p.installedPath()); err != nil {
+			return
+		}
+	}
+	unlock, err := secfile.TryLock(p.lockPath(), 0)
+	if err != nil {
+		return // a live install owns the marker
+	}
+	defer unlock()
+	_ = p.recoverInstallLocked()
+}
+
+// recoverInstallLocked is recoverInstall with <priv>.lock held:
+//   - a ".rgt-installed" marker means every blob had been renamed: only the
+//     backups were left to delete, so they are deleted (roll forward);
+//   - a ".rgt-installing" marker means some blobs may be new and some old:
+//     each backed-up blob is put back and each blob that did not exist before
+//     is removed (roll back). The vault then holds the OLD secret and a
+//     keychain.json.new under the new one that nothing committed, which the
+//     next rotation discards. The database commit comes only after the install
+//     is complete, so it cannot have happened.
+func (p *TPMProvider) recoverInstallLocked() error {
+	dir := filepath.Dir(p.PrivatePath)
+	scratch := func() {
+		if ents, err := os.ReadDir(dir); err == nil {
+			for _, e := range ents {
+				if e.IsDir() && strings.HasPrefix(e.Name(), ".rgt-rotate-") {
+					_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+				}
+			}
+		}
+	}
+	dsts := []string{p.PrivatePath, p.PublicPath, pcrsPath(p.PrivatePath)}
+	backups := func(dst string) []string {
+		ents, err := os.ReadDir(filepath.Dir(dst))
+		if err != nil {
+			return nil
+		}
+		var out []string
+		for _, e := range ents {
+			if !strings.HasPrefix(e.Name(), filepath.Base(dst)+".rgt-old-") {
+				continue
+			}
+			full := filepath.Join(filepath.Dir(dst), e.Name())
+			if strings.HasSuffix(e.Name(), ".part") { // an unfinished copy (backupFile): never a backup
+				_ = os.Remove(full)
+				continue
+			}
+			out = append(out, full)
+		}
+		return out
+	}
+	if _, err := os.Lstat(p.installedPath()); err == nil {
+		for _, d := range dsts {
+			for _, b := range backups(d) {
+				_ = os.Remove(b)
+			}
+		}
+		scratch()
+		_ = os.Remove(p.installedPath())
+		return nil
+	}
+	plan, err := os.ReadFile(p.installingPath())
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("%w: read the interrupted install record: %w", ErrTPM, err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(plan)), "\n") {
+		kind, dst, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		switch kind {
+		case "keep": // existed before: put the oldest backup back
+			bs := backups(dst)
+			if len(bs) > 0 {
+				if err := os.Rename(bs[0], dst); err != nil {
+					return fmt.Errorf("%w: restore %s: %w", ErrTPM, filepath.Base(dst), err)
+				}
+				for _, extra := range bs[1:] {
+					_ = os.Remove(extra)
+				}
+			}
+		case "new": // did not exist before
+			_ = os.Remove(dst)
+		}
+	}
+	scratch()
+	if err := os.Remove(p.installingPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %w", ErrTPM, err)
 	}
 	return nil
 }
@@ -281,21 +414,37 @@ type installFile struct {
 	optional bool // skipped when src does not exist (the .pcrs file)
 }
 
-// installAll renames each src over dst. Before replacing an existing dst it
-// takes a backup under a unique name (a hard link, so dst never disappears;
-// a copy where links are unsupported) and restores it if any later step
-// fails. Sources are fsynced first so a power loss cannot leave empty blobs
-// after the backups are deleted.
+// installAll renames each src over dst, without a marker (see installAllMarked).
 func installAll(files []installFile) error {
+	return installAllMarked("", "", files, nil)
+}
+
+// installAllMarked renames each src over dst. Before replacing an existing dst
+// it takes a backup under a unique name (a hard link, so dst never disappears;
+// a copy where links are unsupported) and restores it if any later step fails.
+// Sources are fsynced first so a power loss cannot leave empty blobs after the
+// backups are deleted.
+//
+// With a marker path, the install is recorded so that a process killed in the
+// middle can be recovered (TPMProvider.recoverInstall): before the first
+// rename the plan (which destinations existed) is written to marker, atomically;
+// after the last rename marker is renamed to done (the one atomic step that
+// turns "roll back" into "roll forward"), the backups are removed and done is
+// removed. hook, when not nil, is called after each rename with the 1-based
+// count, and with -1 after marker became done.
+func installAllMarked(marker, done string, files []installFile, hook func(int)) error {
 	type undo struct{ dst, bak string }
-	var done []undo
+	var undos []undo
 	rollback := func() {
-		for i := len(done) - 1; i >= 0; i-- {
-			if u := done[i]; u.bak != "" {
+		for i := len(undos) - 1; i >= 0; i-- {
+			if u := undos[i]; u.bak != "" {
 				_ = os.Rename(u.bak, u.dst)
 			} else {
 				_ = os.Remove(u.dst)
 			}
+		}
+		if marker != "" {
+			_ = os.Remove(marker)
 		}
 	}
 	cleanup := func(bak string) {
@@ -303,14 +452,30 @@ func installAll(files []installFile) error {
 			_ = os.Remove(bak)
 		}
 	}
+	var active []installFile
 	for _, f := range files {
 		if err := syncFile(f.src); err != nil {
 			if errors.Is(err, fs.ErrNotExist) && f.optional {
 				continue
 			}
-			rollback()
 			return err
 		}
+		active = append(active, f)
+	}
+	if marker != "" {
+		var plan strings.Builder
+		for _, f := range active {
+			kind := "keep"
+			if _, err := os.Lstat(f.dst); err != nil {
+				kind = "new"
+			}
+			plan.WriteString(kind + " " + f.dst + "\n")
+		}
+		if err := writeFileAtomic(marker, []byte(plan.String()), 0o600); err != nil {
+			return err
+		}
+	}
+	for n, f := range active {
 		bak, err := backupFile(f.dst)
 		if err != nil {
 			rollback()
@@ -321,10 +486,25 @@ func installAll(files []installFile) error {
 			rollback()
 			return err
 		}
-		done = append(done, undo{f.dst, bak})
+		undos = append(undos, undo{f.dst, bak})
+		if hook != nil {
+			hook(n + 1)
+		}
 	}
-	for _, u := range done {
+	if marker != "" {
+		if err := os.Rename(marker, done); err != nil {
+			rollback()
+			return err
+		}
+		if hook != nil {
+			hook(-1)
+		}
+	}
+	for _, u := range undos {
 		cleanup(u.bak)
+	}
+	if marker != "" {
+		_ = os.Remove(done)
 	}
 	return nil
 }
@@ -352,7 +532,15 @@ func backupFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(bak, data, 0o600); err != nil {
+	// Written complete under another name first: a recovery puts every
+	// ".rgt-old-*" file back over the blob, so one may never be partial.
+	part := bak + ".part"
+	if err := os.WriteFile(part, data, 0o600); err != nil {
+		_ = os.Remove(part)
+		return "", err
+	}
+	if err := os.Rename(part, bak); err != nil {
+		_ = os.Remove(part)
 		return "", err
 	}
 	return bak, nil
