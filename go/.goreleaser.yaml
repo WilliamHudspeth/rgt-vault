@@ -67,7 +67,10 @@ release:
   draft: true
   prerelease: auto
   footer: |
-    Note: The Python line (rgt-vault 0.2.x) remains supported for 6 months.
+    Security preview: not yet recommended for production secret storage. What is and is not guaranteed:
+    https://github.com/WilliamHudspeth/rgt-vault#what-is-and-is-not-guaranteed
+
+    Verify a download against `checksums.txt` (SHA-256) before you run it.
 
 # signs:
 #   # Requires COSIGN signing keys

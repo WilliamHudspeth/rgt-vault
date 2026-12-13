@@ -36,7 +36,7 @@ jobs:
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
-      - name: Run the quickstarts (go/README.md and docs/getting-started/quickstart.md)
+      - name: Run the quickstarts (README.md and docs/getting-started/quickstart.md)
         run: scripts/quickstart-check.sh
 
   links:
@@ -46,4 +46,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Check local links in the docs index and the getting-started pages
-        run: scripts/check_links.sh docs/README.md docs/getting-started/*.md
+        run: scripts/check_links.sh README.md go/README.md docs/README.md docs/getting-started/*.md
