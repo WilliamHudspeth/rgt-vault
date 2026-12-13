@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -481,36 +482,49 @@ func TestKeyringConfirmInACopyIsExcludedByTheRotatorsLock(t *testing.T) {
 }
 
 // LOW-2: the wait for the two locks shares ONE deadline: it is not restarted for the second lock.
+// Checked on the timeout each lock is handed, not on wall-clock time (a loaded runner makes any
+// upper bound on elapsed time flaky): once the first lock was waited for, the second gets
+// what is left of the budget.
 func TestKeyringLockTimeoutIsSharedByBothLocks(t *testing.T) {
 	f := useFakeKeyring(t)
 	f.own[ownKey()] = enc(seq32())
 	p, dir, _ := providerIn(t, registryIn(t))
-	p.LockTimeout = 300 * time.Millisecond
-	elapsed := func() time.Duration {
+	const budget = time.Second
+	p.LockTimeout = budget
+	var mu sync.Mutex
+	var given []time.Duration
+	old := keyringTryLock
+	keyringTryLock = func(path string, timeout time.Duration) (func(), error) {
+		mu.Lock()
+		given = append(given, timeout)
+		mu.Unlock()
+		return old(path, timeout)
+	}
+	defer func() { keyringTryLock = old }()
+	busy := func() {
+		t.Helper()
 		start := time.Now()
 		if _, err := p.LockVault(); !errors.Is(err, ErrKeyringBusy) {
 			t.Fatalf("want busy: %v", err)
 		}
-		return time.Since(start)
+		if d := time.Since(start); d < budget*8/10 { // it did wait (a lower bound cannot flake)
+			t.Fatalf("gave up after %v, before the %v budget", d, budget)
+		}
 	}
 	legacy, err := secfile.TryLock(filepath.Join(dir, KeyringLockFile), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := elapsed(); d < 250*time.Millisecond || d > 450*time.Millisecond {
-		t.Fatalf("legacy lock held: failed after %v, want about 300ms", d)
-	}
+	busy()
 	legacy()
 	per, err := secfile.TryLock(p.perVaultLockPath(), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := elapsed(); d < 250*time.Millisecond || d > 450*time.Millisecond {
-		t.Fatalf("per-vault lock held: failed after %v, want about 300ms", d)
-	}
+	busy()
 	per()
-	// The legacy lock is released after 200 ms while the per-vault lock stays held: 300 ms in all, not
-	// 200 + 300.
+	// The legacy lock is released after 400 ms while the per-vault lock stays held: the second lock
+	// is handed what remains of the budget (at most 600 ms), not a fresh one.
 	if legacy, err = secfile.TryLock(filepath.Join(dir, KeyringLockFile), time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -518,9 +532,21 @@ func TestKeyringLockTimeoutIsSharedByBothLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer per()
-	go func() { time.Sleep(200 * time.Millisecond); legacy() }()
-	if d := elapsed(); d > 420*time.Millisecond {
-		t.Fatalf("failed after %v: the second lock got a fresh timeout", d)
+	mu.Lock()
+	given = nil
+	mu.Unlock()
+	const delay = 400 * time.Millisecond
+	go func() { time.Sleep(delay); legacy() }()
+	busy()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(given) < 2 {
+		t.Fatalf("expected both locks to be tried, got %v", given)
+	}
+	// Waiting for the first lock took at least delay, so the second lock's budget is at most
+	// budget - delay, however slow the machine is.
+	if second := given[len(given)-1]; second > budget-delay {
+		t.Fatalf("the second lock was handed %v: the budget %v was restarted (the first lock was waited for %v)", second, budget, delay)
 	}
 }
 

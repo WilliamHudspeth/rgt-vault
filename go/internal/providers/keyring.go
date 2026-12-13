@@ -238,7 +238,7 @@ func (p *KeyringProvider) acquireLocks(timeout time.Duration) (release func(), p
 		if left < 0 {
 			left = 0
 		}
-		unlock, err := secfile.TryLock(f, left)
+		unlock, err := keyringTryLock(f, left)
 		if err != nil {
 			releaseAll()
 			return nil, f, degraded, err
@@ -247,6 +247,10 @@ func (p *KeyringProvider) acquireLocks(timeout time.Duration) (release func(), p
 	}
 	return releaseAll, "", degraded, nil
 }
+
+// keyringTryLock is secfile.TryLock; a seam for tests that check how much of the
+// wait budget each lock is given.
+var keyringTryLock = secfile.TryLock
 
 var lockNameUnsafe = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 
@@ -533,71 +537,83 @@ func (p *KeyringProvider) missingError() error {
 // shared-entry vault still rotates the SHARED entry (Python keeps opening
 // it); LockForRotation refuses first when another known vault uses it.
 func (p *KeyringProvider) RotateMasterSecret() ([]byte, error) {
+	raw, err := newMasterSecret()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.CommitMasterSecret(raw); err != nil {
+		Wipe(raw)
+		return nil, err
+	}
+	return raw, nil
+}
+
+// NewMasterSecret returns a fresh random secret without storing it
+// (vault.TwoPhaseRotator).
+func (p *KeyringProvider) NewMasterSecret() ([]byte, error) { return newMasterSecret() }
+
+// CommitMasterSecret stores raw in the entry in use, first keeping the
+// current secret in the vault's :prev entry (vault.TwoPhaseRotator; see
+// RotateMasterSecret). The vault calls it after the keychain wrapped under raw
+// is on disk, so a crash after the switch always leaves something Open
+// completes (RGT-562). On an error the entry in use is unchanged (best effort:
+// a failed write is undone).
+func (p *KeyringProvider) CommitMasterSecret(raw []byte) error {
 	if p.usePrevious {
-		return nil, errors.New("keyring provider: a provider reading the previous secret cannot rotate")
+		return errors.New("keyring provider: a provider reading the previous secret cannot rotate")
 	}
 	if p.mode == modeUnbound {
-		raw, err := newMasterSecret()
-		if err != nil {
-			return nil, err
-		}
 		if err := p.kSet(p.Service, p.User, base64.URLEncoding.EncodeToString(raw)); err != nil {
-			Wipe(raw)
-			return nil, p.writeErr(p.User, err)
+			return p.writeErr(p.User, err)
 		}
-		return raw, nil
+		return nil
 	}
 	if !p.hasLock() {
-		return nil, fmt.Errorf("keyring provider: rotating vault %s needs its keyring lock (LockForRotation)", p.vaultID)
+		return fmt.Errorf("keyring provider: rotating vault %s needs its keyring lock (LockForRotation)", p.vaultID)
 	}
 	if p.mode == modeShared {
 		// `provider keyring migrate` may have run while this process held
 		// the vault open: rotating the shared entry now would leave the
 		// vault's own entry (which it reads from now on) behind.
 		if _, err := p.kOwnGet(p.Service, OwnAccount(p.User, p.vaultID)); err == nil {
-			return nil, fmt.Errorf("keyring provider: vault %s was given its own keyring entry by another process "+
+			return fmt.Errorf("keyring provider: vault %s was given its own keyring entry by another process "+
 				"since it was opened; re-open the vault, then rotate", p.vaultID)
 		} else if !errors.Is(err, errKeyNotFound) {
-			return nil, p.readErr(OwnAccount(p.User, p.vaultID), err)
+			return p.readErr(OwnAccount(p.User, p.vaultID), err)
 		}
 	}
 	cur, err := p.getActive()
 	if err != nil {
-		return nil, p.readErr(p.account(), err)
+		return p.readErr(p.account(), err)
 	}
 	if cs, err := decodeKeyringSecret(cur); err != nil {
-		return nil, err
+		return err
 	} else {
 		Wipe(cs)
 	}
 	prevAcct := PrevAccount(p.User, p.vaultID)
 	switch prev, err := p.kOwnGet(p.Service, prevAcct); {
 	case err == nil && prev != cur:
-		return nil, fmt.Errorf("keyring provider: refusing to rotate: the keyring entry %q/%q holds the previous "+
+		return fmt.Errorf("keyring provider: refusing to rotate: the keyring entry %q/%q holds the previous "+
 			"master secret of an earlier rotation that was not confirmed (it may be the only secret that opens "+
 			"this vault). Open the vault once (it confirms the current secret and removes the entry), or run "+
 			"`rgt-vault --db <this vault's vault.db> provider keyring restore-previous`", p.Service, prevAcct)
 	case err != nil && !errors.Is(err, errKeyNotFound):
-		return nil, p.readErr(prevAcct, err)
+		return p.readErr(prevAcct, err)
 	}
 	if err := p.kOwnSet(p.Service, prevAcct, cur); err != nil {
-		return nil, p.writeErr(prevAcct, err)
+		return p.writeErr(prevAcct, err)
 	}
 	if back, err := p.kOwnGet(p.Service, prevAcct); err != nil || back != cur || prevReadBackHook != nil && prevReadBackHook() {
-		return nil, fmt.Errorf("keyring provider: the previous master secret did not read back from %q/%q; nothing rotated", p.Service, prevAcct)
-	}
-	raw, err := newMasterSecret()
-	if err != nil {
-		return nil, err
+		return fmt.Errorf("keyring provider: the previous master secret did not read back from %q/%q; nothing rotated", p.Service, prevAcct)
 	}
 	if err := p.setActive(base64.URLEncoding.EncodeToString(raw)); err != nil {
-		Wipe(raw)
 		// The write may have happened anyway: put the current secret back
 		// (best effort; the previous one stays in prevAcct either way).
 		_ = p.setActive(cur)
-		return nil, p.writeErr(p.account(), err)
+		return p.writeErr(p.account(), err)
 	}
-	return raw, nil
+	return nil
 }
 
 // BootstrapMasterSecret implements [Bootstrapper]. The vault calls it only

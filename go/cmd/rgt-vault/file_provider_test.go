@@ -893,3 +893,34 @@ func TestRotateMasterFailsFastWhenKeyLocked(t *testing.T) {
 		t.Fatalf("rotation after the lock was released: %v", err)
 	}
 }
+
+// RGT-562 LOW-5: seal --force takes <key>.lock also when the key does not
+// exist yet (a first open of a new vault may be bootstrapping it), and then
+// creates the file exclusively.
+func TestSealForceNewKeyTakesTheLock(t *testing.T) {
+	e := newFileEnv(t)
+	keyPath := filepath.Join(e.home, "keys", "fresh.key")
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := secfile.TryLock(providers.LockPath(keyPath), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runCLI(t, "", "provider", "seal", "file", "--generate", "--force", "--out", keyPath)
+	unlock()
+	if code == 0 || !strings.Contains(stderr, "refusing to replace") {
+		t.Fatalf("seal --force with the lock held elsewhere and no key yet: %d %q", code, stderr)
+	}
+	if _, err := os.Stat(keyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("seal --force wrote a key although the lock was held")
+	}
+	if code, _, stderr := runCLI(t, "", "provider", "seal", "file", "--generate", "--force", "--out", keyPath); code != 0 {
+		t.Fatalf("seal --force on a free lock: %d %q", code, stderr)
+	}
+	assertKeyFile(t, keyPath)
+	// Nothing to replace was kept as .replaced-*, and no temp file is left.
+	if kept, _ := filepath.Glob(keyPath + ".replaced-*"); len(kept) != 0 {
+		t.Fatalf("unexpected kept files %v", kept)
+	}
+}

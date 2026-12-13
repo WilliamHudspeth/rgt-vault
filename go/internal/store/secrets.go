@@ -74,6 +74,10 @@ type SetSecretParams struct {
 	// Without it SetSecret refuses that with ErrRequire2FADowngrade, in the
 	// same transaction that would have written the row (no race).
 	AllowRequire2FADowngrade bool
+	// ExpectKeyEpoch, when non-zero, is the key epoch the Ciphertext was
+	// encrypted under; the insert is refused with ErrKeyEpochChanged inside
+	// the write transaction if the database is at another epoch (RGT-562).
+	ExpectKeyEpoch int64
 }
 
 // SetSecret stores a new ACTIVE version of (namespace, name), marking the
@@ -99,6 +103,9 @@ func (s *Store) SetSecretChecked(ctx context.Context, p SetSecretParams) (versio
 	}
 	var next int64
 	err = s.writeTx(ctx, func(tx *sql.Tx) error {
+		if err := s.checkKeyEpoch(ctx, tx, p.ExpectKeyEpoch); err != nil {
+			return err
+		}
 		// Stamp inside the lock so versions of one name never go back in time.
 		now := audit.PyISOTime(s.now())
 		var existing string

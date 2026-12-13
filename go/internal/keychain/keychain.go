@@ -299,6 +299,21 @@ func (m *Manager) Rewrap(master []byte, vaultID string, epoch int64, params kdf.
 	return writeWrapped(m.path, m.dek, master, vaultID, epoch, params)
 }
 
+// RewrapNew is Rewrap that writes to path (a different file than the loaded
+// keychain) and only if path does not exist: it never replaces a file it did
+// not create. A rotation stages its next keychain in keychain.json.new this
+// way (RGT-562): a .new left by a rotation that already committed its epoch is
+// the only copy of that rotation, so it fails with ErrKeychainExists instead
+// of being overwritten. The file appears complete or not at all.
+func (m *Manager) RewrapNew(path string, master []byte, vaultID string, epoch int64, params kdf.Params) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.dek) == 0 {
+		return ErrDEKNotLoaded
+	}
+	return writeWrappedNew(path, m.dek, master, vaultID, epoch, params)
+}
+
 // ActiveDEK returns a copy of the loaded DEK. The caller should Wipe it.
 func (m *Manager) ActiveDEK() ([]byte, error) {
 	m.mu.Lock()
@@ -568,6 +583,13 @@ var linkFile = os.Link
 // else can create path in between, which the vault guarantees by holding its
 // per-vault init lock around Create. A crash mid-way leaves, at worst, a
 // stray temp file next to an absent keychain.json, never a torn keychain.json.
+//
+// The same fallback serves RewrapNew (keychain.json.new of a rotation). There
+// the exclusivity rests on the locks every rotation holds while it stages: the
+// database write lock (BEGIN IMMEDIATE) and, for a master rotation, the
+// provider's key lock; the check-then-rename gap is closed by them, not by the
+// filesystem (RGT-562). Where hard links work, the link is atomic and no lock
+// is needed.
 func atomicWriteNew(path string, data []byte) error {
 	tmpName, err := writeTemp(path, data)
 	if err != nil {
