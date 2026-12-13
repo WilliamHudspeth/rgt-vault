@@ -463,25 +463,55 @@ func TestResponseCapAndUTF8(t *testing.T) {
 	}
 }
 
-func TestInsecureHTTP_DefaultRefusedAndOptIn(t *testing.T) {
+// RGT-509: plain http is accepted to a loopback host (the credential does not
+// leave the machine) and refused to any other host unless the operator's
+// explicit override is set.
+func TestInsecureHTTP_LoopbackOnlyUnlessOverridden(t *testing.T) {
 	var hits atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		_, _ = fmt.Fprint(w, "plain")
 	}))
 	defer srv.Close()
+	port := srv.URL[strings.LastIndex(srv.URL, ":")+1:]
+
+	// loopback literal and "localhost": allowed without the override (the
+	// private-network switch is still needed to dial loopback).
 	r := registry(t, Config{AllowPrivateNetwork: true})
-	_, err := run(t, r, "http_get_with_auth", map[string]any{"url": srv.URL})
+	for _, u := range []string{srv.URL, "http://localhost:" + port + "/"} {
+		out, err := run(t, r, "http_get_with_auth", map[string]any{"url": u})
+		if err != nil || out["body_text"] != "plain" {
+			t.Fatalf("loopback http %s: %v %v", u, out, err)
+		}
+	}
+	// ... but not without the private-network switch (address policy unchanged).
+	if _, err := run(t, registry(t, Config{}), "http_get_with_auth", map[string]any{"url": srv.URL}); err == nil || !strings.Contains(err.Error(), "private/internal address") {
+		t.Fatalf("loopback still needs --allow-private-network: %v", err)
+	}
+
+	// A non-loopback name that resolves to the test server: refused by
+	// default, nothing sent, and accepted only with the override.
+	before := hits.Load()
+	res := &fakeResolver{table: map[string][]string{"hook.example": {"127.0.0.1"}}}
+	remote := "http://hook.example:" + port + "/"
+	r = registry(t, Config{AllowPrivateNetwork: true, Resolver: res})
+	_, err := run(t, r, "http_get_with_auth", map[string]any{"url": remote})
 	if err == nil || !strings.Contains(err.Error(), "plain http://") {
-		t.Fatalf("http must be refused by default: %v", err)
+		t.Fatalf("http to a non-loopback host must be refused by default: %v", err)
 	}
-	if hits.Load() != 0 {
-		t.Fatal("credential-bearing request went out over http")
+	if hits.Load() != before {
+		t.Fatal("credential-bearing request went out over http to a non-loopback host")
 	}
-	r = registry(t, Config{AllowPrivateNetwork: true, AllowInsecureHTTP: true})
-	out, err := run(t, r, "http_get_with_auth", map[string]any{"url": srv.URL})
+	r = registry(t, Config{AllowPrivateNetwork: true, AllowInsecureHTTP: true, Resolver: res})
+	out, err := run(t, r, "http_get_with_auth", map[string]any{"url": remote})
 	if err != nil || out["body_text"] != "plain" {
-		t.Fatalf("opt-in: %v %v", out, err)
+		t.Fatalf("override: %v %v", out, err)
+	}
+	// other schemes stay refused with or without it
+	for _, u := range []string{"ftp://localhost/", "file:///etc/passwd", "gopher://localhost/"} {
+		if _, err := run(t, r, "http_get_with_auth", map[string]any{"url": u}); err == nil {
+			t.Fatalf("%s accepted", u)
+		}
 	}
 }
 
@@ -573,7 +603,9 @@ func TestRedirects_DefaultRefusedFollowedOnlyWhenConfigured(t *testing.T) {
 	cfg.MaxRedirects = 2
 	r = registry(t, cfg)
 	out, err := run(t, r, "http_get_with_auth", map[string]any{"url": srv.URL + "/start"})
-	if err != nil || out["body_text"] != "Bearer "+testSecret || landed.Load() != 1 {
+	// The upstream echoes the Authorization header it received after the
+	// redirect: it arrived (landed), and the echo is scrubbed (RGT-542).
+	if err != nil || out["body_text"] != "Bearer [REDACTED]" || out["redacted"] != true || landed.Load() != 1 {
 		t.Fatalf("configured redirect: %v %v", out, err)
 	}
 	_, err = run(t, r, "http_get_with_auth", map[string]any{"url": srv.URL + "/to-private"})
