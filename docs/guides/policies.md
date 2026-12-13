@@ -216,3 +216,47 @@ namespaces only.
 
 The Python line ignores both keys (the file stays readable) and **does not
 enforce destinations**.
+
+### The request URL: https, or http to loopback (RGT-509)
+
+The `url` of `http_get_with_auth` and `http_post_with_auth`, the `base_url` of
+`openai_chat`, and every redirect hop must be `https://`, or `http://` to a
+loopback host (`localhost`, `127.0.0.0/8`, `::1`), the same rule the client
+applies to `--server`. Loopback http still needs `--allow-private-network` to be
+dialled. Plain `http://` to any other host is refused (HTTP 422 `ActionRejectedError`,
+nothing sent) unless the operator sets the explicit override
+(`actions.Config.AllowInsecureHTTP`, off by default and not a server flag). Other
+schemes, userinfo in the URL, and numeric or IDN host forms are always refused.
+The same check for webhook URLs is `netguard.CheckOutboundURL(url, allowInsecure)`.
+
+### Responses are scrubbed of the secret (RGT-542)
+
+A listed host can still reflect the request back (an echo endpoint, a debug page,
+an error page quoting the `Authorization` header), and the HTTP actions return the
+response headers and `body_text` to the agent. The server therefore replaces every
+occurrence of the leased secret in the response with the fixed marker `[REDACTED]`:
+
+- **Where:** header values, header names, `content_type`, `body_text`, and the text of
+  action errors (a refused redirect names the host the upstream chose, which can be
+  the token). The destination-refusal audit rows and alerts carry the scrubbed host.
+- **Forms:** raw (so `Bearer <secret>` becomes `Bearer [REDACTED]`), base64 (standard and
+  URL alphabets, padded or not, at any offset inside a longer string, so HTTP Basic
+  and MIME-wrapped base64 are found), hex, percent-encoding (including
+  `encodeURIComponent`, every-byte `%XX`, either case, and one level of double
+  encoding), JSON string escaping (`\/`, `<`, every character as `\u00XX`, JSON
+  inside JSON), HTML entities, and the secret broken by whitespace anywhere (header
+  line folding, wrapped values). Matching ignores ASCII case.
+- **Marker:** always `[REDACTED]`, whatever the secret's length, so the output does
+  not reveal the length. Chunk boundaries of a streamed body cannot split a match: the
+  body is read whole (up to `MaxResponseBytes` plus the longest match) and scrubbed as
+  one buffer; a secret cut by the size cap is replaced before the cut.
+- **Reported:** the result gains `"redacted": true` and the `ACTION_EXECUTED` audit row
+  ends with ` redacted=true`. A response without the secret has neither, and is
+  returned exactly as before. The flag does not say how often or where.
+- **Limits:** this is a net for reflection, not a defence against a hostile
+  destination. An upstream that encrypts, reverses or splits the secret across two
+  headers, or sends it somewhere else, is not caught; that is what the allow-list is
+  for, so list only hosts you trust. A very short secret is scrubbed too and mangles
+  the response around those bytes; real tokens are long. The scrub is not constant
+  time and does not try to be: its cost is a fixed number of linear passes over a
+  bounded buffer, and the network latency dominates it.

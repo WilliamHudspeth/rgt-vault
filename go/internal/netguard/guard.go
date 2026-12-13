@@ -53,9 +53,11 @@ func WithAllowPrivate(v bool) Option {
 	return func(g *Guard) error { g.allowPrivate = v; return nil }
 }
 
-// WithAllowInsecureHTTP permits http:// URLs. The default refuses them: a
-// guard is used for requests that carry a credential, which must not travel
-// in clear text.
+// WithAllowInsecureHTTP permits http:// URLs to any host: the explicit
+// override. The default allows https, and http only to a loopback host
+// (RGT-509; the credential does not leave the machine, and the address policy
+// still decides whether loopback may be dialled). Plain http to any other host
+// would send a credential in clear text.
 func WithAllowInsecureHTTP(v bool) Option {
 	return func(g *Guard) error { g.allowInsecure = v; return nil }
 }

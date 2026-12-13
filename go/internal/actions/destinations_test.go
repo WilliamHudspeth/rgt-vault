@@ -85,6 +85,8 @@ func newDestEnv(t *testing.T) *destEnv {
 			http.Redirect(w, r, "https://b.test:"+e.bPort+"/ok", http.StatusFound)
 		case "/r-cross":
 			http.Redirect(w, r, "https://a.test:"+e.bPort+"/ok", http.StatusFound)
+		case "/r-secret": // RGT-542: the upstream puts the credential in the redirect host
+			http.Redirect(w, r, "https://"+string(e.secret)+".b.test:"+e.bPort+"/ok", http.StatusFound)
 		case "/r-same":
 			http.Redirect(w, r, "/ok", http.StatusFound)
 		default:

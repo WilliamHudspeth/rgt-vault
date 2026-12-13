@@ -35,8 +35,15 @@
 //     bounded number, re-validating every hop and dropping the bearer token
 //     when a hop leaves the original origin. Python's urlopen follows
 //     redirects unchecked and re-sends the Authorization header.
-//   - https only by default; http:// needs Config.AllowInsecureHTTP because
-//     every built-in action carries the secret in a header.
+//   - https only, plus http:// to a loopback host (RGT-509, the client
+//     transport's rule); http:// to any other host needs the explicit
+//     override Config.AllowInsecureHTTP because every built-in action carries
+//     the secret in a header.
+//   - The response is scrubbed of the secret (RGT-542, scrub.go): headers,
+//     body_text, content_type and error text, in raw, base64, hex,
+//     percent-encoded, JSON-escaped, HTML-escaped and whitespace-split forms,
+//     replaced by "[REDACTED]". The result then has "redacted": true and the
+//     ACTION_EXECUTED row ends with " redacted=true".
 //   - No userinfo, no IDN (punycode only), no ambiguous numeric IPv4 forms,
 //     no IPv6 zones, no percent-encoded hosts.
 //   - Optional per-action host:port allow-list (Config.HostAllowlist).

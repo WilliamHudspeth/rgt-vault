@@ -59,8 +59,17 @@ is refused (403) before any DNS lookup or connection, and the dial is
 re-checked. The server does not follow redirects. A secret
 with no entry is refused by default. Each refusal is audited
 (`DESTINATION_REFUSED`) and raised as a security event. netguard's https-only
-rule, address-range policy and resolve-once dialling (the DNS rebinding
-defence) still apply to listed hosts.
+rule (https, or http to loopback; RGT-509), address-range policy and resolve-once
+dialling (the DNS rebinding defence) still apply to listed hosts.
+
+A listed host can reflect the request back (an echo or debug endpoint, an error
+page quoting `Authorization`). The actions scrub the leased secret, in the raw,
+base64, hex, percent-encoded, JSON-escaped and whitespace-split forms, from the
+response headers, `body_text` and error text before the agent sees them, and say
+so (`redacted: true`, `redacted=true` in the audit row; RGT-542, see
+[policies](../guides/policies.md#responses-are-scrubbed-of-the-secret-rgt-542)).
+That catches reflection. It does not stop a hostile listed host that encrypts or
+splits the secret: list only hosts you trust.
 
 The claim "an agent allowed to use the token cannot make the vault send it
 elsewhere" holds only when all of these are true:

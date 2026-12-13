@@ -643,9 +643,9 @@ func noListErr(u SecretUse) error {
 		`no destination is allowed for secret %s/%s: add it under "destinations:" in the policy file`, u.Namespace, u.Name)}
 }
 
-func refusedErr(u SecretUse, t target, reason string) error {
+func refusedErr(u SecretUse, dest, reason string) error {
 	return &Error{kind: ErrDestinationRefused, msg: fmt.Sprintf(
-		"destination %s is not allowed for secret %s/%s (%s)", t, u.Namespace, u.Name, reason)}
+		"destination %s is not allowed for secret %s/%s (%s)", dest, u.Namespace, u.Name, reason)}
 }
 
 var errNoIdentity = &Error{kind: ErrDestinationRefused,
@@ -662,9 +662,12 @@ func (p *DestinationPolicy) authorize(ctx context.Context, action string, u *url
 		return ctx, errNoIdentity
 	}
 	t := targetOf(u)
+	// RGT-542: a host the upstream chose (a redirect) can be the secret
+	// itself; the audit row and the error carry the scrubbed label.
+	dest := scrubberFrom(ctx).label(t.String())
 	eff, has := p.decide(use)
 	if !has {
-		r := DestinationRefusal{Use: use, Action: action, Destination: t.String(), Reason: ReasonNoList, Mode: p.mode,
+		r := DestinationRefusal{Use: use, Action: action, Destination: dest, Reason: ReasonNoList, Mode: p.mode,
 			Sent: p.mode == DestinationsWarn}
 		aerr := p.record(ctx, r)
 		if p.mode == DestinationsWarn {
@@ -676,8 +679,8 @@ func (p *DestinationPolicy) authorize(ctx context.Context, action string, u *url
 		return ctx, noListErr(use)
 	}
 	if reason := eff.refuse(t); reason != "" {
-		_ = p.record(ctx, DestinationRefusal{Use: use, Action: action, Destination: t.String(), Reason: reason, Mode: p.mode})
-		return ctx, refusedErr(use, t, reason)
+		_ = p.record(ctx, DestinationRefusal{Use: use, Action: action, Destination: dest, Reason: reason, Mode: p.mode})
+		return ctx, refusedErr(use, dest, reason)
 	}
 	return netguard.WithHostCheck(ctx, &destCheck{p: p, eff: eff, use: use, action: action}), nil
 }
@@ -692,8 +695,9 @@ type destCheck struct {
 }
 
 func (c *destCheck) refuse(ctx context.Context, t target, reason string) error {
-	_ = c.p.record(ctx, DestinationRefusal{Use: c.use, Action: c.action, Destination: t.String(), Reason: reason, Mode: c.p.mode})
-	return refusedErr(c.use, t, reason)
+	dest := scrubberFrom(ctx).label(t.String())
+	_ = c.p.record(ctx, DestinationRefusal{Use: c.use, Action: c.action, Destination: dest, Reason: reason, Mode: c.p.mode})
+	return refusedErr(c.use, dest, reason)
 }
 
 func (c *destCheck) CheckDial(ctx context.Context, host string, port int) error {

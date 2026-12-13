@@ -29,8 +29,9 @@ type Config struct {
 	// RFC1918, CGNAT and ULA targets become reachable. Link-local/metadata,
 	// multicast and unspecified addresses never are.
 	AllowPrivateNetwork bool
-	// AllowInsecureHTTP permits http:// targets (the bearer token would travel
-	// in clear text).
+	// AllowInsecureHTTP is the explicit override that permits http:// to any
+	// host (the bearer token would travel in clear text). Without it, http://
+	// is accepted only to a loopback host (RGT-509).
 	AllowInsecureHTTP bool
 	// HostAllowlist restricts targets per action: the key is an action name
 	// (or "*" for every HTTP action without its own entry), the value a list of

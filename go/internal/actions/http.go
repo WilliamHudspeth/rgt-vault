@@ -64,11 +64,30 @@ func redact(raw string) string {
 }
 
 // send runs one validated request and shapes the Python-compatible result.
+//
+// RGT-542: the result and any error are scrubbed of the leased secret (see
+// scrub.go), so an upstream that reflects the Authorization header, or puts
+// the token in a redirect host, cannot hand the credential to the agent.
 func (e *endpoint) send(ctx context.Context, cfg *Config, log *slog.Logger, r *outReq, secret []byte) (map[string]any, error) {
 	auth, err := bearer(secret)
 	if err != nil {
 		return nil, err
 	}
+	sc := newScrubber(secret)
+	ctx = withScrubber(ctx, sc)
+	out, err := e.do(ctx, cfg, log, r, secret, auth, sc)
+	if err != nil {
+		var hit bool
+		if err, hit = sc.scrubErr(err); hit {
+			markRedacted(ctx)
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+func (e *endpoint) do(ctx context.Context, cfg *Config, log *slog.Logger, r *outReq, secret []byte, auth string, sc *scrubber) (map[string]any, error) {
+	var err error
 	u, err := e.guard.CheckURL(r.url)
 	if err != nil {
 		return nil, e.mapErr(r, err, false)
@@ -133,14 +152,34 @@ func (e *endpoint) send(ctx context.Context, cfg *Config, log *slog.Logger, r *o
 	host := u.Hostname()
 	markSent(ctx, u, statusClass(resp.StatusCode))
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, cfg.MaxResponseBytes+1))
+	// RGT-542: read past the cap by the longest match, so a secret that
+	// straddles the cap is seen whole and replaced before the cut. The body
+	// is scrubbed as one buffer, so chunk boundaries cannot split a match.
+	margin := int64(0)
+	if sc != nil {
+		margin = int64(sc.maxLen)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, cfg.MaxResponseBytes+1+margin))
 	if err != nil {
 		log.Warn("action upstream read failed", "action", e.name, "host", host, "reason", reasonOf(err))
 		return nil, execErr("Upstream %s %s failed (%s).", r.method, redact(r.url), reasonOf(err))
 	}
-	truncated := int64(len(raw)) > cfg.MaxResponseBytes
-	if truncated {
-		raw = raw[:cfg.MaxResponseBytes]
+	// atLimit: the read stopped at its limit, so more bytes may be unread.
+	atLimit := int64(len(raw)) >= cfg.MaxResponseBytes+1+margin
+	redacted := false
+	if sc != nil && resp.StatusCode < 300 {
+		// Error statuses never return the body (below): no need to scrub it.
+		raw, redacted = sc.scrubBytes(raw, true)
+	}
+	truncated := atLimit
+	if int64(len(raw)) > cfg.MaxResponseBytes {
+		raw, truncated = raw[:cfg.MaxResponseBytes], true
+	}
+	if truncated && sc != nil && resp.StatusCode < 300 {
+		// A secret cut by the cap or the read limit leaves its first bytes.
+		var removed int
+		raw, removed = sc.trimPartial(raw)
+		redacted = redacted || removed > 0
 	}
 	log.Info("action upstream response", "action", e.name, "host", host, "status", resp.StatusCode)
 
@@ -152,21 +191,47 @@ func (e *endpoint) send(ctx context.Context, cfg *Config, log *slog.Logger, r *o
 	if resp.StatusCode >= 300 {
 		return nil, execErr("Upstream %s %s returned HTTP %d (redirects are not followed).", r.method, redact(r.url), resp.StatusCode)
 	}
-	return map[string]any{
+	headers, hdrHit := flattenHeaders(resp.Header, sc)
+	ct, ctHit := sc.scrubString(contentType(resp.Header.Get("Content-Type")), true)
+	redacted = redacted || hdrHit || ctHit
+	out := map[string]any{
 		"status":       resp.StatusCode,
-		"headers":      flattenHeaders(resp.Header),
+		"headers":      headers,
 		"body_text":    strings.ToValidUTF8(string(raw), "�"),
-		"content_type": contentType(resp.Header.Get("Content-Type")),
+		"content_type": ct,
 		"truncated":    truncated,
-	}, nil
+	}
+	if redacted {
+		// A boolean only: the agent learns that the upstream reflected the
+		// credential, not how often or where.
+		out["redacted"] = true
+		markRedacted(ctx)
+	}
+	return out, nil
 }
 
-func flattenHeaders(h http.Header) map[string]any {
+// flattenHeaders joins repeated headers with ", " and scrubs names and values
+// (an upstream can echo the secret as a header name too). Names that scrub to
+// the same marker are merged. It reports whether anything was replaced.
+func flattenHeaders(h http.Header, sc *scrubber) (map[string]any, bool) {
 	out := make(map[string]any, len(h))
+	hit := false
 	for k, vs := range h {
-		out[k] = strings.Join(vs, ", ")
+		clean := make([]string, len(vs))
+		for i, v := range vs {
+			var c bool
+			clean[i], c = sc.scrubString(v, true)
+			hit = hit || c
+		}
+		key, c := sc.scrubString(k, true)
+		hit = hit || c
+		val := strings.Join(clean, ", ")
+		if prev, dup := out[key]; dup {
+			val = prev.(string) + ", " + val
+		}
+		out[key] = val
 	}
-	return out
+	return out, hit
 }
 
 // contentType mirrors email.message.get_content_type(): the lower-case media

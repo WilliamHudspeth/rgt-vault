@@ -1,0 +1,115 @@
+package netguard
+
+import (
+	"errors"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+func TestIsLoopbackHost(t *testing.T) {
+	for _, h := range []string{"localhost", "LOCALHOST", "127.0.0.1", "127.1.2.3", "::1", "[::1]", "::ffff:127.0.0.1"} {
+		if !IsLoopbackHost(h) {
+			t.Errorf("%q should be loopback", h)
+		}
+	}
+	for _, h := range []string{
+		"", "example.com", "localhost.example.com", "127.0.0.1.example.com", "10.0.0.5", "0.0.0.0",
+		"169.254.169.254", "::", "fe80::1", "::1%25lo", "::1%lo", "2130706433", "0x7f.1", "127.1", "foo.localhost",
+	} {
+		if IsLoopbackHost(h) {
+			t.Errorf("%q must not be loopback", h)
+		}
+	}
+}
+
+// RGT-509: webhook and action URLs: https, or http only to loopback, with an
+// explicit override for any other http host.
+func TestCheckOutboundURL(t *testing.T) {
+	ok := []string{
+		"https://hooks.example.com/services/T0/B0/xyz", "HTTPS://hooks.example.com/", "https://203.0.113.9:8443/x",
+		"http://127.0.0.1:9000/hook", "http://localhost/hook", "http://[::1]:8080/", "http://LOCALHOST:1/",
+	}
+	for _, u := range ok {
+		if err := CheckOutboundURL(u, false); err != nil {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	type bad struct {
+		url    string
+		reason Reason
+	}
+	for _, b := range []bad{
+		{"http://hooks.example.com/x", ReasonScheme},
+		{"http://10.0.0.5/x", ReasonScheme},
+		{"HTTP://example.com/x", ReasonScheme},
+		{"http://localhost.evil.example/x", ReasonScheme},
+		{"http://127.0.0.1.evil.example/x", ReasonScheme},
+		{"ftp://example.com/", ReasonScheme},
+		{"file:///etc/passwd", ReasonHost},
+		{"gopher://example.com/", ReasonScheme},
+		{"javascript:alert(1)", ReasonHost},
+		{"//example.com/x", ReasonScheme},
+		{"example.com/x", ReasonHost},
+		{"https://", ReasonHost},
+		{"https:///path", ReasonHost},
+		{"", ReasonURL},
+		{"https://user:pw@example.com/x", ReasonUserinfo},
+		{"http://user@localhost/x", ReasonUserinfo},
+		{"https://exa mple.com/", ReasonURL},
+		{"https://example.com/\x00", ReasonURL},
+		{"https://é.example/", ReasonURL},
+		{"%zz", ReasonURL},
+	} {
+		err := CheckOutboundURL(b.url, false)
+		var be *BlockedError
+		if !errors.As(err, &be) || be.Reason != b.reason {
+			t.Errorf("%q: got %v, want reason %s", b.url, err, b.reason)
+		}
+	}
+	// the explicit override lifts only the http-to-remote rule
+	if err := CheckOutboundURL("http://hooks.example.com/x", true); err != nil {
+		t.Errorf("override: %v", err)
+	}
+	for _, u := range []string{"ftp://example.com/", "https://user:pw@example.com/", "", "https://"} {
+		if CheckOutboundURL(u, true) == nil {
+			t.Errorf("%q accepted with the override", u)
+		}
+	}
+	// the message names the problem but never the URL (a token may be in the path)
+	err := CheckOutboundURL("http://hooks.example.com/services/tok_SECRETPATH", false)
+	if err == nil || strings.Contains(err.Error(), "SECRETPATH") || strings.Contains(err.Error(), "hooks.example.com") {
+		t.Fatalf("error must not echo the URL: %v", err)
+	}
+}
+
+func TestGuardHTTPSchemePolicy(t *testing.T) {
+	strict, err := NewGuard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// loopback http passes the scheme check (the address policy then applies)
+	for _, u := range []string{"http://localhost/", "http://[::1]:80/"} {
+		if _, err := strict.CheckURL(u); err != nil {
+			var be *BlockedError
+			if errors.As(err, &be) && be.Reason == ReasonScheme {
+				t.Errorf("%s: loopback http refused by the scheme check: %v", u, err)
+			}
+		}
+	}
+	for _, u := range []string{"http://example.com/", "http://203.0.113.9/", "http://localhost.example.com/"} {
+		_, err := strict.CheckURL(u)
+		var be *BlockedError
+		if !errors.As(err, &be) || be.Reason != ReasonScheme {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	open, _ := NewGuard(WithAllowInsecureHTTP(true))
+	if _, err := open.CheckURL("http://example.com/"); err != nil {
+		t.Errorf("override: %v", err)
+	}
+	// a redirect hop is checked by the same rule
+	if _, err := strict.checkParsed(&url.URL{Scheme: "http", Host: "example.com", Path: "/next"}); err == nil {
+		t.Error("http hop to a remote host accepted")
+	}
+}
