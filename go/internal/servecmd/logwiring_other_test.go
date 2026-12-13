@@ -5,4 +5,4 @@ package servecmd
 import "testing"
 
 // reopenLogFile: no SIGHUP on this platform.
-func reopenLogFile(*testing.T, *tlsRun) {}
+func reopenLogFile(*testing.T, string) {}

@@ -1139,20 +1139,38 @@ func looksLikeBareVaultToken(cand string) bool {
 			underscores++
 		}
 	}
-	// Reject snake_case identifiers (e.g. a_long_configuration_variable_identifier_ok).
-	if underscores > 6 {
-		return false
+	ent := shannonEntropyASCII(cand, &freq)
+	if strings.HasSuffix(cand, "=") {
+		// 43 base64url characters and a '=': the padded form every token the vault
+		// issues has, and a name or an identifier cannot contain '='. Only the shape
+		// matters, whatever the characters (a random token with seven or more
+		// underscores used to be taken for a snake_case identifier and logged):
+		// at least two of upper case, lower case and digits, and some entropy, so
+		// that a lower-case snake_case key before a '=' is not touched.
+		classes := 0
+		for _, has := range []bool{hasUpper, hasLower, hasDigit} {
+			if has {
+				classes++
+			}
+		}
+		return classes >= 2 && ent >= 3.0
 	}
-	// Require character-class diversity (digits + letters, or '=' padded base64 with
-	// mixed classes) and realistic base64 entropy so CamelCase function names without
-	// digits (e.g. TestVaultBoundaryRejectsHostileNamesAndAgen) are never flagged.
-	if !hasDigit && !strings.HasSuffix(cand, "=") {
+	// Unpadded 43 characters (not what the vault issues): reject snake_case
+	// identifiers (e.g. a_long_configuration_variable_identifier_ok), which have
+	// many underscores and no upper case, and CamelCase names without digits.
+	if (underscores > 6 && !hasUpper) || underscores > 12 {
 		return false
 	}
 	if !(hasUpper || hasLower) {
 		return false
 	}
-	return shannonEntropyASCII(cand, &freq) >= 3.5
+	if !hasDigit {
+		// No digit: about one random 43-character token in 1,500. Mixed case and an
+		// entropy a CamelCase identifier does not reach (about 3.7 to 4.1) still
+		// identify it.
+		return hasUpper && hasLower && ent >= 4.4
+	}
+	return ent >= 3.5
 }
 
 func shannonEntropyASCII(s string, freq *[128]int) float64 {
