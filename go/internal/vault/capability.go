@@ -116,6 +116,7 @@ func capDetails(agent, capability string, version int, rest ...pyKV) string {
 //  3. failed-credential cap (RGT-277)   -> CAPABILITY_DENIED "too many failed credential verifications"
 //  4. token signature/expiry            -> CAPABILITY_DENIED "token: <TokenErrorClass>"
 //  5. agent / capability / version      -> CAPABILITY_DENIED "... mismatch"
+//     5b. explicit policy deny (RGT-537)  -> CAPABILITY_DENIED "policy deny"
 //  6. context bindings                  -> CAPABILITY_DENIED "context binding: <msg>"
 //  7. hook                              -> HOOK_CAPABILITY (always)
 //  8. registry lookup                   -> (no row, as in Python)
@@ -170,7 +171,7 @@ func (v *Vault) ExecuteCapability(ctx context.Context, req CapabilityRequest) (a
 	// 2. The verifier is the trust anchor; without one, refuse to run.
 	if v.tokenVerifier == nil {
 		return nil, deny(newErr([]error{ErrNoTokenVerifier, ErrValidation}, nil,
-			"execute_capability requires a configured token_verifier; set vault.Config.TokenVerifier"), "no token verifier configured")
+			"capability execution is not enabled on this server: it was started without a harness key (serve --harness-key-file)"), "no token verifier configured")
 	}
 
 	// 3. RGT-277 failed-credential cap, checked before verifying another
@@ -229,6 +230,16 @@ func (v *Vault) ExecuteCapability(ctx context.Context, req CapabilityRequest) (a
 	}
 	if tok.CapabilityVersion != version {
 		return nil, deny(deniedErr("token capability_version=%d, request asked for %d", tok.CapabilityVersion, version), "version mismatch", pyKV{"token_version", tok.CapabilityVersion})
+	}
+
+	// 5b. RGT-537: an explicit policy deny for this agent and capability
+	// name (a deny rule with `action: <name>` or `*` that covers every
+	// namespace and purpose) refuses the call. Only a deny can stop a
+	// capability here: the token authorizes it, the policy never has to
+	// allow it. The check depends only on the name, so a honey name and an
+	// unregistered name are refused alike.
+	if v.CapabilityDenied(agent, name) {
+		return nil, deny(deniedErr("policy denies agent %s the capability %s", pyRepr(agent), pyRepr(name)), "policy deny")
 	}
 
 	// 6. Context bindings: every key the token pins must be in the payload
@@ -514,3 +525,20 @@ func (v *Vault) TokenVerifier() captoken.TokenVerifier { return v.tokenVerifier 
 
 // Capabilities returns the configured capability registry (may be nil).
 func (v *Vault) Capabilities() CapabilityRegistry { return v.capabilities }
+
+// CapabilityDenied reports whether an explicit policy deny rule refuses agent
+// the capability name: a rule with effect deny whose agent and action
+// patterns match and whose namespace and purpose are absent or "*" (it covers
+// every namespace and purpose). A deny limited to one namespace or purpose
+// does not count here: it constrains the secret the handler leases, which the
+// lease itself checks. No allow rule is needed for a capability (the harness
+// token authorizes it); only a deny blocks it. A closed vault denies nothing
+// here (every other call fails closed). RGT-537.
+func (v *Vault) CapabilityDenied(agent, name string) bool {
+	denied := false
+	_ = v.withR(func() error {
+		denied = v.engine.DeniesAll(agent, name)
+		return nil
+	})
+	return denied
+}

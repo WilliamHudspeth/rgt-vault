@@ -381,9 +381,11 @@ func TestCapabilityListing(t *testing.T) {
 		t.Errorf("intruder = %s", got)
 	}
 
-	// Default-deny vault: nothing is authorized.
+	// Default-deny vault (RGT-537): secrets.echo leases nothing, so it still
+	// runs (the token authorizes it); secrets.use needs a policy rule for
+	// its purpose, and there is none.
 	d := newEnv(t, envOpts{policy: "-"})
-	if m := d.mustOK("GET", "/v1/capabilities/list?agent=bot", nil); len(m["capabilities"].([]any)) != 0 {
+	if m := d.mustOK("GET", "/v1/capabilities/list?agent=bot", nil); fmt.Sprint(capNames(m)) != "[secrets.echo]" {
 		t.Errorf("default deny lists %v", m)
 	}
 
@@ -447,7 +449,9 @@ func TestAuditCapabilityFilter(t *testing.T) {
 	if exec("secrets.echo", "bot", nil) != 200 || exec("secrets.echo", "bot", map[string]any{"message": "2"}) != 200 {
 		t.Fatal("echo failed")
 	}
-	if code := exec("secrets.use", "bot", map[string]any{"secret_name": "missing", "action": "nope"}); code != 500 {
+	// An unknown action is the caller's error (RGT-537: 404, was 500); the
+	// failed run is audited all the same.
+	if code := exec("secrets.use", "bot", map[string]any{"secret_name": "missing", "action": "nope"}); code != 404 {
 		t.Fatalf("failing secrets.use: %d", code)
 	}
 

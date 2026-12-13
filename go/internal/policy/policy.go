@@ -221,6 +221,32 @@ func copyRule(r *Rule) *Rule {
 	return &c
 }
 
+// DeniesAll reports whether an explicit deny rule matches agent and action and
+// covers every namespace and purpose (its namespace and purpose are absent or
+// exactly "*"). It matches in place: no rule is cloned. The vault uses it to
+// refuse a capability by name (RGT-537).
+func (e *Engine) DeniesAll(agent, action string) bool {
+	for i := range e.rules {
+		er := &e.rules[i]
+		if effectOf(er.rule) != "deny" || !er.attrs[0].pat.Match(agent) || !er.attrs[3].pat.Match(action) {
+			continue
+		}
+		if blanketAttr(er.rule, "namespace") && blanketAttr(er.rule, "purpose") {
+			return true
+		}
+	}
+	return false
+}
+
+func blanketAttr(r *Rule, key string) bool {
+	v, has := r.vals[key]
+	if !has {
+		return true
+	}
+	s, _ := v.(string)
+	return s == "*"
+}
+
 // Simulate is Evaluate; the validation, hook consultation and audit row that
 // Python's VaultManager.simulate adds belong to the vault layer.
 func (e *Engine) Simulate(agent, namespace, purpose, action string) Decision {

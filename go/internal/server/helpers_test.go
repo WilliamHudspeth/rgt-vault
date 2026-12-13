@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
@@ -59,6 +60,8 @@ type envOpts struct {
 	maxBody     int64
 	origins     []string
 	approvalTTL int // seconds
+	// destinations is the serve --destinations mode (zero = enforce).
+	destinations actions.DestinationMode
 }
 
 type testEnv struct {
@@ -103,6 +106,7 @@ func newEnv(t *testing.T, o envOpts) *testEnv {
 		RequireApproval: o.approval,
 		RateLimit:       o.rateLimit,
 		KDFParams:       testKDF,
+		Destinations:    o.destinations,
 	}
 	if so.MasterProvider == nil {
 		so.MasterProvider = providerstest.NewMemory()
