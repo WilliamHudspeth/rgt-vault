@@ -231,7 +231,9 @@ stop_pidfile() {
   local f=$1 pid
   [ -s "$f" ] || return 0
   pid=$(cat "$f")
-  if kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/null | grep -qF "$DEMO/bin/"; then
+  local args
+  args=$(ps -p "$pid" -o args= 2>/dev/null || true)
+  if kill -0 "$pid" 2>/dev/null && [[ "$args" == *"$DEMO/bin/"* ]]; then
     kill "$pid" 2>/dev/null || true
     local i
     for i in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
@@ -243,7 +245,9 @@ server_stop() { stop_pidfile "$DEMO/serve.pid"; }
 
 # pending_id AGENT NAMESPACE/SECRET: the id of the open approval request, if any.
 pending_id() {
-  as_operator requests list 2>/dev/null | awk -F'\t' -v a="$1" -v s="$2" '$2 == a && $3 == s { print $1; exit }'
+  local list
+  list=$(as_operator requests list 2>/dev/null) || return 0   # captured first: no early-exit consumer on a live pipe (SIGPIPE under pipefail)
+  awk -F'\t' -v a="$1" -v s="$2" '$2 == a && $3 == s { print $1; exit }' <<<"$list"
 }
 
 # totp_code [SECONDS_AHEAD]: the 6-digit code for the enrolled secret (a person uses an

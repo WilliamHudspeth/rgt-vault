@@ -175,4 +175,15 @@ WRAP
 else
   note "go is not installed: skipped"
 fi
+step "RGT-512: no early-exit consumer on a live pipe (SIGPIPE under pipefail)"
+# `producer | awk '... exit'`, `| head`, `| grep -q` stop reading at the first hit; the producer then gets
+# SIGPIPE and, with pipefail, the pipeline fails with 141 whenever it is still writing. That is a race: it
+# passed locally and died on CI at "4:10 The operator revokes the bot". Capture the output first.
+BAD=$(grep -nE '\|[[:space:]]*(head\b|grep[[:space:]]+-[A-Za-z]*q|awk[^|]*\bexit\b|sed[[:space:]][^|]*\bq\b)' \
+        "$HERE"/*.sh | grep -v 'guards-test.sh' | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)
+[ -z "$BAD" ] || die "pipe into an early-exit consumer (capture the output first): $BAD"
+ok "no demo script pipes into head, grep -q or an awk that exits"
+# The pattern really fails: a producer that outlives the consumer dies of SIGPIPE under pipefail.
+( set -o pipefail; yes | head -1 >/dev/null ) 2>/dev/null && die "test setup: expected the early-exit pipe to fail under pipefail" || ok "(control) an early-exit pipe does fail under pipefail"
+
 step "guards-test: PASS"
