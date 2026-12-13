@@ -109,7 +109,10 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, fmt.Errorf("store: database path must not start with \"file:\": %q", path)
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	// A directory made here is owner-only (Windows: a protected DACL that new
+	// files, SQLite's lazily made -wal and -shm among them, inherit). An
+	// existing directory is not touched: it may be shared.
+	if err := secfile.MkdirAllPrivate(dir); err != nil {
 		return nil, fmt.Errorf("store: create directory: %w", err)
 	}
 	if isPOSIX() {
@@ -130,6 +133,9 @@ func Open(ctx context.Context, path string) (*Store, error) {
 			if f != nil {
 				_ = f.Close()
 			}
+		} else if err := secfile.CreateEmpty(path); err != nil && !errors.Is(err, fs.ErrExist) {
+			// Windows has no modes: an owner-only DACL is set at creation (RGT-550).
+			return nil, fmt.Errorf("store: create database file: %w", err)
 		}
 	} else if err != nil {
 		return nil, fmt.Errorf("store: stat database file: %w", err)
@@ -147,7 +153,29 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if isNew && isPOSIX() {
 		_ = os.Chmod(path, 0o600)
 	}
+	if !isPOSIX() {
+		// SQLite made -wal and -shm just now (WAL mode) with the ACL they
+		// inherit from the folder unless the folder is the vault's own. Make
+		// all three owner-only (RGT-550). A file that exists but cannot be
+		// restricted is an error, as for the secret files.
+		if err := tightenDBFiles(path); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
 	return s, nil
+}
+
+// tightenDBFiles restricts the database and its -wal and -shm files to the
+// owner (see secfile.TightenFile). A -wal or -shm that SQLite removed in
+// the meantime is skipped.
+func tightenDBFiles(path string) error {
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := secfile.TightenFile(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("store: restrict %s to its owner: %w", p, err)
+		}
+	}
+	return nil
 }
 
 func isPOSIX() bool { return runtime.GOOS != "windows" }

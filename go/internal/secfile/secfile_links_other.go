@@ -7,9 +7,11 @@ import (
 	"path/filepath"
 )
 
-// ResolveLinks resolves symlinks. Windows refuses a reparse point in the
-// secret file itself and in its directory (see [CheckDir]); there is no
-// per-hop owner check.
+// ResolveLinks resolves symlinks like filepath.EvalSymlinks, the resolution
+// [CheckDir] has always used here (the checks of #95 that need the canonical
+// path of a subst or mapped drive call [RealPath] themselves). Windows refuses
+// a reparse point in the secret file itself and in its directory (see
+// [CheckDir]); there is no per-hop owner check.
 func ResolveLinks(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {

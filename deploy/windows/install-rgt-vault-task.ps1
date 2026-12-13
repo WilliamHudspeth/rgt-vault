@@ -13,7 +13,9 @@
        owned by SYSTEM, Administrators or TrustedInstaller, contain no link,
        and are not inside a user profile; it CREATES the folder (and the
        marker file .rgt-vault-state) when it does not exist,
-    3. replaces the state folder's ACL, exactly: owner Administrators, no
+    3. replaces the DPAPI blob's ACL exactly (SYSTEM and Administrators only;
+       rgt-vault refuses a blob that names any other account, RGT-551) and
+       the state folder's ACL, exactly: owner Administrators, no
        inheritance, SYSTEM and Administrators only (any explicit entry that
        was there is gone),
     4. registers the task: trigger "at startup", account SYSTEM, restart on
@@ -201,6 +203,18 @@ if (-not $existed) { New-Item -ItemType File -Path (Join-Path $StateDir $Marker)
 foreach ($p in @($Policy, $Blob, (Join-Path $StateDir 'vault.db'), (Join-Path $StateDir 'tokens.json'))) {
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Fail "missing: $p (the guide's steps 2-3 create it; if $StateDir was just created by this script, put the vault files into it and run again)" }
 }
+# The DPAPI blob (RGT-551): SYSTEM reads it, and rgt-vault refuses a blob whose ACL names any other account, because the machine
+# scope lets whoever can read it unseal it. An explicit entry for the account that sealed it survives the folder's ACL replacement
+# above, and `icacls /inheritance:r` does not remove explicit entries, so the DACL is replaced exactly: protected, SYSTEM and
+# Administrators only, owner Administrators (the owner was checked above when the blob is inside the state folder).
+$bsec = New-Object System.Security.AccessControl.FileSecurity
+$bsec.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+$bsec.SetAccessRuleProtection($true, $false)
+foreach ($s in @('S-1-5-18', 'S-1-5-32-544')) {
+    $bsec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+        (New-Object System.Security.Principal.SecurityIdentifier($s)), 'FullControl', 'Allow')))
+}
+Set-Acl -LiteralPath $Blob -AclObject $bsec -ErrorAction Stop
 
 # ---- 4. The task. cmd /c sets VAULT_DPAPI_BLOB for this process only; no machine-wide variable. ----
 $serve = @('serve', '--provider', 'platform', '--db', (Quote "$StateDir\vault.db"), '--policy', (Quote $Policy),

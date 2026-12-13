@@ -169,6 +169,44 @@ func EnsureDir(dir string) error {
 	return CheckDir(dir)
 }
 
+// MkdirAllPrivate creates dir (and its parents) like os.MkdirAll with mode
+// 0700, and makes every directory it created owner-only with [TightenDir]
+// (Windows: a protected DACL for the current user and SYSTEM, inherited by
+// the files made in it later, such as SQLite's -wal and -shm). A directory
+// that already exists is left as it is: it may be shared with other
+// programs, and its ACL is the operator's to set.
+func MkdirAllPrivate(dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	var created []string // innermost first
+	for d := abs; ; {
+		_, err := os.Lstat(d)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("directory %s: %w", d, err)
+		}
+		created = append(created, d)
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+		d = parent
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return fmt.Errorf("create directory %s: %w", dir, err)
+	}
+	for i := len(created) - 1; i >= 0; i-- {
+		if err := TightenDir(created[i]); err != nil {
+			return fmt.Errorf("directory %s: %w", created[i], err)
+		}
+	}
+	return nil
+}
+
 // CreateSecret creates path holding data, exclusively: an existing file (or
 // symlink) at path is never overwritten and the error wraps fs.ErrExist.
 // The parent directory must exist and pass [CheckDir]. The file is fsynced,

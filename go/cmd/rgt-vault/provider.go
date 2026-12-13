@@ -24,6 +24,7 @@ import (
 // or DPAPI on a CI runner).
 var (
 	sealDPAPI       = providers.SealDPAPI
+	repairACL       = secfile.RepairACL
 	sealMacOS       = providers.SealMacOSKeychain
 	sealTPM         = providers.SealTPM
 	keyringProvider = func() vault.MasterProvider { return providers.NewKeyringProvider("", "") }
@@ -143,7 +144,7 @@ func newProviderCmd(vf *servecmd.VaultFlags, stdin io.Reader, stdout io.Writer) 
 		Short: "Seal the master secret into the Windows DPAPI, macOS Keychain or Linux TPM backend, or a key file",
 	}
 	seal.AddCommand(newSealDPAPICmd(stdout), newSealMacOSCmd(stdout), newSealTPMCmd(stdout), newSealFileCmd(stdout))
-	prov.AddCommand(seal, newKeyringEntryCmd(vf, stdout))
+	prov.AddCommand(seal, newRepairACLCmd(stdout), newKeyringEntryCmd(vf, stdout))
 	return prov
 }
 
@@ -242,7 +243,7 @@ func refuseOverwrite(path string, force bool) error {
 func newSealDPAPICmd(stdout io.Writer) *cobra.Command {
 	var src masterSource
 	var out, entropyFile string
-	var force bool
+	var force, systemService bool
 	cmd := &cobra.Command{
 		Use:   "dpapi",
 		Short: "Seal with Windows DPAPI (machine scope) into a blob file",
@@ -272,6 +273,11 @@ func newSealDPAPICmd(stdout io.Writer) *cobra.Command {
 			if err := sealDPAPI(secret, path, entropy); err != nil {
 				return fmt.Errorf("sealing with DPAPI: %w", err)
 			}
+			if systemService {
+				if err := repairACL(path, true); err != nil {
+					return fmt.Errorf("sealed %s, but restricting it to SYSTEM and Administrators failed: %w", path, err)
+				}
+			}
 			fmt.Fprintf(stdout, "Sealed the master secret with DPAPI into %s\nUse it with: VAULT_DPAPI_BLOB=%s rgt-vault serve --provider platform\n", path, path)
 			return nil
 		},
@@ -280,6 +286,38 @@ func newSealDPAPICmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&out, "out", "", "blob file (env "+providers.EnvDPAPIBlob+", default "+providers.DefaultDPAPIBlobPath+")")
 	cmd.Flags().StringVar(&entropyFile, "entropy-file", "", "optional DPAPI entropy (the same bytes are needed to unseal)")
 	cmd.Flags().BoolVar(&force, "force", false, "replace an existing blob")
+	cmd.Flags().BoolVar(&systemService, "system-service", false, "Windows: the blob will be read by a service running as SYSTEM "+
+		"(the scheduled task of docs/guides/windows-service.md): give it SYSTEM and Administrators instead of you and SYSTEM")
+	return cmd
+}
+
+// newRepairACLCmd is `provider repair-acl`: it replaces a secret file's ACL
+// with the owner-only one, including the explicit entries icacls
+// /inheritance:r leaves behind (RGT-551).
+func newRepairACLCmd(stdout io.Writer) *cobra.Command {
+	var systemService bool
+	cmd := &cobra.Command{
+		Use:   "repair-acl FILE",
+		Short: "Replace a secret file's ACL with the owner-only one (Windows; chmod 600 elsewhere)",
+		Long: "Windows: replace the ACL of FILE (a DPAPI blob, a key file) with a protected one for you and SYSTEM, dropping\n" +
+			"every other entry, explicit or inherited. With --system-service the entries are SYSTEM and Administrators\n" +
+			"instead, for a file that a scheduled task running as SYSTEM reads and that an administrator must still reach.\n" +
+			"A file owned by another account makes it fail: take ownership first from an elevated prompt (takeown /f FILE).\n" +
+			"Unix: chmod 600.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			path, err := server.ExpandHome(args[0])
+			if err != nil {
+				return err
+			}
+			if err := repairACL(path, systemService); err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "Replaced the ACL of %s with the owner-only one\n", path)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&systemService, "system-service", false, "grant SYSTEM and Administrators instead of you and SYSTEM (Windows)")
 	return cmd
 }
 
