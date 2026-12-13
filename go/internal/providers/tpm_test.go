@@ -98,6 +98,7 @@ func dirNames(t *testing.T, dir string) []string {
 
 func TestTPMUnsealSequence(t *testing.T) {
 	dir, priv, pub := sealedFixture(t)
+	base := useScratchBase(t)
 	secret := bytes.Repeat([]byte{0xAB}, 32)
 	f := newFakeTPM(secret)
 	p, err := NewTPMProvider(priv, pub, WithRunner(f.Run))
@@ -147,8 +148,12 @@ func TestTPMUnsealSequence(t *testing.T) {
 			t.Errorf("%s must live in the private scratch dir %s", p, scratch)
 		}
 	}
-	if filepath.Dir(scratch) != dir || !strings.HasPrefix(filepath.Base(scratch), ".rgt-tpm-") {
-		t.Errorf("scratch dir %s must be created beside the sealed blobs", scratch)
+	// RGT-518: the plaintext goes to the tmpfs directory, never beside the blobs.
+	if filepath.Dir(scratch) != base || !strings.HasPrefix(filepath.Base(scratch), scratchPrefix) {
+		t.Errorf("scratch dir %s must be created under the tmpfs base %s", scratch, base)
+	}
+	if filepath.Dir(scratch) == dir {
+		t.Errorf("scratch dir %s is beside the sealed blobs", scratch)
 	}
 	if fi, err := os.Stat(scratch); err == nil || !os.IsNotExist(err) {
 		_ = fi
@@ -304,6 +309,8 @@ func TestTPMEmptyUnsealRejected(t *testing.T) {
 }
 
 func TestTPMUnsealCannotCreateScratch(t *testing.T) {
+	// No tmpfs and a blob directory that does not exist: nothing to fall back to.
+	useNoTmpfs(t)
 	_, priv, pub := sealedFixture(t)
 	p, _ := NewTPMProvider(priv, pub, WithRunner(newFakeTPM([]byte("s")).Run))
 	p.PrivatePath = filepath.Join(t.TempDir(), "missing-dir", "x.priv")
@@ -330,6 +337,7 @@ func TestTPMUnsealReadFailure(t *testing.T) {
 }
 
 func TestSealTPM(t *testing.T) {
+	base := useScratchBase(t)
 	out := filepath.Join(t.TempDir(), "sealed", "nested")
 	f := newFakeTPM(nil)
 	var secretAtCreate []byte
@@ -370,8 +378,8 @@ func TestSealTPM(t *testing.T) {
 	scratch := filepath.Dir(secretFile)
 	digest := filepath.Join(scratch, "policy.digest")
 	primary := filepath.Join(scratch, "primary.ctx")
-	if filepath.Dir(scratch) != out {
-		t.Errorf("seal scratch %s must be inside the output dir", scratch)
+	if filepath.Dir(scratch) != base {
+		t.Errorf("seal scratch %s must be under the tmpfs base %s (RGT-518: the plaintext secret)", scratch, base)
 	}
 	wantArgs := map[string][]string{
 		"tpm2_createpolicy":  {"--policy-pcr", "-l", "sha256:0+sha256:2+sha256:7", "-L", digest},

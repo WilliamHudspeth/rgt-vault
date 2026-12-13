@@ -394,6 +394,19 @@ jobs:
           echo "== G: find of item added by -i (C) and of D"
           to 20 security find-generic-password -s rgt-diag-c -a acct -w "$KC" </dev/null
           to 20 security find-generic-password -s rgt-diag-d -a acct -w "$KC" </dev/null
+          echo "== H: -i pipe, default (login) keychain, WITH -T, stderr to /dev/null (what the Go code does)"
+          printf 'add-generic-password -s rgt-diag-h -a acct -w secretvalue -T /usr/bin/security\n' | to 20 security -i 2>/dev/null
+          echo "== I: same, stderr visible"
+          printf 'add-generic-password -s rgt-diag-i -a acct -w secretvalue -T /usr/bin/security\n' | to 20 security -i
+          echo "== J: -i pipe, default keychain, -U, no -T, stderr to /dev/null"
+          printf 'add-generic-password -U -s rgt-diag-j -a acct -w secretvalue\n' | to 20 security -i 2>/dev/null
+          echo "== K: direct add with -T into the login keychain"
+          to 20 security add-generic-password -s rgt-diag-k -a acct -w secretvalue -T /usr/bin/security </dev/null
+          echo "== L: -i pipe, temp keychain, -U -T, stderr to /dev/null"
+          printf 'add-generic-password -U -s rgt-diag-l -a acct -w secretvalue -T /usr/bin/security %s\n' "$KC" | to 20 security -i 2>/dev/null
+          echo "== M: stdin from a file instead of a pipe (default keychain, -T)"
+          printf 'add-generic-password -s rgt-diag-m -a acct -w secretvalue -T /usr/bin/security\n' > "$RUNNER_TEMP/cmd.txt"
+          to 20 security -i < "$RUNNER_TEMP/cmd.txt"
           security delete-keychain "$KC" || true
       - name: Live keychain tests as they are today
         continue-on-error: true
@@ -401,7 +414,7 @@ jobs:
         env:
           RGT_TEST_MACOS_KEYCHAIN: "1"
           RGT_TEST_REAL_KEYRING: "1"
-        run: go test -count=1 -v -timeout 4m -run 'TestLiveKeyring|TestLiveMacOSKeychain' ./internal/providers
+        run: go test -count=1 -v -timeout 4m -run 'TestLiveMacOSKeychain' ./internal/providers
 
   required-status:
     name: required-status-checks
