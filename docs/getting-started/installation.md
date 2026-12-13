@@ -1,86 +1,183 @@
 # Installing rgt-vault (Go)
 
-Here are several ways to get the `rgt-vault` CLI.
+The `rgt-vault` CLI is one static binary (CLI, server, MCP bridge and terminal UI). There are three
+ways to get it: a release archive, `go install`, or building from source.
 
-## From a release tarball (Linux/macOS)
+> **Security preview.** v0.4.0 is the first published Go release and it is marked **pre-release** on
+> GitHub: rgt-vault is not yet recommended for production secret storage. What is and is not
+> guaranteed is in the [README](../../README.md#what-is-and-is-not-guaranteed). Because it is a
+> pre-release, GitHub has no "latest release" for this project, so every command below names the tag.
+> The Python implementation is end-of-life and has no releases of its own any more; see the
+> [migration guide](../guides/migration-python-to-go.md).
+>
+> **There is no v0.3.0 release.** The only earlier Go release was an unpublished draft built from an
+> in-memory stub, which was deleted. Do not look for it.
+>
+> Until the v0.4.0 release is published, the commands that name `v0.4.0` fail with a 404 or an
+> unknown-revision error; [build from source](#from-source) in the meantime.
 
-> **Release downloads:** see the v0.4.0 release notes for the current download links. Until that
-> release is published, build from source (below).
+CI runs the blocks on this page against every build: the `bash install-check`, `bash install-check-go`
+and `powershell install-check` blocks are extracted and executed by
+[`scripts/install-check.sh`](../../scripts/install-check.sh) (workflow
+[`install-check.yml`](../../.github/workflows/install-check.yml)), on a release candidate build before
+each release and again on the published release.
 
-Download a release tarball and its checksums. The URLs are pinned to a tag (`VERSION`): `releases/latest`
-skips pre-releases, so it would not find v0.4.0, which is a pre-release. Use the tag of the release you want:
+## Release archives
 
-```bash
-# The release tag to install (see the Releases page)
-VERSION=v0.4.0
+Each release has an archive for each of six targets, one `checksums.txt` (SHA-256), and a
+software bill of materials (SBOM) for each archive:
 
-# Determine your OS and architecture
-OS=$(uname -s)   # returns "Linux" or "Darwin" — matches artifact naming exactly
-case $(uname -m) in
-  x86_64)  ARCH=x86_64 ;;
-  aarch64) ARCH=arm64 ;;
-  arm64)   ARCH=arm64 ;;
+| Platform | Archive |
+|---|---|
+| Linux x86-64 | `rgt-vault-go_Linux_x86_64.tar.gz` |
+| Linux arm64 | `rgt-vault-go_Linux_arm64.tar.gz` |
+| macOS Intel | `rgt-vault-go_Darwin_x86_64.tar.gz` |
+| macOS Apple silicon | `rgt-vault-go_Darwin_arm64.tar.gz` |
+| Windows x86-64 | `rgt-vault-go_Windows_x86_64.zip` |
+| Windows arm64 | `rgt-vault-go_Windows_arm64.zip` |
+
+Archive names carry no version: the version is in the download URL
+(`https://github.com/WilliamHudspeth/rgt-vault/releases/download/v0.4.0/<archive>`). The release files
+are not signed yet (see [What is not in this release](#what-is-not-in-this-release)); the checksum
+check below proves the download is the file the release published, not who published it.
+
+### Linux and macOS
+
+```bash install-check
+VERSION=0.4.0
+BASE="https://github.com/WilliamHudspeth/rgt-vault/releases/download/v${VERSION}"
+INSTALL_DIR="$HOME/.local/bin"
+
+# Pick the archive for this machine (ARCHIVE stays empty on a platform with no release archive).
+ARCHIVE=""
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64 | Linux-amd64)    ARCHIVE="rgt-vault-go_Linux_x86_64.tar.gz" ;;
+  Linux-aarch64 | Linux-arm64)   ARCHIVE="rgt-vault-go_Linux_arm64.tar.gz" ;;
+  Darwin-x86_64)                 ARCHIVE="rgt-vault-go_Darwin_x86_64.tar.gz" ;;
+  Darwin-arm64 | Darwin-aarch64) ARCHIVE="rgt-vault-go_Darwin_arm64.tar.gz" ;;
+  *) echo "no release archive for $(uname -s) $(uname -m): use the Windows steps or build from source" >&2 ;;
 esac
+if command -v sha256sum >/dev/null 2>&1; then SUM="sha256sum"; else SUM="shasum -a 256"; fi
 
-# Download tarball and checksums
-curl -L -o rgt-vault.tar.gz "https://github.com/WilliamHudspeth/rgt-vault/releases/download/${VERSION}/rgt-vault-go_${OS}_${ARCH}.tar.gz"
-curl -L -o checksums.txt "https://github.com/WilliamHudspeth/rgt-vault/releases/download/${VERSION}/checksums.txt"
-
-# Verify the SHA-256 hash (on macOS use `shasum -a 256`)
-sha256sum --check <(grep "rgt-vault-go_${OS}_${ARCH}.tar.gz" checksums.txt)
-
-# Extract the binary
-tar -xzf rgt-vault.tar.gz
-
-# Move it to your PATH
-sudo mv rgt-vault /usr/local/bin/
-
-# Test
-rgt-vault --version
+# Download the archive and the checksum file, verify the SHA-256, and install ONLY if it matches.
+# (Nothing below runs after a failed download or a failed check, also when you paste this into a
+# shell without `set -e`.)
+if [ -n "$ARCHIVE" ] \
+   && curl -fsSLO "${BASE}/${ARCHIVE}" \
+   && curl -fsSLO "${BASE}/checksums.txt" \
+   && grep " ${ARCHIVE}\$" checksums.txt | $SUM --check -; then
+  tar -xzf "${ARCHIVE}" rgt-vault
+  mkdir -p "${INSTALL_DIR}"
+  install -m 0755 rgt-vault "${INSTALL_DIR}/rgt-vault"   # system-wide instead: sudo install -m 0755 rgt-vault /usr/local/bin/
+  "${INSTALL_DIR}/rgt-vault" version
+else
+  echo "download or checksum check failed: nothing was installed" >&2
+fi
 ```
 
-Release artifact names follow the pattern `rgt-vault-go_<OS>_<Arch>.tar.gz`, e.g.:
+Expected: a line `rgt-vault-go_Linux_x86_64.tar.gz: OK` (your archive's name) from the check (otherwise the block prints `nothing was installed` and stops), and from the last command one line
+with the version, the commit and the build date:
 
-- `rgt-vault-go_Linux_x86_64.tar.gz`
-- `rgt-vault-go_Darwin_arm64.tar.gz`
-- `rgt-vault-go_Windows_x86_64.zip`
+```text
+rgt-vault version 0.4.0 (commit 3f1c0a2d…, built 2026-12-13T00:00:00Z)
+```
 
-The checksum file is always named `checksums.txt`.
+If `~/.local/bin` is not on your `PATH`, add it (`export PATH="$HOME/.local/bin:$PATH"` in your shell
+profile). On macOS the downloaded binary is not notarized (see below); `curl` does not mark it as
+quarantined, so it runs, but a copy fetched with a browser needs `xattr -d com.apple.quarantine rgt-vault`.
+
+### Windows (PowerShell)
+
+```powershell install-check
+$ProgressPreference = "SilentlyContinue"   # the progress bar makes Invoke-WebRequest very slow in Windows PowerShell
+$Version = "0.4.0"
+$Base = "https://github.com/WilliamHudspeth/rgt-vault/releases/download/v$Version"
+$InstallDir = "$env:LOCALAPPDATA\Programs\rgt-vault"
+
+$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x86_64" }
+$Archive = "rgt-vault-go_Windows_$Arch.zip"
+
+# Download the archive and the checksum file.
+Invoke-WebRequest "$Base/$Archive" -OutFile $Archive
+Invoke-WebRequest "$Base/checksums.txt" -OutFile checksums.txt
+
+# Verify the SHA-256 and install ONLY if it matches (nothing below runs after a failed download or
+# check, also when you paste this line by line into a console).
+$expected = ((Get-Content checksums.txt | Where-Object { $_ -match (" " + [regex]::Escape($Archive) + "$") }) -split "\s+")[0]
+$actual = (Get-FileHash $Archive -Algorithm SHA256).Hash.ToLower()
+if ($expected -and $actual -eq $expected) {
+  Expand-Archive $Archive -DestinationPath rgt-vault-unpacked -Force
+  New-Item -ItemType Directory -Force $InstallDir | Out-Null
+  Copy-Item rgt-vault-unpacked\rgt-vault.exe "$InstallDir\rgt-vault.exe" -Force
+  & "$InstallDir\rgt-vault.exe" version      # add $InstallDir to your PATH to run `rgt-vault` from anywhere
+} else {
+  Write-Error "download or checksum check failed for ${Archive}: nothing was installed"
+}
+```
+
+Windows SmartScreen may warn about the unsigned executable. The Windows install steps above and the
+Windows builds are tested in CI only (see the [platform table](../../README.md#what-is-and-is-not-guaranteed)).
+
+### Verify the SBOM (optional)
+
+Every archive has a software bill of materials next to it (for example
+`rgt-vault-go_Linux_x86_64.tar.gz.sbom.json`), generated by [syft](https://github.com/anchore/syft)
+from the archive in SPDX 2.3 JSON. It is listed in `checksums.txt` too, so verify it the same way. To read it:
+
+```bash
+curl -fsSLO "https://github.com/WilliamHudspeth/rgt-vault/releases/download/v0.4.0/rgt-vault-go_Linux_x86_64.tar.gz.sbom.json"
+syft convert rgt-vault-go_Linux_x86_64.tar.gz.sbom.json -o table
+```
+
+## With `go install`
+
+Needs Go 1.26.12 or newer (the version in [`go/go.mod`](../../go/go.mod); Go 1.21+ downloads the right
+toolchain by itself). The module is `github.com/WilliamHudspeth/rgt-vault/go`, a subdirectory of the
+repository, so the version you ask for is the tag `go/v0.4.0`. The maintainer pushes that tag after
+reading the release draft and just before publishing the release, so `go install` works from the moment
+the release is public.
+
+**Always name the version.** GitHub's "pre-release" flag means nothing to Go: `@latest` resolves to the
+newest `go/` tag, a release candidate (`v0.4.0-rc1`) included when there is no final version yet. A
+`go/` tag is permanent: the Go module proxy keeps every version it has served, so a bad version can only
+be withdrawn with a `retract` directive in a later one (see [releasing](../development/releasing.md#rollback-and-yanking-a-release)).
+
+```bash install-check-go
+go install github.com/WilliamHudspeth/rgt-vault/go/cmd/rgt-vault@v0.4.0
+rgt-vault version
+```
+
+`go install` puts the binary in `$(go env GOBIN)`, or `$(go env GOPATH)/bin` (usually `~/go/bin`) if
+`GOBIN` is not set; make sure that directory is on your `PATH`. It prints `rgt-vault version 0.4.0 (commit none, built unknown)`:
+a module-proxy build carries the version but not the commit and date that the release archives
+stamp in.
 
 ## From source
 
-Requires Go 1.26+.
+Needs Go 1.26.12 or newer and git.
 
 ```bash
 git clone https://github.com/WilliamHudspeth/rgt-vault.git
 cd rgt-vault/go
 go build -o rgt-vault ./cmd/rgt-vault
-sudo mv rgt-vault /usr/local/bin/
-rgt-vault --version
+./rgt-vault version
 ```
 
-## First run
+A build from a checkout reports the git revision, the commit time and, if the tree has
+uncommitted changes, `dirty`. To build exactly a release: `git checkout v0.4.0` first.
 
-The step-by-step first run (create the vault, mint an agent token, store a secret, use it, approvals,
-audit, backup, honeytokens, MCP) is the [Go quickstart](quickstart.md). Its commands run in CI on
-every pull request, so they match the binary you just built.
+## What is not in this release
 
-In short: `rgt-vault init` creates the vault, the per-agent token store and an operator token
-(`~/.config/rgt-vault/operator.token`, mode 0600, scopes `agent`, `operator`, `audit`); give each
-agent its own token with `rgt-vault token mint --agent NAME --out FILE`. Commands an operator runs
-(`requests`, `audit`, `verify-audit`) read the operator token automatically. Agent commands
-(`set`, `list`, `use`, `actions`, `get`, ...) do **not**: pass a token with `RGT_VAULT_TOKEN_FILE`,
-`RGT_VAULT_TOKEN` or `--token`, or add `--as-operator` to use the operator token. `get` also needs a
-token with the `lease` scope (`token mint --scope agent,lease`), or `get --offline` as the operator.
+Tracked in RGT-163, not done yet:
 
-> **Remote hosts:** when connecting to a remote rgt-vault server, pass `--token <token>` or set
-> `RGT_VAULT_TOKEN` / `RGT_VAULT_TOKEN_FILE` in your environment, and use an `https://` `--host`
-> (plain `http://` is accepted only for loopback).
+- **No signatures.** The release archives and `checksums.txt` are not signed (no cosign signature, no
+  provenance or SBOM attestation). Verify the checksum, and if the source of the download matters to you
+  compare `checksums.txt` with the copy printed in the release notes and in the release workflow run's summary.
+- **No macOS notarization and no Windows code signing.**
+- **No Homebrew formula, winget package, apt repository or container image.** `brew install rgt-vault`
+  does not work.
 
-## Verifying the download
+## Next steps
 
-Each release ships with a Software Bill of Materials (SBOM) file (`rgt-vault-go_*.sbom.json`). If you have [syft](https://github.com/anchore/syft) installed you can inspect it:
-
-```bash
-syft rgt-vault-go_*.sbom.json
-```
+Initialise a vault and use your first secret: the [quickstart](quickstart.md). It is run in CI on every
+pull request, so what it shows is what the binary does.
