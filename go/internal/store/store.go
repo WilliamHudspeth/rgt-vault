@@ -5,7 +5,9 @@
 //
 //   - the five migration files are embedded verbatim from
 //     python/storage/migrations (a test pins byte equality while python/
-//     exists) and applied with the same schema_migrations bookkeeping;
+//     exists) and recorded in the same schema_migrations table; unlike
+//     Python each migration and its bookkeeping row commit in ONE
+//     transaction (migrate.go, RGT-563);
 //   - every connection gets the same PRAGMAs (foreign_keys=ON,
 //     journal_mode=WAL, synchronous=NORMAL, busy_timeout=5000);
 //   - the parent directory is chmod 0700 and a new database file is 0600
@@ -41,9 +43,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/audit"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 
 	_ "modernc.org/sqlite" // registers the pure-Go "sqlite" driver (CGO_ENABLED=0)
 )
@@ -92,11 +91,27 @@ type Store struct {
 	mu sync.Mutex
 	// now is the clock; tests may replace it.
 	now func() time.Time
+	// migrateHook is the statement-level crash seam (tests only).
+	migrateHook migrateHook
+	// repaired lists what applyMigrations had to complete or skip because an
+	// earlier build left a migration half done (see Repaired).
+	repaired []string
 }
 
 // Open opens (creating if needed) the SQLite vault database at path and
 // applies any pending migrations, exactly as StorageBackend.__init__ does.
 func Open(ctx context.Context, path string) (*Store, error) {
+	return openWith(ctx, path, openOptions{})
+}
+
+// openOptions are test seams for openWith; Open uses the zero value.
+type openOptions struct {
+	// migrateHook is called at every operation boundary of every migration
+	// (see migrateHook); a non-nil error aborts the open as a crash would.
+	migrateHook migrateHook
+}
+
+func openWith(ctx context.Context, path string, opts openOptions) (*Store, error) {
 	if path == "" {
 		return nil, errors.New("store: empty database path")
 	}
@@ -139,7 +154,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open: %w", err)
 	}
-	s := &Store{path: path, db: db, now: time.Now}
+	s := &Store{path: path, db: db, now: time.Now, migrateHook: opts.migrateHook}
 	if err := s.applyMigrations(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -194,68 +209,6 @@ func migrations() ([]migration, error) {
 	return out, nil
 }
 
-// applyMigrations ports StorageBackend._apply_migrations.
-//
-// Python issues BEGIN and then cursor.executescript(script); executescript
-// COMMITs any pending transaction first, so in effect each file runs as a raw
-// script outside any transaction and the bookkeeping INSERT commits on its
-// own. Files are therefore NOT wrapped in a transaction here either: 0002
-// carries its own BEGIN TRANSACTION/COMMIT and would fail inside one.
-func (s *Store) applyMigrations(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	conn, err := connectRetryBusy(ctx, s.db)
-	if err != nil {
-		return fmt.Errorf("store: connect: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	if _, err := conn.ExecContext(ctx, createSchemaMigrations); err != nil {
-		return fmt.Errorf("store: create schema_migrations: %w", err)
-	}
-	ms, err := migrations()
-	if err != nil {
-		return fmt.Errorf("store: load migrations: %w", err)
-	}
-	applied, err := appliedMigrations(ctx, conn)
-	if err != nil {
-		return err
-	}
-	if !anyPending(ms, applied) {
-		return nil
-	}
-	// RGT-549: two processes opening the same NEW (or not yet migrated)
-	// database at once both saw "nothing applied" and ran the same scripts;
-	// the second failed on "duplicate column" or the schema_migrations
-	// primary key. Serialise the migrating section across processes and
-	// look again once it is ours: whoever lost the race finds it done.
-	unlock, err := secfile.Lock(s.path + ".migrate.lock")
-	if err != nil {
-		return fmt.Errorf("store: lock migrations: %w", err)
-	}
-	defer unlock()
-	if applied, err = appliedMigrations(ctx, conn); err != nil {
-		return err
-	}
-	for _, m := range ms {
-		if applied[m.version] {
-			continue
-		}
-		if _, err := conn.ExecContext(ctx, m.sql); err != nil {
-			// A script that opened its own transaction (0002) may have
-			// left it open on failure; close it so the connection is clean.
-			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
-			return fmt.Errorf("store: migration %s: %w", m.name, err)
-		}
-		if _, err := conn.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
-			m.version, audit.PyISOTime(s.now())); err != nil {
-			return fmt.Errorf("store: record migration %s: %w", m.name, err)
-		}
-	}
-	return nil
-}
-
 // connectRetryBusy opens the first connection. Its journal_mode(WAL) pragma
 // switches a brand-new database file into WAL mode, which fails at once with
 // SQLITE_BUSY (the busy handler is not consulted) while another process is
@@ -279,38 +232,6 @@ func connectRetryBusy(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
 func isBusy(err error) bool {
 	m := err.Error()
 	return strings.Contains(m, "SQLITE_BUSY") || strings.Contains(m, "database is locked")
-}
-
-func appliedMigrations(ctx context.Context, conn *sql.Conn) (map[int]bool, error) {
-	applied := map[int]bool{}
-	rows, err := conn.QueryContext(ctx, "SELECT version FROM schema_migrations")
-	if err != nil {
-		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
-	}
-	for rows.Next() {
-		var v int
-		if err := rows.Scan(&v); err != nil {
-			_ = rows.Close()
-			return nil, fmt.Errorf("store: read schema_migrations: %w", err)
-		}
-		applied[v] = true
-	}
-	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
-	}
-	return applied, nil
-}
-
-func anyPending(ms []migration, applied map[int]bool) bool {
-	for _, m := range ms {
-		if !applied[m.version] {
-			return true
-		}
-	}
-	return false
 }
 
 // writeTx runs fn in a BEGIN IMMEDIATE transaction under the process write
