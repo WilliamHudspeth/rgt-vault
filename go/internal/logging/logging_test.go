@@ -58,6 +58,32 @@ func TestParseLevel(t *testing.T) {
 	}
 }
 
+// testClock is the clock of every test that looks for a short digit string (a
+// PIN, a TOTP code) in the JSON output: a real timestamp has nine random
+// nanosecond digits, which contain "0451" or "123456" by chance about once in
+// 800 runs (RGT-512: a redaction test that failed on CI with the line fully
+// redacted). The fixed time has none of the needles (see TestTestClockHasNoNeedles).
+func testClock() Option {
+	return WithClock(func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) })
+}
+
+// digitNeedles are the short digit strings the redaction tests search for.
+var digitNeedles = []string{"0451", "7391", "123456", "482910", "654321", "135790"}
+
+func TestTestClockHasNoNeedles(t *testing.T) {
+	var buf bytes.Buffer
+	l, err := New(WithWriter(&buf), testClock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Info("x")
+	for _, n := range digitNeedles {
+		if strings.Contains(buf.String(), n) {
+			t.Errorf("the fixed test timestamp contains %q: %s", n, buf.String())
+		}
+	}
+}
+
 func TestJSONStructureLevelsAndUTCTimestamp(t *testing.T) {
 	var buf bytes.Buffer
 	fixedLocal := time.FixedZone("EST-5", -5*3600)
@@ -233,6 +259,7 @@ func TestRedactionAcrossTypesAndNesting(t *testing.T) {
 
 	var buf bytes.Buffer
 	logger, err := New(
+		testClock(),
 		WithWriter(&buf),
 		WithLevelString("debug"),
 		WithExtraSensitiveKeys("custom_cred"),
@@ -381,7 +408,7 @@ func TestReviewerLeakProbesAndEdgeCases(t *testing.T) {
 		// Conditional string keys: "pin" (string redacted, int kept) and "safe" keys
 		// carrying real tokens/keys in their values (#4).
 		var buf bytes.Buffer
-		l, _ := New(WithWriter(&buf))
+		l, _ := New(WithWriter(&buf), testClock())
 		l.Info("safe-key-value-scan",
 			slog.String("pin", "0451"),
 			slog.Int("pin_num", 4),
@@ -426,7 +453,7 @@ func TestReviewerLeakProbesAndEdgeCases(t *testing.T) {
 
 	t.Run("inline_token_kv_and_bare_43_44_char_tokens", func(t *testing.T) {
 		var buf bytes.Buffer
-		l, _ := New(WithWriter(&buf))
+		l, _ := New(WithWriter(&buf), testClock())
 		errText := fmt.Errorf("bad token %s or %s", bareTok43, bareTok44)
 		l.Error("auth probe ?token="+bareTok43+"&session_token=sess_secret_999 authorization=raw_auth_999 token: inline_tok_999",
 			slog.Any("err", errText),
@@ -451,7 +478,7 @@ func TestReviewerLeakProbesAndEdgeCases(t *testing.T) {
 		// Mutant check (#5, #14): neither Digest, X-Api-Key, nor multi-cookie values
 		// match Bearer/Basic/reKnownTokens; only reAuthHeader catches them.
 		var buf bytes.Buffer
-		l, _ := New(WithWriter(&buf))
+		l, _ := New(WithWriter(&buf), testClock())
 		l.Warn("headers\nCookie: a=1; sid=COOKIE_SID_SECRET_77; theme=dark\nAuthorization: Digest username=\"op\", response=\"DIGEST_RESP_88\"\nX-Api-Key: XAPI_RAW_99")
 		out := buf.String()
 		for _, bad := range []string{"COOKIE_SID_SECRET_77", "theme=dark", "DIGEST_RESP_88", "XAPI_RAW_99"} {
@@ -463,7 +490,7 @@ func TestReviewerLeakProbesAndEdgeCases(t *testing.T) {
 
 	t.Run("basic_prose_preserved_nbsp_bearer_and_complex_url_passwords", func(t *testing.T) {
 		var buf bytes.Buffer
-		l, _ := New(WithWriter(&buf))
+		l, _ := New(WithWriter(&buf), testClock())
 		l.Info("loaded basic configuration and Basic configuration",
 			slog.String("auth1", "Basic "+basicUserPass),
 			slog.String("auth2", "Bearer\u00a0NBSP_SECRET_TOK"),
@@ -485,7 +512,7 @@ func TestReviewerLeakProbesAndEdgeCases(t *testing.T) {
 
 	t.Run("panicking_logvaluer_and_typed_nil_error_never_panic", func(t *testing.T) {
 		var buf bytes.Buffer
-		l, _ := New(WithWriter(&buf))
+		l, _ := New(WithWriter(&buf), testClock())
 		var nilTypedErr error = (*typedNilError)(nil)
 		var nilValuer slog.LogValuer = (*panickingValuer)(nil)
 
@@ -518,7 +545,7 @@ func TestReviewerLeakProbesAndEdgeCases(t *testing.T) {
 		}
 
 		var buf bytes.Buffer
-		l, _ := New(WithWriter(&buf))
+		l, _ := New(WithWriter(&buf), testClock())
 		start := time.Now()
 		l.Info(" cyclic-breadth-dos", slog.Any("graph", m))
 		elapsed := time.Since(start)
@@ -624,7 +651,7 @@ func TestHostileInputsNoSecretAndInjectionEncoded(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			logger, err := New(WithWriter(&buf), WithLevelString("debug"))
+			logger, err := New(WithWriter(&buf), WithLevelString("debug"), testClock())
 			if err != nil {
 				t.Fatal(err)
 			}

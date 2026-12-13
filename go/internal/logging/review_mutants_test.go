@@ -18,7 +18,7 @@ const testTok43 = "Zq3vK9xT2mLpR7sYw1BnC8dFh5JkA0eGu4iOa6VbXyE" // 43 chars, mix
 func logLine(t *testing.T, opts []Option, msg string, args ...any) string {
 	t.Helper()
 	var buf bytes.Buffer
-	l, err := New(append([]Option{WithWriter(&buf)}, opts...)...)
+	l, err := New(append([]Option{WithWriter(&buf), testClock()}, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
