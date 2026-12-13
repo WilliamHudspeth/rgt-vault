@@ -469,6 +469,9 @@ func TestFailedStagingRemovesItsNewUnderTheLock(t *testing.T) {
 					b.testRewriteRow = func(n int) error {
 						if n == 0 {
 							close(bStaged)
+							// B is slow too: a late remove by A would land
+							// while B's .new is its only wrap.
+							time.Sleep(2 * time.Second)
 						}
 						return nil
 					}
