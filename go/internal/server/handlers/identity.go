@@ -64,6 +64,25 @@ func RoutePath(r *http.Request) string {
 	return r.URL.Path
 }
 
+// StaticPublicRoute reports whether r is one of the fixed policy files that
+// are served without any credential (RGT-513: ONE definition, shared by the
+// auth middleware and AuditHTTP, so the two cannot drift).
+func StaticPublicRoute(r *http.Request) bool {
+	p := RoutePath(r)
+	return r.Method == http.MethodGet && (p == "/crossdomain.xml" || p == "/clientaccesspolicy.xml")
+}
+
+// HealthzRoute reports whether r is GET /healthz (served to anyone; the
+// detail depends on an optional credential).
+func HealthzRoute(r *http.Request) bool {
+	return r.Method == http.MethodGet && RoutePath(r) == "/healthz"
+}
+
+// PublicRoute reports whether r may reach a handler without a principal: the
+// static policy files and /healthz. AuditHTTP fails closed (401) for anything
+// else that arrives without one.
+func PublicRoute(r *http.Request) bool { return StaticPublicRoute(r) || HealthzRoute(r) }
+
 // ClientIP is the request's peer address without the port ("?" if unknown).
 func ClientIP(r *http.Request) string {
 	client, _, err := net.SplitHostPort(r.RemoteAddr)

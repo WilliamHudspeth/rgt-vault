@@ -122,33 +122,6 @@ func TestTightenFileRemovesOtherAccounts(t *testing.T) {
 	}
 }
 
-// Run as SYSTEM, serve keeps SYSTEM and Administrators (so the administrator
-// who ran init keeps access from an elevated prompt); any other account runs
-// with itself and SYSTEM.
-func TestDesiredSDDL(t *testing.T) {
-	system, _ := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
-	admins, _ := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
-	user, _ := windows.StringToSid("S-1-5-21-1-2-3-1001")
-	if got, want := desiredSDDL(system, system, admins), "D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)"; got != want {
-		t.Errorf("as SYSTEM: %s, want %s", got, want)
-	}
-	if got, want := desiredSDDL(user, system, admins), "D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-21-1-2-3-1001)"; got != want {
-		t.Errorf("as a user: %s, want %s", got, want)
-	}
-}
-
-func TestSDDLACEs(t *testing.T) {
-	aces, ok := sddlACEs("O:BAG:SYD:P(A;;FA;;;SY)(A;;FR;;;WD)S:(AU;;FA;;;WD)")
-	if !ok || len(aces) != 2 || aces[1] != "A;;FR;;;WD" {
-		t.Errorf("got %v %v", aces, ok)
-	}
-	for _, bad := range []string{"no dacl", "D:P(A;;FA;;;SY", "D:P)A;;FA;;;SY("} {
-		if _, ok := sddlACEs(bad); ok {
-			t.Errorf("%q accepted", bad)
-		}
-	}
-}
-
 // An explicit but UNPROTECTED DACL naming only trusted accounts is still
 // rewritten: it would pick up inherited entries again.
 func TestTightenFileProtectsAnUnprotectedDACL(t *testing.T) {
@@ -167,44 +140,4 @@ func TestTightenFileProtectsAnUnprotectedDACL(t *testing.T) {
 		t.Fatal(err)
 	}
 	winacltest.AssertOwnerOnly(t, p) // asserts "protected" too
-}
-
-// aclTrusted is the decision, tested on its own so that every leg is pinned:
-// protection, owner, allow-only, no inherited entry, trusted trustees.
-func TestACLTrusted(t *testing.T) {
-	sid := func(s string) *windows.SID {
-		x, err := windows.StringToSid(s)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return x
-	}
-	me, system, admins := sid("S-1-5-21-1-2-3-1001"), sid("S-1-5-18"), sid("S-1-5-32-544")
-	foreign := sid("S-1-5-21-1-2-3-4242")
-	trusted := []*windows.SID{me, system, admins}
-	good := []string{"A;;FA;;;S-1-5-21-1-2-3-1001", "A;;FA;;;SY"}
-	for _, c := range []struct {
-		name      string
-		protected bool
-		owner     *windows.SID
-		aces      []string
-		want      bool
-	}{
-		{"user + SYSTEM", true, me, good, true},
-		{"owned by Administrators", true, admins, good, true},
-		{"not protected", false, me, good, false},
-		{"foreign owner", true, foreign, good, false},
-		{"no owner", true, nil, good, false},
-		{"no ACEs", true, me, nil, false},
-		{"deny of a trusted SID", true, me, append([]string{"D;;FA;;;SY"}, good...), false},
-		{"inherited entry of a trusted SID", true, me, []string{"A;ID;FA;;;SY"}, false},
-		{"foreign trustee (also the owner)", true, foreign, []string{"A;;FA;;;S-1-5-21-1-2-3-4242"}, false},
-		{"foreign trustee, trusted owner", true, me, append([]string{"A;;FR;;;S-1-5-21-1-2-3-4242"}, good...), false},
-		{"unparseable ACE", true, me, []string{"A;;FA"}, false},
-		{"unknown SID", true, me, []string{"A;;FA;;;ZZ"}, false},
-	} {
-		if got := aclTrusted(c.protected, c.owner, c.aces, trusted); got != c.want {
-			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
-		}
-	}
 }

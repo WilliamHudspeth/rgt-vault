@@ -500,8 +500,8 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 //
 // The freeze file's location is checked at start-up (resolveFreezeFile):
 // the directory must exist, and the resolved directory, its ancestors and
-// any symlink on the way must not be writable by other users (Unix; on
-// Windows only reparse points are refused). AllowWritableFreezeDir turns
+// any symlink on the way must not be writable by other users (Unix: owner
+// and mode bits; Windows: reparse points, owner and ACL, RGT-553). AllowWritableFreezeDir turns
 // the second refusal into a warning. The hook watches the resolved path.
 func newHook(o StackOptions) (hooks.Hook, []string, error) {
 	switch o.HookMode {

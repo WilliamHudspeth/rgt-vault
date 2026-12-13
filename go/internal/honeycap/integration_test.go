@@ -248,7 +248,7 @@ func TestHoneyAuditRowShape(t *testing.T) {
 	if row == nil {
 		t.Fatal("no HONEY_CAPABILITY_TRIGGERED row")
 	}
-	want := `{"agent": "mallory", "capability": "Payments.Wire.Unrestricted", "capability_version": 2, "severity": "critical", "source": "capability.execute", "token_presented": true, "payload_keys": 2, "probes_in_window": 1}`
+	want := `{"agent": "mallory", "capability": "Payments.Wire.Unrestricted", "honey_name": "payments.wire.unrestricted", "capability_version": 2, "severity": "critical", "source": "capability.execute", "token_presented": true, "payload_keys": 2, "probes_in_window": 1}`
 	if row.Details.String != want || row.SecretName.Valid {
 		t.Fatalf("details = %s", row.Details.String)
 	}
@@ -418,10 +418,17 @@ func TestHoneyOversizeNameClipped(t *testing.T) {
 	if err == nil {
 		t.Fatal("ran")
 	}
-	// (The ordinary CAPABILITY_DENIED row echoes the requested name as it
-	// always has for any name; only the honey row is new here.)
+	// RGT-520: the ordinary CAPABILITY_DENIED row clips the requested name too,
+	// so 200 KB of padding no longer lands in the audit database twice.
 	found := false
+	denied := 0
 	for _, r := range e.rows(t) {
+		if r.Action == "CAPABILITY_DENIED" {
+			denied++
+			if len(r.Details.String) > 1024 || !strings.Contains(r.Details.String, "(+199886 bytes)") {
+				t.Fatalf("CAPABILITY_DENIED row %d bytes: %.300s", len(r.Details.String), r.Details.String)
+			}
+		}
 		if r.Action != honeycap.Event {
 			continue
 		}
@@ -430,8 +437,8 @@ func TestHoneyOversizeNameClipped(t *testing.T) {
 			t.Fatalf("honey row %d bytes: %.300s", len(r.Details.String), r.Details.String)
 		}
 	}
-	if !found {
-		t.Fatal("no honey row")
+	if !found || denied == 0 {
+		t.Fatalf("honey row found=%v, CAPABILITY_DENIED rows=%d", found, denied)
 	}
 	ev := e.notes.all()
 	if len(ev) != 1 || len(ev[0].Detail) > 512 || !strings.Contains(ev[0].Detail, "(+199886 bytes)") {
@@ -618,3 +625,79 @@ func TestStackRejectsBadHoneyConfig(t *testing.T) {
 }
 
 var _ = sql.NullString{}
+
+// RGT-520: a name padded with spaces is clipped in the row, so the row also
+// names the configured trap that fired (honey_name), in the audit row and in
+// the alert.
+func TestHoneyRowAndAlertNameTheMatchedTrap(t *testing.T) {
+	e := openVault(t, true)
+	name := strings.Repeat(" ", 200_000) + "AWS.Admin.Full"
+	if _, err := e.v.ExecuteCapability(context.Background(), vault.CapabilityRequest{Capability: name, Agent: "mallory", Token: "x.y"}); err == nil {
+		t.Fatal("ran")
+	}
+	for _, r := range e.rows(t) {
+		if r.Action == honeycap.Event {
+			if !strings.Contains(r.Details.String, `"honey_name": "aws.admin.full"`) {
+				t.Fatalf("row does not name the trap: %.300s", r.Details.String)
+			}
+			if ev := e.notes.all(); len(ev) != 1 || !strings.Contains(ev[0].Detail, `(trap "aws.admin.full")`) {
+				t.Fatalf("alert does not name the trap: %v", ev)
+			}
+			return
+		}
+	}
+	t.Fatal("no honey row")
+}
+
+// RGT-520: an agent that flooded one trap still gets a row, and an alert, for
+// the first probe of another trap (the audit budget is per agent, the
+// guarantee is per (agent, name)).
+func TestHoneyFirstProbeOfEachTrapIsRecorded(t *testing.T) {
+	e := openVault(t, true)
+	probe := func(name string) {
+		_, _ = e.v.ExecuteCapability(context.Background(), vault.CapabilityRequest{Capability: name, Agent: "mallory", Token: "x.y"})
+	}
+	for i := 0; i < 100; i++ { // past the budget of 32
+		probe("aws.admin.full")
+	}
+	probe("iam.root.assume")
+	var other int
+	for _, r := range e.rows(t) {
+		if r.Action == honeycap.Event && strings.Contains(r.Details.String, `"honey_name": "iam.root.assume"`) {
+			other++
+		}
+	}
+	if other != 1 {
+		t.Fatalf("rows for the first probe of the second trap = %d, want 1", other)
+	}
+	if n := e.notes.count(approval.EventHoneyCapability); n != 2 { // one alert per (agent, name)
+		t.Fatalf("alerts = %d, want 2", n)
+	}
+}
+
+// RGT-520: any unregistered name (not only a honey one) is clipped in the
+// CAPABILITY_DENIED row, and the row stays short however long the name.
+func TestDeniedRowClipsAnyLongName(t *testing.T) {
+	for _, honey := range []bool{false, true} {
+		e := openVault(t, honey)
+		name := strings.Repeat("x", 200_000)
+		if _, err := e.v.ExecuteCapability(context.Background(), vault.CapabilityRequest{Capability: name, Agent: "mallory", Token: "x.y"}); err == nil {
+			t.Fatal("ran")
+		}
+		n := 0
+		for _, r := range e.rows(t) {
+			if r.Action == "CAPABILITY_DENIED" {
+				n++
+				if len(r.Details.String) > 1024 || !strings.Contains(r.Details.String, "(+199872 bytes)") {
+					t.Fatalf("honey=%v: row %d bytes: %.300s", honey, len(r.Details.String), r.Details.String)
+				}
+			}
+		}
+		if n == 0 {
+			t.Fatalf("honey=%v: no CAPABILITY_DENIED row", honey)
+		}
+		if ok, err := e.v.VerifyAuditChain(context.Background()); err != nil || !ok {
+			t.Fatalf("audit chain: %v %v", ok, err)
+		}
+	}
+}

@@ -355,23 +355,13 @@ func operatorPath(path string) bool {
 	return path == "/v1/requests" || strings.HasPrefix(path, "/v1/requests/")
 }
 
-func publicRoute(r *http.Request) bool {
-	return r.Method == http.MethodGet &&
-		(r.URL.Path == "/crossdomain.xml" || r.URL.Path == "/clientaccesspolicy.xml")
-}
-
-// healthzRoute reports whether the request is GET /healthz.
-func healthzRoute(r *http.Request) bool {
-	return r.Method == http.MethodGet && handlers.RoutePath(r) == "/healthz"
-}
-
 // authenticate identifies the caller of r.
 func (mw *Middleware) authenticate(r *http.Request) (auth.Principal, error) {
 	header := r.Header.Get("Authorization")
 	if mw.Tokens != nil {
 		return mw.Tokens.Authenticate(header)
 	}
-	if healthzRoute(r) {
+	if handlers.HealthzRoute(r) {
 		return mw.authenticateLegacyHealthz(header)
 	}
 	// Legacy shared token files: the route picks the file, as before H1.
@@ -468,11 +458,11 @@ func (mw *Middleware) serveHealthz(next http.Handler, w http.ResponseWriter, r *
 // caller is stored in the request context (handlers.WithPrincipal).
 func (mw *Middleware) AuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if publicRoute(r) {
+		if handlers.StaticPublicRoute(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if healthzRoute(r) {
+		if handlers.HealthzRoute(r) {
 			mw.serveHealthz(next, w, r)
 			return
 		}

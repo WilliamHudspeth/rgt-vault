@@ -53,3 +53,9 @@ func (a bridgedAction) Run(ctx context.Context, secret []byte, params map[string
 	}
 	return out, nil
 }
+
+// ApprovalDestination returns the validated host:port the action would send
+// the secret to, shown to the operator before approval (RGT-543).
+func (a bridgedAction) ApprovalDestination(params map[string]any) string {
+	return a.reg.ApprovalDestination(a.spec.Name, params)
+}

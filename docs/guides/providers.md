@@ -272,8 +272,13 @@ Secret-file permissions are checked per platform: on Unix a file other users cou
 the files that `init`, `token mint`, `enroll-2fa`, `export --out` and `provider seal dpapi` create get a protected
 ACL for the creating user and SYSTEM, nothing inherited. At start `serve` repairs a looser ACL on the token store
 (and, only with `--legacy-shared-token`, the legacy token files), and `init` does the same for an existing
-operator token; nothing repairs the DPAPI blob, the harness key or the TOTP secret later (RGT-551 tracks checking
-the blob when it is read). The `secfile` reader
+operator token; `vault.db`, its `-wal` and `-shm` files and the log file get the same protected ACL whenever they
+are opened (RGT-550); nothing repairs the harness key or the TOTP secret later. The DPAPI provider reads
+`sealed.bin` through `secfile` (RGT-551) and **refuses a blob whose ACL names any other account**, which can
+refuse an existing install, including one made with the guide's earlier steps (a blob sealed from an elevated prompt
+names its sealer, which the `SYSTEM` task refuses): repair it with `rgt-vault provider repair-acl --system-service FILE`
+(see [windows-service.md](windows-service.md#what-serve-does-with-the-files);
+`RGT_VAULT_INSECURE_KEY_ACL=1` accepts it for diagnosis). The `secfile` reader
 (key files) refuses a file whose ACL names anyone other than the current user, SYSTEM or Administrators. The
 Windows tests that assert this ran on windows-latest in CI and on the lab VM on 2026-11-30.
 

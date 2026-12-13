@@ -90,13 +90,6 @@ func (h *Handlers) capabilityList() []*capabilities.Spec {
 	return reg.List()
 }
 
-// publicRequest reports whether r is one of the unauthenticated routes
-// (the auth middleware lets exactly these through without a principal).
-func publicRequest(r *http.Request) bool {
-	return r.Method == http.MethodGet &&
-		(r.URL.Path == "/healthz" || r.URL.Path == "/crossdomain.xml" || r.URL.Path == "/clientaccesspolicy.xml")
-}
-
 // requireScope is the handler's own authorization check, behind the auth
 // middleware's route table (defence in depth, RGT-345): no authenticated
 // principal is 401, a principal without ALL the scopes is 403 (and audited),
@@ -136,7 +129,7 @@ func (h *Handlers) AuditHTTP(next http.Handler) http.Handler {
 			// Only the public routes have no caller. Anything else reaching
 			// here without one means the auth middleware did not run: fail
 			// closed rather than serve it unaudited.
-			if publicRequest(r) {
+			if PublicRoute(r) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -766,6 +759,9 @@ func (h *Handlers) UseSecret(w http.ResponseWriter, r *http.Request) {
 	var result map[string]any
 	err = h.Vault.Lease(r.Context(), vault.LeaseRequest{
 		Name: name, Namespace: namespace, Agent: agent, Purpose: deref(req.Purpose, ""),
+		// RGT-543: what the operator is shown before approving, computed from
+		// the validated URL; nothing the agent typed beyond that.
+		UseAction: *req.Action, Destination: h.Actions.ApprovalDestination(*req.Action, req.Params),
 	}, func(secret []byte) error {
 		var aerr error
 		// RGT-523: the destination check needs to know which secret this
@@ -945,7 +941,7 @@ func (h *Handlers) Audit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	capFilter, filtered := r.URL.Query()["capability"]
-	fetch := limit
+	fetch, window := limit, 0
 	if filtered {
 		if e := freeText("capability", capFilter[0]); e != nil {
 			writeError(w, r, e)
@@ -953,15 +949,23 @@ func (h *Handlers) Audit(w http.ResponseWriter, r *http.Request) {
 		}
 		// Filter over the newest MaxAuditScan rows, never the whole log:
 		// the read is bounded however long the history is.
-		fetch = MaxAuditScan
+		window = MaxAuditScan
 		if h.AuditScanLimit > 0 {
-			fetch = h.AuditScanLimit
+			window = h.AuditScanLimit
 		}
+		// One row more than the window: its existence, not the window being
+		// full, is what says that older rows were left unexamined (RGT-513:
+		// a log that holds exactly `window` rows is fully scanned).
+		fetch = window + 1
 	}
 	rows, err := h.Vault.AuditLog(r.Context(), fetch)
 	if err != nil {
 		writeError(w, r, err)
 		return
+	}
+	more := false
+	if filtered && len(rows) > window {
+		rows, more = rows[:window], true
 	}
 	// No pre-allocation sized by the request: limit is bounded above, but
 	// the slice only ever grows to the rows actually returned.
@@ -983,7 +987,7 @@ func (h *Handlers) Audit(w http.ResponseWriter, r *http.Request) {
 	// empty answer is never mistaken for "no such event" (RGT-376). The
 	// fields are additive; Python's {"entries"} shape is unchanged
 	// otherwise.
-	if filtered && len(rows) >= fetch && len(entries) < limit {
+	if more && len(entries) < limit {
 		out["truncated"] = true
 		out["scanned"] = len(rows)
 	}
@@ -1089,6 +1093,15 @@ func (h *Handlers) ListRequests(w http.ResponseWriter, r *http.Request) {
 			"require_2fa": p.Require2FA,
 			// Python: time.time() float seconds.
 			"created_at": float64(p.CreatedAt.UnixNano()) / 1e9,
+		}
+		// RGT-543: for a request made through an action, the action's name
+		// and the validated host:port the secret will be sent to. Absent for
+		// a plain lease, set, rotate and revoke (the action alone is shown).
+		if p.UseAction != "" {
+			entry["use_action"] = p.UseAction
+		}
+		if p.Destination != "" {
+			entry["destination"] = p.Destination
 		}
 		// For the operator only (this route is operator-scoped): the entry
 		// names a honeytoken. The agent's answers and the queue shape are

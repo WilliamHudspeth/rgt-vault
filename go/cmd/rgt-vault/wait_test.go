@@ -203,7 +203,8 @@ func TestRequestsLatest(t *testing.T) {
 		code, out, stderr = s.operator(t, "", "requests", "approve", "--latest")
 		if code != 1 || out != "" || !strings.Contains(stderr, "not confirmed") ||
 			!strings.Contains(stderr, "agent:        bot") || !strings.Contains(stderr, "prod/k") || !strings.Contains(stderr, "waiting:") ||
-			!strings.Contains(stderr, "destination:") || !strings.Contains(stderr, id) {
+			// RGT-543: echo sends nothing, so the prompt names the action it runs and shows no destination.
+			!strings.Contains(stderr, "runs:         echo") || strings.Contains(stderr, "destination:") || !strings.Contains(stderr, id) {
 			t.Fatalf("answer %q: exit %d out %q err %q", ans, code, out, stderr)
 		}
 	}

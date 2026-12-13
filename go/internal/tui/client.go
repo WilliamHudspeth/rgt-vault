@@ -297,6 +297,11 @@ type PendingRequest struct {
 	Action     string  `json:"action"`
 	Require2FA bool    `json:"require_2fa"`
 	CreatedAt  float64 `json:"created_at"`
+	// UseAction and Destination (RGT-543): the action the secret is used
+	// with and the validated host:port it will be sent to, set by the server
+	// for a request made through an action; empty otherwise.
+	UseAction   string `json:"use_action,omitempty"`
+	Destination string `json:"destination,omitempty"`
 	// Decoy: the secret is a honeytoken (shown to the operator only).
 	Decoy bool `json:"decoy,omitempty"`
 	// DecoyUnknown: the server could not check (shown as DECOY?).

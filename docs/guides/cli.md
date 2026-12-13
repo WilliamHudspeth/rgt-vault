@@ -321,7 +321,7 @@ reaches the CLI. The built-in actions are `http_get_with_auth`, `http_post_with_
 ## `requests`: the approval queue
 
 ```bash
-rgt-vault requests list                    # id, agent, namespace/secret, action, purpose, 2fa, created
+rgt-vault requests list                    # id, agent, namespace/secret, action, purpose, 2fa, created[, action -> host:port]
 rgt-vault requests approve REQUEST_ID      # asks for the TOTP code when the secret needs one
 rgt-vault requests deny REQUEST_ID --reason "not during the freeze"
 rgt-vault requests approve --latest        # terminal only: shows the one pending request, asks y/N; refuses unless exactly one is pending
@@ -330,6 +330,32 @@ rgt-vault requests approve --latest        # terminal only: shows the one pendin
 These commands need an operator token (`--token`, `$RGT_VAULT_TOKEN`, `$RGT_VAULT_TOKEN_FILE`, or the
 `operator.token` that `init` wrote), like `audit`. They send no operator name: the server takes the approver
 from the token.
+
+**What the operator sees (RGT-543).** For a request made through an HTTP action (`http_get_with_auth`,
+`http_post_with_auth`, `openai_chat`; by `use` or `secrets.use`) the prompt, the list and the TUI show the action
+and the destination the server validated from the URL the agent asked for: host and port only, never the path,
+query or body. `requests approve --latest` prints, for example:
+
+```text
+Request 6f0c...
+  agent:        coder
+  secret:       github/GITHUB_TOKEN
+  action:       read
+  runs:         http_get_with_auth
+  destination:  api.github.com:443 (host and port only; the path and query are not shown)
+  purpose:      list repos
+  2FA:          no
+  waiting:      2s
+Approve this request? [y/N]
+```
+
+`destination: <invalid>` means the URL cannot be used (plain `http://` to a non-loopback host, credentials in the URL, the vault's own address, a host the address
+rules refuse): the action will be refused whatever you answer. `destination: <unknown>` is an action that does not say where it sends the secret (none of the built-ins):
+treat it with suspicion. An action that sends nothing (`echo`) shows
+`runs:` only, and a plain `lease`, a `set`, a `rotate` and a `revoke` show the action only. In `requests list` the
+destination is an extra tab-separated column (`http_get_with_auth -> api.github.com:443`) before any `DECOY` marker;
+`GET /v1/requests` carries `use_action` and `destination`. The agent sees none of it, and a decoy secret and a missing
+name give the same entry apart from the operator-only decoy flag.
 
 For a secret stored with `--require-2fa`, `requests approve` asks for the code on the terminal **without
 echo**. When stdin is not a terminal and no code was given, it refuses. For scripts, `--totp-code CODE` is
@@ -502,8 +528,12 @@ rgt-vault status                                       # with an operator token:
   systemd deletes on every restart (and `/run` empties on reboot).
 - The directory must exist. Symlinks in it are resolved once at start-up and the resolved path is watched (and
   logged). On Unix the directory (and any symlink's directory) must not be writable by other users, or `serve`
-  refuses to start (`--allow-writable-freeze-dir` overrides with a warning). On Windows only reparse points are
-  refused: restrict the directory's ACL yourself.
+  refuses to start (`--allow-writable-freeze-dir` overrides with a warning). On Windows the directory and every
+  ancestor must be owned by you, SYSTEM, Administrators or TrustedInstaller and must not be a reparse point, and
+  the directory's ACL must not let any other account add files, delete files, delete or rename it, or change its
+  ACL (an account that only reads, such as `Users:(RX)`, is fine). An inherit-only entry that the freeze file made later
+  would inherit (for example `Users:(OI)(IO)(M)`) and a drive root are refused, and so is an existing freeze file whose own ACL
+  lets another account delete it.
 - The offline commands (`get --offline`, `export`, `import`, `honeytoken`) ignore the freeze: they need the master
   secret and no server. In a gateway cutover the Python backend is not frozen.
 - `GET /healthz` shows the freeze file's path to every audit-scope token.

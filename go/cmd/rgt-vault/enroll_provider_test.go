@@ -344,3 +344,47 @@ func TestServeSubcommandPersists(t *testing.T) {
 		t.Errorf("agent-only audit: %d %q", code, stderr)
 	}
 }
+
+// RGT-551 review: `provider seal dpapi --system-service` and `provider
+// repair-acl` replace the ACL of the blob (the explicit entry for the sealing
+// user is what `icacls /inheritance:r` leaves behind).
+func TestSealDPAPISystemServiceAndRepairACL(t *testing.T) {
+	fakeSeals(t)
+	type call struct {
+		path   string
+		system bool
+	}
+	var calls []call
+	old := repairACL
+	repairACL = func(path string, system bool) error { calls = append(calls, call{path, system}); return nil }
+	t.Cleanup(func() { repairACL = old })
+
+	blob := filepath.Join(t.TempDir(), "sealed.bin")
+	if code, _, stderr := runCLI(t, "", "provider", "seal", "dpapi", "--generate", "--out", blob); code != 0 || len(calls) != 0 {
+		t.Fatalf("plain seal: exit %d %q calls %v", code, stderr, calls)
+	}
+	if code, _, stderr := runCLI(t, "", "provider", "seal", "dpapi", "--generate", "--out", blob, "--force", "--system-service"); code != 0 ||
+		len(calls) != 1 || calls[0] != (call{blob, true}) {
+		t.Fatalf("--system-service: exit %d %q calls %v", code, stderr, calls)
+	}
+	calls = nil
+	if code, out, stderr := runCLI(t, "", "provider", "repair-acl", blob); code != 0 || len(calls) != 1 || calls[0] != (call{blob, false}) ||
+		!strings.Contains(out, blob) {
+		t.Fatalf("repair-acl: exit %d %q %q calls %v", code, out, stderr, calls)
+	}
+	calls = nil
+	if code, _, _ := runCLI(t, "", "provider", "repair-acl", "--system-service", blob); code != 0 || len(calls) != 1 || !calls[0].system {
+		t.Fatalf("repair-acl --system-service: %v", calls)
+	}
+	repairACL = func(string, bool) error { return errors.New("takeown it") }
+	if code, _, stderr := runCLI(t, "", "provider", "repair-acl", blob); code != 1 || !strings.Contains(stderr, "takeown it") {
+		t.Errorf("a failure must be reported: exit %d %q", code, stderr)
+	}
+	if code, _, stderr := runCLI(t, "", "provider", "seal", "dpapi", "--generate", "--out", blob, "--force", "--system-service"); code != 1 ||
+		!strings.Contains(stderr, "SYSTEM and Administrators failed") {
+		t.Errorf("seal must say the ACL step failed: exit %d %q", code, stderr)
+	}
+	if code, _, _ := runCLI(t, "", "provider", "repair-acl"); code == 0 {
+		t.Error("repair-acl without a file succeeded")
+	}
+}

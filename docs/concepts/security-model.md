@@ -54,8 +54,14 @@ Checks at start-up:
   owned by the server's user or root and not writable by group or others (a root-owned sticky ancestor such as
   `/tmp` is accepted). Otherwise `serve` refuses to start, because whoever can write there can delete or redirect
   the file and lift the freeze. `--allow-writable-freeze-dir` accepts it with a warning.
-* **Windows:** only the existence check and a refusal of reparse points (symlinks, junctions) apply; the directory's
-  ACL is **not** checked. Restrict it yourself so that only you, SYSTEM and Administrators can write to it.
+* **Windows (RGT-553):** the resolved directory and every ancestor must not be a reparse point (symlink,
+  junction) and must be owned by the server's user, SYSTEM, Administrators or TrustedInstaller; the directory's ACL
+  must not let any other account add files, delete files, delete or rename the directory, or change its ACL or
+  owner, and no ancestor's ACL may let another account delete, rename or re-permission it (read access is fine).
+  An entry that only applies to what is made in the directory later (inherit-only, object-inherit) counts when it
+  grants delete, change-permissions or ownership, because the freeze file made later inherits it; a conditional
+  allow entry counts as an allow entry; a drive root is refused; an existing freeze file's own ACL is checked; a `subst` or mapped drive is resolved to its real directory first (the server watches that path).
+  Otherwise `serve` refuses to start; `--allow-writable-freeze-dir` accepts it with a warning. Make the directory with `icacls <dir> /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"`.
 
 An agent running as the same Unix user as `serve` can still send `SIGUSR2` (which never lifts the file's freeze) or
 delete the file: run agents as a different user.
@@ -113,6 +119,12 @@ in the operator's queue like any other name, so the wait cannot tell it apart; t
 when the lookup itself failed, never listed as an ordinary name). After approval a
 decoy `set` is refused (it stores nothing), a decoy `revoke` is a no-op, and a decoy lease or `use` is "not found".
 Only an operation the policy would deny is refused without waiting, as for any name.
+
+What the approval request shows (RGT-543): for an HTTP action, the action name and the destination `host:port`, computed by
+the server from the URL the agent asked for with the same validation the action runs (so a URL the action would refuse is
+shown as `<invalid>`), never the path, query or body. The fields are filtered again by the broker (a plain action name and
+a plain host:port, else `<invalid>`) so that no agent-chosen text reaches the operator's terminal. They are shown for a
+decoy name exactly as for a missing one.
 
 A touch of a decoy writes the `HONEYTOKEN_TRIGGERED` audit row **and** raises a security event of the same name
 (the `security event HONEYTOKEN_TRIGGERED` line in the serve log, and `--security-webhook`), at most one per agent
