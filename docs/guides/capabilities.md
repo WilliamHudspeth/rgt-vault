@@ -38,7 +38,9 @@ Both versions share one replay cache (a token id is a hash of the signed payload
 
 ## Keys and rotation
 
-- Make a pair with `rgt-vault captoken keygen`, keep the private key on the issuer (0600), and give the
+- Make a pair with `rgt-vault captoken keygen`, keep the private key on the issuer (0600; on Windows every
+  allow entry of its ACL must name only you, SYSTEM or Administrators: `keygen` writes you and SYSTEM, and
+  `mint --key` refuses any other account), and give the
   public key to every server.
 - The key id is `hex(sha256(public key))[:16]`, printed by `keygen` and in the server's start-up log
   (`Capability tokens: v3 (Ed25519, key ids ...)`).
@@ -46,11 +48,17 @@ Both versions share one replay cache (a token id is a hash of the signed payload
   new private key, then remove the old public key once its last token has expired (at most the issuer's
   `--ttl`).
 - A public key file must not be writable by group or others (whoever can replace it can mint accepted
-  tokens) and must be a PEM `PUBLIC KEY`; raw bytes are refused.
+  tokens), must be a PEM `PUBLIC KEY` (raw bytes are refused), and no folder it is reached through may be
+  writable by group or others: the folder of the file, the folder of every symlink on the way (a link, a
+  directory link in the middle of the path, each hop of a chain) and their ancestors, since whoever can write
+  there can swap the file or re-point the link. World-readable is fine. A root-owned sticky folder (the root of
+  a Kubernetes/Docker secret mount) is accepted for links and files owned by root or you. An empty path in `--harness-pubkey-file` or
+  `RGT_VAULT_HARNESS_PUBKEY_FILE` is refused at start-up.
 
 ## The 2FA hook
 
 `hooks.TwoFactorHook` verifies only v1 and v2 HMAC tokens. A v3 token presented to it is refused with
 `v3 (Ed25519) capability tokens are not supported by the 2FA hook; the vault verifies them (serve
---harness-pubkey-file)`. Use the vault's verifier for v3 tokens; do not run the hook and the vault's replay
-guard on the same tokens (each would see the other's use as a replay).
+--harness-pubkey-file)`. Use the vault's verifier for v3 tokens. The hook and the vault's replay guard keep
+separate caches (neither sees the other's use as a replay), so a v2 token that passes both is accepted once
+by each and refused on a second use by each; the hook's cache never protects the vault's path.

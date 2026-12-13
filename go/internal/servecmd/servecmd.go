@@ -359,19 +359,33 @@ func (c config) approvalActive() bool { return c.requireApproval || len(c.gatedO
 
 // pubKeyFiles resolves --harness-pubkey-file: the flag values if any were
 // given, else the environment variable split on the OS path-list separator
-// (":" on Unix, ";" on Windows). Empty entries are dropped.
-func pubKeyFiles(flagVals []string, env string) []string {
-	src := flagVals
-	if len(src) == 0 && env != "" {
-		src = filepath.SplitList(env)
-	}
-	var out []string
-	for _, p := range src {
-		if p != "" {
-			out = append(out, p)
+// (":" on Unix, ";" on Windows). An empty path is an error, not something to
+// skip (RGT-546): `--harness-pubkey-file ""` or RGT_VAULT_HARNESS_PUBKEY_FILE=":"
+// would otherwise start a server that silently trusts fewer issuers (or none)
+// than the operator meant to configure. The variable is checked even when
+// flags win over it, so a stray separator in it is never silently ignored.
+func pubKeyFiles(flagVals []string, env string) ([]string, error) {
+	var envVals []string
+	if env != "" {
+		envVals = filepath.SplitList(env)
+		for i, p := range envVals {
+			if p == "" {
+				return nil, fmt.Errorf("RGT_VAULT_HARNESS_PUBKEY_FILE: path %d is empty (a stray separator, or an unset variable in the value?)", i+1)
+			}
 		}
 	}
-	return out
+	src, from := flagVals, "--harness-pubkey-file"
+	if len(src) == 0 {
+		src = envVals
+	}
+	var out []string
+	for i, p := range src {
+		if p == "" {
+			return nil, fmt.Errorf("%s: path %d is empty (a stray separator, or an unset variable in the value?)", from, i+1)
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -389,6 +403,10 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 		return config{}, fmt.Errorf("invalid --approval-timeout %s (must be above 0 and at most %s)", f.ApprovalTimeout, MaxApprovalTimeout)
 	}
 	res, err := vf.Resolve(getenv)
+	if err != nil {
+		return config{}, err
+	}
+	pubKeys, err := pubKeyFiles(f.HarnessPubKeyFiles, getenv("RGT_VAULT_HARNESS_PUBKEY_FILE"))
 	if err != nil {
 		return config{}, err
 	}
@@ -415,7 +433,7 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 		totpSecretFile:      firstNonEmpty(f.TOTPSecretFile, getenv("RGT_VAULT_TOTP_SECRET_FILE")),
 		approvalTimeout:     f.ApprovalTimeout,
 		harnessKeyFile:      firstNonEmpty(f.HarnessKeyFile, getenv("RGT_VAULT_HARNESS_KEY_FILE")),
-		harnessPubKeyFiles:  pubKeyFiles(f.HarnessPubKeyFiles, getenv("RGT_VAULT_HARNESS_PUBKEY_FILE")),
+		harnessPubKeyFiles:  pubKeys,
 		allowPrivateNetwork: f.AllowPrivateNetwork,
 	}
 	if _, err := logging.ParseLevel(cfg.logLevel); err != nil {

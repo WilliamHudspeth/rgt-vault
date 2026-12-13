@@ -24,6 +24,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/honeycap"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers/providerstest"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
@@ -503,9 +504,12 @@ type httpEnv struct {
 func openHTTP(t *testing.T) *httpEnv {
 	t.Helper()
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil { // the harness key's folder check (umask 002)
+		t.Fatal(err)
+	}
 	write := func(name, content string) string {
 		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		if err := secfile.ReplaceSecret(p, []byte(content)); err != nil { // owner-only on every OS
 			t.Fatal(err)
 		}
 		return p

@@ -22,12 +22,12 @@ func openChecked(path string, opts Options) (*os.File, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	resolved, err := filepath.EvalSymlinks(abs)
+	resolved, err := ResolveLinks(abs) // every link's own folder is checked, not just the target's
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, 0, fmt.Errorf("%s: %w", path, fs.ErrNotExist)
 		}
-		return nil, 0, fmt.Errorf("resolve %s: %w", path, err)
+		return nil, 0, err
 	}
 	if err := checkDirChain(filepath.Dir(resolved)); err != nil {
 		return nil, 0, err
@@ -146,9 +146,15 @@ func checkFileInfo(path string, fi fs.FileInfo) error {
 
 // checkDirChain checks dir (the key's own directory, already resolved) and
 // every ancestor up to the root.
-func checkDirChain(dir string) error {
+func checkDirChain(dir string) error { return checkChain(dir, true) }
+
+// checkAncestorChain checks dir and every ancestor up to the root with dir
+// itself judged as an ANCESTOR of a key (a root-owned sticky folder such as
+// /tmp is accepted), not as the key's own directory.
+func checkAncestorChain(dir string) error { return checkChain(dir, false) }
+
+func checkChain(dir string, own bool) error {
 	euid := geteuid()
-	own := true
 	for {
 		fi, err := os.Lstat(dir)
 		if err != nil {
@@ -165,19 +171,40 @@ func checkDirChain(dir string) error {
 	}
 }
 
+// dirRefusal is a refused directory: what is wrong (Reason) and, separately,
+// what the owner of the key should do about it (Fix). Its text is
+// "insecure secret file: <Reason><sep><Fix>". Callers that judge the same
+// directory in another role (checkNewDirParent) build their own message from
+// Reason and never parse the text.
+type dirRefusal struct {
+	Reason string // e.g. "directory /x is world-writable (mode 0777)"
+	Fix    string // e.g. "run chmod 700 /x"; empty when there is none
+	sep    string // joins Reason and Fix in Error ("; " or ": ")
+}
+
+func (e *dirRefusal) Error() string {
+	if e.Fix == "" {
+		return ErrInsecure.Error() + ": " + e.Reason
+	}
+	return ErrInsecure.Error() + ": " + e.Reason + e.sep + e.Fix
+}
+
+func (e *dirRefusal) Unwrap() error { return ErrInsecure }
+
 // checkDirInfo applies the directory rules. own is true for the key's own
 // directory, which may never be a writable sticky directory.
 func checkDirInfo(dir string, fi fs.FileInfo, euid int, own bool) error {
 	if !fi.IsDir() {
-		return insecure("%s is not a directory", dir)
+		return &dirRefusal{Reason: fmt.Sprintf("%s is not a directory", dir)}
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
-		return insecure("directory %s: cannot read its owner", dir)
+		return &dirRefusal{Reason: fmt.Sprintf("directory %s: cannot read its owner", dir)}
 	}
 	if int(st.Uid) != euid && st.Uid != 0 {
-		return insecure("directory %s is owned by uid %d, not by you (uid %d) or root; move the key elsewhere or run chown %d %s",
-			dir, st.Uid, euid, euid, dir)
+		return &dirRefusal{
+			Reason: fmt.Sprintf("directory %s is owned by uid %d, not by you (uid %d) or root", dir, st.Uid, euid),
+			Fix:    fmt.Sprintf("move the key elsewhere or run chown %d %s", euid, dir), sep: "; "}
 	}
 	perm := fi.Mode().Perm()
 	if perm&0o022 == 0 {
@@ -191,9 +218,11 @@ func checkDirInfo(dir string, fi fs.FileInfo, euid int, own bool) error {
 		what = "world-writable"
 	}
 	if own {
-		return insecure("directory %s is %s (mode %04o): run chmod 700 %s", dir, what, perm, dir)
+		return &dirRefusal{Reason: fmt.Sprintf("directory %s is %s (mode %04o)", dir, what, perm),
+			Fix: "run chmod 700 " + dir, sep: ": "}
 	}
-	return insecure("directory %s (an ancestor of the key) is %s (mode %04o): run chmod go-w %s", dir, what, perm, dir)
+	return &dirRefusal{Reason: fmt.Sprintf("directory %s (an ancestor of the key) is %s (mode %04o)", dir, what, perm),
+		Fix: "run chmod go-w " + dir, sep: ": "}
 }
 
 // createExclusive creates path 0600 with O_EXCL|O_NOFOLLOW and writes data.

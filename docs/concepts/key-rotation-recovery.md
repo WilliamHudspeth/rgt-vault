@@ -92,11 +92,14 @@ silent corruption of a forgotten second process into a refusal.
 ## Orphan temp files
 
 The file provider writes the new key and the `<key>.prev` owner record through
-a temp file (`.<key>.tmp-<hex>`, `.<key>.prev.vault-id.tmp-<hex>`); a process
-killed in between leaves it behind, and the first is a complete copy of a
-master key. Every open removes such files under `<key>.lock`, only when the
-lock is free (a live rotation owns its temp files), and only regular files
-owned by the current user and last modified before the lock was acquired.
+a temp file (`.<key>.tmp-<16 hex>`, `.<key>.prev.vault-id.tmp-<16 hex>`); a
+process killed in between leaves it behind, and the first is a complete copy of
+a master key. Every open removes such files under `<key>.lock`
+(`cleanStaleFiles`, RGT-545/546), only when the lock is free (a live rotation
+or `seal --force` owns its temp files), only regular files, and only names
+that are exactly that shape (a sibling key's temp file is never touched).
+`provider seal file --force` takes `<key>.lock` also when the key does not
+exist yet and then creates the key exclusively.
 
 ## Tested how
 

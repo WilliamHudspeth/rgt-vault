@@ -332,9 +332,6 @@ func (v *Vault) load(ctx context.Context) error {
 			}
 		}
 	}
-	if c, ok := v.provider.(OrphanCleaner); ok {
-		c.CleanOrphans() // RGT-562: temp files a killed rotation left beside the key
-	}
 	master, err := v.provider.GetMasterSecret()
 	if err != nil {
 		return err
