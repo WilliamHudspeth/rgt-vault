@@ -336,8 +336,8 @@ func TestStaleRotationRefusalStopsTheHandle(t *testing.T) {
 			if err := op.run(a); !errors.Is(err, ErrStaleHandle) {
 				t.Fatal(err)
 			}
-			if err := a.SetSecret(context.Background(), SetSecretRequest{Name: "x", Namespace: "ns", Agent: SystemAgent, Value: []byte("v")}); !errors.Is(err, ErrInconsistent) {
-				t.Fatalf("a refused stale handle still writes: %v", err)
+			if _, err := get(t, a, "ns", "absent", 0); !errors.Is(err, ErrInconsistent) {
+				t.Fatalf("a refused stale handle still serves: %v", err)
 			}
 		})
 	}
