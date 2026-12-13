@@ -106,6 +106,18 @@ func (v *Vault) setSecret(ctx context.Context, req SetSecretRequest) (needRotate
 	if err := v.hookConsult(ctx, OpWrite, req.Agent, req.Namespace, req.Purpose, &name); err != nil {
 		return false, err
 	}
+	// RGT-548: a write under a decoy's name is a probe of the decoy: it
+	// trips the wire, like a read, before the policy is consulted, and is
+	// refused (a secret must never be stored under a honeytoken name).
+	if err := v.withR(func() error {
+		purpose := req.Purpose
+		if purpose == "" {
+			purpose = "write"
+		}
+		return v.checkHoneytoken(ctx, req.Namespace, name, req.Agent, purpose)
+	}); err != nil {
+		return false, err
+	}
 	d := v.engine.Evaluate(req.Agent, req.Namespace, req.Purpose, "write")
 	if !d.Allowed {
 		if err := v.withR(func() error {
@@ -114,7 +126,7 @@ func (v *Vault) setSecret(ctx context.Context, req SetSecretRequest) (needRotate
 		}); err != nil {
 			return false, err
 		}
-		return false, deniedErr("Agent '%s' denied write access to '%s' (%s/%s)", req.Agent, name, req.Namespace, req.Purpose)
+		return false, WriteDenied(req.Agent, name, req.Namespace, req.Purpose)
 	}
 
 	// Encrypt and store under one shared-lock hold, so the row is written
@@ -249,7 +261,7 @@ func (v *Vault) unseal(ctx context.Context, req LeaseRequest) ([]byte, error) {
 				fmt.Sprintf("Action: read, Agent: %s, Namespace: %s, Reason: %s", agent, ns, d.Reason)); err != nil {
 				return err
 			}
-			return deniedErr("Agent '%s' denied read access to '%s' (%s/%s)", agent, name, ns, req.Purpose)
+			return ReadDenied(agent, name, ns, req.Purpose)
 		}
 		var err error
 		require2FA, err = v.require2FA(ctx, ns, name, req.Version)
@@ -420,13 +432,18 @@ func (v *Vault) RevokeSecret(ctx context.Context, namespace, name, agent string)
 		return err
 	}
 	return v.withR(func() error {
+		// RGT-548: revoking a decoy is a touch of the decoy: trip the wire
+		// (before the policy, like a read) and refuse; nothing is revoked.
+		if err := v.checkHoneytoken(ctx, namespace, name, agent, "revoke"); err != nil {
+			return err
+		}
 		d := v.engine.Evaluate(agent, namespace, "*", "revoke")
 		if !d.Allowed {
 			if err := v.logAudit(ctx, "POLICY_DENIED", store.Name(name),
 				fmt.Sprintf("Action: revoke, Agent: %s, Namespace: %s, Reason: %s", agent, namespace, d.Reason)); err != nil {
 				return err
 			}
-			return deniedErr("Unauthorized to revoke secret.")
+			return RevokeDenied()
 		}
 		return v.store.RevokeSecret(ctx, namespace, name, v.policyHash)
 	})

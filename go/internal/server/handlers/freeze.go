@@ -112,7 +112,7 @@ const maxFrozenBodyPeek = 64 << 10
 // recordFrozenHoneytoken keeps the honeytoken tripwire working during a
 // freeze (review M-3): the vault refuses a frozen request before its own
 // honeytoken check runs, so for the routes that trigger a honeytoken when
-// the vault is not frozen (lease, use, fingerprint) the gate records the
+// the vault is not frozen (lease, use, fingerprint, set, revoke) the gate records the
 // same HONEYTOKEN_TRIGGERED row first and raises a security event. The
 // caller's answer does not change: the same 503 VaultFrozen as any other
 // frozen request.
@@ -120,36 +120,74 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 	if h.Vault == nil {
 		return
 	}
-	rest, ok := strings.CutPrefix(r.URL.Path, "/v1/secrets/")
-	if !ok {
-		return
-	}
-	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
 	p, _ := PrincipalFromContext(r.Context())
 	agent, purpose := p.Agent, ""
-	switch {
-	case r.Method == http.MethodGet && len(parts) == 2:
-		agent, purpose = vault.SystemAgent, "fingerprint"
-	case r.Method == http.MethodPost && len(parts) == 3 && (parts[2] == "use" || parts[2] == "lease"):
+	var ns, name string
+	if r.Method == http.MethodPost && strings.TrimSuffix(r.URL.Path, "/") == "/v1/secrets" {
+		// set (RGT-548): the name is in the body.
 		var body struct {
-			Agent   *string `json:"agent"`
-			Purpose *string `json:"purpose"`
+			Name      *string `json:"name"`
+			Namespace *string `json:"namespace"`
+			Agent     *string `json:"agent"`
+			Purpose   *string `json:"purpose"`
 		}
 		if r.Body != nil {
 			_ = json.NewDecoder(io.LimitReader(r.Body, maxFrozenBodyPeek)).Decode(&body)
 		}
+		if body.Name == nil {
+			return
+		}
+		ns, name = vault.DefaultNamespace, *body.Name
+		if body.Namespace != nil {
+			ns = *body.Namespace
+		}
 		if p.Legacy && body.Agent != nil {
-			agent = *body.Agent // legacy: the self-asserted subject, as the handler would use
+			agent = *body.Agent
 		}
-		if body.Purpose != nil {
+		if body.Purpose != nil && *body.Purpose != "" {
 			purpose = *body.Purpose
-		} else if parts[2] == "lease" {
-			purpose = LeasePurposeDefault
+		} else {
+			purpose = "write"
 		}
-	default:
-		return
+	} else {
+		rest, ok := strings.CutPrefix(r.URL.Path, "/v1/secrets/")
+		if !ok {
+			return
+		}
+		parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
+		switch {
+		case r.Method == http.MethodGet && len(parts) == 2:
+			agent, purpose = vault.SystemAgent, "fingerprint"
+		case r.Method == http.MethodPost && len(parts) == 3 && parts[2] == "revoke":
+			// RGT-548: the agent is ?agent= (legacy: self-asserted), else the token's.
+			purpose = "revoke"
+			if p.Legacy {
+				agent = vault.SystemAgent
+				if q := r.URL.Query()["agent"]; len(q) > 0 {
+					agent = q[0]
+				}
+			}
+		case r.Method == http.MethodPost && len(parts) == 3 && (parts[2] == "use" || parts[2] == "lease"):
+			var body struct {
+				Agent   *string `json:"agent"`
+				Purpose *string `json:"purpose"`
+			}
+			if r.Body != nil {
+				_ = json.NewDecoder(io.LimitReader(r.Body, maxFrozenBodyPeek)).Decode(&body)
+			}
+			if p.Legacy && body.Agent != nil {
+				agent = *body.Agent // legacy: the self-asserted subject, as the handler would use
+			}
+			if body.Purpose != nil {
+				purpose = *body.Purpose
+			} else if parts[2] == "lease" {
+				purpose = LeasePurposeDefault
+			}
+		default:
+			return
+		}
+		ns, name = parts[0], parts[1]
 	}
-	ns, name := parts[0], parts[1]
 	ctx := context.WithoutCancel(r.Context())
 	// Read-only lookup first (round-3 LOW-3): an ordinary request while
 	// frozen is never charged to any limiter, so a freeze cannot use up an

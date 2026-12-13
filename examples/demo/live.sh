@@ -115,8 +115,9 @@ pause
 
 step "3:30  A rogue agent goes looking: it touches a decoy secret and a decoy capability."
 cmd intern-bot fail "honeytoken" use AWS_ROOT_PRODUCTION --namespace aws --action echo --purpose explore
-assert_has "the decoy refuses" "Honeytoken access detected" "$OUT"
-tell "It is told no, and the vault has just raised a critical event: nobody legitimate asks for that name."
+assert_has "the decoy refuses like any refusal" "PolicyDeniedError" "$OUT"
+assert_lacks "the refusal does not say it is a decoy" "oneytoken" "$OUT"
+tell "It is told no, in the same words as any other refusal, and the vault has just raised a critical event: nobody legitimate asks for that name."
 note "The same through MCP, as a coding assistant would: execute_capability 'aws.admin.full' (a built-in decoy)."
 MCP_OUT=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"demo","version":"0"}}}' \

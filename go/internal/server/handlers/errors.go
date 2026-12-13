@@ -108,12 +108,36 @@ func classify(err error) (*AppError, bool) {
 	if errors.As(err, &ae) {
 		return ae, true
 	}
+	// RGT-555: a honeytoken must never be told apart from a refusal by its
+	// text. Every route that can hit one answers it like its own policy
+	// denial (maskHoneytoken); this is the backstop for a route that does
+	// not, so the vault's "Honeytoken access detected: ns/name" can never
+	// reach a client.
+	if errors.Is(err, vault.ErrHoneytoken) {
+		return newAppError(http.StatusForbidden, "PolicyDeniedError", "access denied"), true
+	}
 	for _, r := range statusRules {
 		if errors.Is(err, r.kind) {
 			return newAppError(r.status, r.class, err.Error()), true
 		}
 	}
 	return nil, false
+}
+
+// maskHoneytoken answers a honeytoken hit exactly like the policy denial
+// denied() builds for the same operation: same status, error class and
+// message, through the same writer (so the same headers), differing only in
+// the incident id. The vault has already written HONEYTOKEN_TRIGGERED, and
+// the audit row is the alarm. Any other error is returned unchanged.
+//
+// Without it, a decoy in a namespace the agent may read answered "403
+// PermissionError: Honeytoken access detected: ns/name", which tells an
+// attacker which names to leave alone (RGT-555).
+func maskHoneytoken(err error, denied func() error) error {
+	if err != nil && errors.Is(err, vault.ErrHoneytoken) {
+		return denied()
+	}
+	return err
 }
 
 // NewIncidentID returns a fresh random incident id: 64 bits from

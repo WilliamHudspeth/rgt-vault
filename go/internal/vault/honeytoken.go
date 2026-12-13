@@ -11,8 +11,15 @@ import (
 // and appends HONEYTOKEN_ADDED. Registering an existing honeytoken leaves
 // the table unchanged but is still audited, so the operator's intent is on
 // record. A name that already belongs to a secret (any status) is refused:
-// the decoy would make that secret unreadable. Honeytokens are checked on read, lease and fingerprint
-// (checkHoneytoken), which writes HONEYTOKEN_TRIGGERED and refuses the name.
+// the decoy would make that secret unreadable.
+//
+// A decoy is checked (checkHoneytoken: write HONEYTOKEN_TRIGGERED, refuse
+// the name) on every agent operation that takes a secret name: lease (and
+// so use and the secrets.use capability), fingerprint, SetSecret and
+// RevokeSecret (RGT-548). Operations without a name (ListSecrets, Simulate,
+// Explain, rotation) have nothing to trip, a decoy is never listed, and the
+// operator-only Import/Export are not tripwires. See
+// docs/concepts/security-model.md ("Honeytokens: what trips the wire") for the per-entry-point table.
 func (v *Vault) AddHoneytoken(ctx context.Context, namespace, name string) error {
 	if err := validateParams(pNamespace(namespace), pName(name)); err != nil {
 		return err

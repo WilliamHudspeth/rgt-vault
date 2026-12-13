@@ -70,7 +70,7 @@ While frozen:
 * requests waiting for operator approval (reads under `--require-approval`, operations under
   `--require-approval-for`) are denied when the freeze starts, nothing new is parked, and an approval that races
   the freeze is overridden; a secret leased just before the freeze is not handed out or sent to an action;
-* a honeytoken still trips: a lease, use or fingerprint of a decoy while frozen writes the same
+* a honeytoken still trips: a lease, use, fingerprint, set or revoke of a decoy while frozen writes the same
   `HONEYTOKEN_TRIGGERED` row as when not frozen (at most 100 per agent per hour; ordinary requests while frozen are
   charged to no rate limit) and
   sends a security event (at most one per token every 10 seconds, with the number suppressed); the caller gets the
@@ -86,6 +86,32 @@ every second for these transitions; enforcement does not wait for the poll, so a
 the poll interval (1 s) is enforced for its duration but is **not audited**: no `VAULT_FROZEN`/`VAULT_UNFROZEN` row
 and no security event (the requests it refused are still in the audit log as 503s). In the TUI, `P` (after `y`) creates
 the freeze file the server reports, when the TUI runs on the server's host.
+
+## Honeytokens: what trips the wire
+
+A honeytoken is a decoy `(namespace, name)`. Touching one writes `HONEYTOKEN_TRIGGERED` (severity critical,
+agent, namespace, purpose) **before** the policy is consulted, so a probe from a namespace the agent may not read
+still trips it, and refuses the operation. Every vault entry point that takes a secret name was audited (RGT-548):
+
+| Entry point (REST route) | Trips? | Why |
+| --- | --- | --- |
+| lease (`POST /v1/secrets/{ns}/{name}/lease`) | yes | reads the value |
+| use (`POST /v1/secrets/{ns}/{name}/use`) | yes | leases the value server-side |
+| capability `secrets.use` | yes | its lease goes through the same check |
+| fingerprint (`GET /v1/secrets/{ns}/{name}`) | yes | confirms the name exists |
+| set (`POST /v1/secrets`) | yes (RGT-548) | a probe of the name; nothing is stored under a decoy's name |
+| revoke (`POST /v1/secrets/{ns}/{name}/revoke`) | yes (RGT-548) | a probe of the name; before, it answered `revoked ns/name` |
+| list, policy simulate/explain, rotate, audit | no | take no secret name; a decoy is never listed (it has no row) |
+| import / export | no | operator-only offline actions; `import` replaces the decoy list with the payload's |
+
+Python tripped on lease and fingerprint only; revoke and set are Go-only additions (the Python line is frozen).
+While the vault is frozen, the freeze gate records the same row for all five named routes before it answers 503.
+With approval required for set or revoke, a decoy is never parked in the operator's queue: like a policy denial
+it is refused at once.
+
+A decoy's refusal is not an oracle (RGT-555): lease, use, set and revoke answer `403 PolicyDeniedError` with the
+exact text a policy denial of that operation has, and fingerprint answers the `404` any refused name gets, with the
+same status, class, message and headers; only the incident id differs. The audit row is the alarm.
 
 ## Blast Radius Reduction
 A stolen capability token only authorizes one specific action, bound to specific parameters, for a limited time. A stolen token cannot be used to extract the underlying secret, and an agent with arbitrary code execution cannot dump the secret because it never crosses the vault boundary.

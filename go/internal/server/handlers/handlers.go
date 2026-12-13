@@ -481,7 +481,9 @@ func (h *Handlers) SetSecret(w http.ResponseWriter, r *http.Request) {
 		value[i] = 0
 	}
 	if err != nil {
-		h.fail(w, r, err)
+		h.fail(w, r, maskHoneytoken(err, func() error {
+			return vault.WriteDenied(agent, *req.Name, ns, deref(req.Purpose, ""))
+		}))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "namespace": ns, "name": *req.Name})
@@ -591,7 +593,7 @@ func (h *Handlers) LeaseSecret(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		h.fail(w, r, err)
+		h.fail(w, r, maskHoneytoken(err, func() error { return vault.ReadDenied(agent, name, namespace, purpose) }))
 		return
 	}
 	if notUTF8 {
@@ -673,7 +675,9 @@ func (h *Handlers) GetSecret(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	fp, err := h.Vault.Fingerprint(r.Context(), namespace, name, int64(version))
-	if errors.Is(err, vault.ErrNotFound) {
+	if errors.Is(err, vault.ErrNotFound) || errors.Is(err, vault.ErrHoneytoken) {
+		// A decoy answers like a missing or refused secret (RGT-548/555);
+		// the vault has already written HONEYTOKEN_TRIGGERED.
 		writeError(w, r, errSecretNotFound)
 		return
 	}
@@ -756,7 +760,9 @@ func (h *Handlers) UseSecret(w http.ResponseWriter, r *http.Request) {
 		return aerr
 	})
 	if err != nil {
-		h.fail(w, r, err)
+		h.fail(w, r, maskHoneytoken(err, func() error {
+			return vault.ReadDenied(agent, name, namespace, deref(req.Purpose, ""))
+		}))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": *req.Action, "result": result})
@@ -788,7 +794,7 @@ func (h *Handlers) RevokeSecret(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := h.Vault.RevokeSecret(r.Context(), namespace, name, agent); err != nil {
-		h.fail(w, r, err)
+		h.fail(w, r, maskHoneytoken(err, vault.RevokeDenied))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "namespace": namespace, "name": name})

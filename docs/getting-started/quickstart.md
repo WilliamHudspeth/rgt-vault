@@ -380,7 +380,8 @@ Import complete.
 ## 11. Plant a honeytoken
 
 A honeytoken is a decoy secret name that no agent has any reason to ask for. Any attempt to use it
-is refused and written to the audit log.
+is refused and written to the audit log. The agent gets the same answer as for any other refusal, so
+the refusal does not tell it the name is a decoy; only the audit log does.
 
 ```bash quickstart
 rgt-vault honeytoken add AWS_ROOT_KEY --namespace demo
@@ -391,7 +392,7 @@ rgt-vault verify-audit
 
 ```text expect
 Honeytoken demo/AWS_ROOT_KEY registered.
-Error: use failed: Honeytoken access detected: demo/AWS_ROOT_KEY (HTTP 403 PermissionError, incident 459c7abf4c08e5de)
+Error: use failed: Agent 'coder' denied read access to 'AWS_ROOT_KEY' (demo/quickstart) (HTTP 403 PolicyDeniedError, incident 459c7abf4c08e5de)
 refused, as intended
 HONEYTOKEN_TRIGGERED
 OK

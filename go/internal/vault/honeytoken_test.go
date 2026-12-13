@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/validation"
 )
 
@@ -74,7 +75,7 @@ func TestHoneytokenRegistryAudit(t *testing.T) {
 // TestHoneytokenRefusesExistingSecret: a decoy over a real secret would make
 // it unreadable (checkHoneytoken runs before the fetch), so add refuses it
 // and writes nothing. The reverse order (a secret written over an existing
-// decoy) is allowed, as in Python: the decoy wins and the read is refused.
+// decoy) is refused too (RGT-548): the write trips the wire and stores nothing.
 func TestHoneytokenRefusesExistingSecret(t *testing.T) {
 	ctx := context.Background()
 	v, _ := newVault(t, allowAllPolicy)
@@ -100,9 +101,127 @@ func TestHoneytokenRefusesExistingSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A secret written over an existing decoy: the decoy wins.
-	set(t, v, "other", "db", "x")
-	if _, err := get(t, v, "other", "db", 0); !errors.Is(err, ErrHoneytoken) {
-		t.Fatalf("read of a secret that shares a decoy's name: %v, want ErrHoneytoken", err)
+	// A secret written over an existing decoy is refused and trips the wire.
+	err = v.SetSecret(ctx, SetSecretRequest{Name: "db", Namespace: "other", Agent: SystemAgent, Value: []byte("x")})
+	if !errors.Is(err, ErrHoneytoken) {
+		t.Fatalf("write over a decoy: %v, want ErrHoneytoken", err)
 	}
+	if _, _, err := v.store.GetSecret(ctx, "other", "db", ""); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the refused write stored a row: %v", err)
+	}
+}
+
+// RGT-548: every vault entry point that takes a secret name trips the wire on
+// a decoy: lease, fingerprint, SetSecret and RevokeSecret. Each writes one
+// HONEYTOKEN_TRIGGERED row (severity critical, the agent and purpose), is
+// refused with ErrHoneytoken (a PermissionError, never the "denied" or "not
+// found" answer a real name gets), changes nothing, and fires whether or not
+// the policy would have allowed the operation, and before it is consulted
+// (a probe from a namespace the agent cannot touch is still a probe).
+func TestHoneytokenTripsOnEveryNamedEntryPoint(t *testing.T) {
+	ctx := context.Background()
+	const policy = `rules:
+  - {effect: allow, agent: "*", namespace: open, purpose: "*", action: "*"}
+`
+	v, _ := newVault(t, policy)
+	for _, ns := range []string{"open", "closed"} {
+		if err := v.AddHoneytoken(ctx, ns, "decoy"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(t, v, "open", "real", "value")
+
+	type op struct {
+		name    string
+		purpose string // the purpose recorded in the row
+		run     func(ns string) error
+	}
+	ops := []op{
+		{"lease", "p", func(ns string) error {
+			return v.Lease(ctx, LeaseRequest{Name: "decoy", Namespace: ns, Agent: "bot", Purpose: "p"},
+				func([]byte) error { t.Fatal("decoy leased"); return nil })
+		}},
+		{"fingerprint", "fingerprint", func(ns string) error {
+			_, err := v.Fingerprint(ctx, ns, "decoy", 0)
+			return err
+		}},
+		{"set", "write", func(ns string) error {
+			return v.SetSecret(ctx, SetSecretRequest{Name: "decoy", Namespace: ns, Agent: "bot", Value: []byte("x")})
+		}},
+		{"set with purpose", "ci", func(ns string) error {
+			return v.SetSecret(ctx, SetSecretRequest{Name: "decoy", Namespace: ns, Agent: "bot", Purpose: "ci", Value: []byte("x")})
+		}},
+		{"revoke", "revoke", func(ns string) error { return v.RevokeSecret(ctx, ns, "decoy", "bot") }},
+	}
+	for _, o := range ops {
+		for _, ns := range []string{"open", "closed"} {
+			t.Run(o.name+"/"+ns, func(t *testing.T) {
+				before := len(auditRows(t, v))
+				err := o.run(ns)
+				if !errors.Is(err, ErrHoneytoken) || !errors.Is(err, ErrPermission) || errors.Is(err, ErrPolicyDenied) {
+					t.Fatalf("err = %v, want a honeytoken PermissionError", err)
+				}
+				var rows []store.AuditRow
+				for _, r := range auditRows(t, v)[before:] {
+					// The hook consultation (HOOK_*) is audited before the
+					// check; nothing else may be: no policy denial, lease,
+					// write or revoke row.
+					if !strings.HasPrefix(r.Action, "HOOK_") {
+						rows = append(rows, r)
+					}
+				}
+				if len(rows) != 1 || rows[0].Action != "HONEYTOKEN_TRIGGERED" || rows[0].SecretName.String != "decoy" {
+					t.Fatalf("audit rows = %+v, want exactly one HONEYTOKEN_TRIGGERED for decoy", rows)
+				}
+				d := rows[0].Details.String
+				for _, want := range []string{`"severity": "critical"`, `"namespace": "` + ns + `"`, `"purpose": "` + o.purpose + `"`} {
+					if !strings.Contains(d, want) {
+						t.Errorf("details %s lack %s", d, want)
+					}
+				}
+			})
+		}
+	}
+	// Nothing was written, revoked or listed.
+	if _, _, err := v.store.GetSecret(ctx, "open", "decoy", ""); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a decoy name holds a secret now: %v", err)
+	}
+	if got, err := get(t, v, "open", "real", 0); err != nil || got != "value" {
+		t.Fatalf("a real secret was disturbed: %q, %v", got, err)
+	}
+	list, err := v.ListSecrets(ctx, ListRequest{Namespace: "open", Agent: "bot"})
+	if err != nil || len(list) != 1 || list[0].Name != "real" {
+		t.Fatalf("list = %+v, %v; a decoy must never be listed", list, err)
+	}
+	// ListSecrets takes no name: it trips nothing.
+	if n := countHoney(auditRows(t, v)); n != len(ops)*2 {
+		t.Fatalf("HONEYTOKEN_TRIGGERED rows = %d, want %d", n, len(ops)*2)
+	}
+	mustVerify(t, v)
+}
+
+// A real name next to a decoy is untouched: set and revoke work as before.
+func TestHoneytokenDoesNotAffectOtherNames(t *testing.T) {
+	ctx := context.Background()
+	v, _ := newVault(t, allowAllPolicy)
+	if err := v.AddHoneytoken(ctx, "prod", "decoy"); err != nil {
+		t.Fatal(err)
+	}
+	set(t, v, "prod", "real", "v1")
+	if err := v.RevokeSecret(ctx, "prod", "real", SystemAgent); err != nil {
+		t.Fatal(err)
+	}
+	if n := countHoney(auditRows(t, v)); n != 0 {
+		t.Fatalf("a real name tripped the wire %d times", n)
+	}
+}
+
+func countHoney(rows []store.AuditRow) int {
+	n := 0
+	for _, r := range rows {
+		if r.Action == "HONEYTOKEN_TRIGGERED" {
+			n++
+		}
+	}
+	return n
 }

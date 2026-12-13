@@ -249,14 +249,19 @@ func TestErrorStatusMapping(t *testing.T) {
 		}
 	})
 
-	// 403 honeytoken (PermissionError).
-	t.Run("403 honeytoken", func(t *testing.T) {
+	// A honeytoken is never a PermissionError any more (RGT-555): it answers
+	// like a missing/refused secret on the fingerprint route, and like a
+	// policy denial on the others (honeytoken_oracle_test.go).
+	t.Run("honeytoken is not a PermissionError", func(t *testing.T) {
 		if err := e.stack.Vault.Store().AddHoneytoken(context.Background(), "default", "trap"); err != nil {
 			t.Skipf("no honeytoken seam: %v", err)
 		}
 		code, m := e.agent("GET", "/v1/secrets/default/trap", nil)
-		if code != 403 || m["error"] != "PermissionError" {
+		if code != 404 || m["error"] != "SecretNotFoundError" || m["detail"] != "secret not found" {
 			t.Fatalf("got %d %v", code, m)
+		}
+		if !hasAction(e.auditRows(""), "HONEYTOKEN_TRIGGERED") {
+			t.Error("the alarm was not raised")
 		}
 	})
 

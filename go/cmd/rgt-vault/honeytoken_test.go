@@ -55,8 +55,8 @@ func decodeAPIError(t *testing.T, body string) apiErrorBody {
 
 // TestHoneytokenAddTriggersOnServer registers a decoy with the CLI, then
 // checks that lease and fingerprint through a real server.New stack refuse
-// it exactly as the honeytoken check says (Python's PermissionError) and
-// write HONEYTOKEN_TRIGGERED. Removing the registration makes the same name
+// it like an ordinary refusal (RGT-555: a decoy is not told apart by its
+// message) and write HONEYTOKEN_TRIGGERED. Removing the registration makes the same name
 // answer like a missing secret, so a bypassed check fails the test.
 func TestHoneytokenAddTriggersOnServer(t *testing.T) {
 	e := newVaultEnv(t)
@@ -68,12 +68,12 @@ func TestHoneytokenAddTriggersOnServer(t *testing.T) {
 	leaseURL := func(name string) string { return url + "/v1/secrets/prod/" + name + "/lease" }
 	fpURL := func(name string) string { return url + "/v1/secrets/prod/" + name }
 
-	// lease of the decoy: 403 PermissionError, the honeytoken answer.
+	// lease of the decoy: 403, the answer of a policy denial.
 	status, body := httpDo(t, http.MethodPost, leaseURL("AWS_ROOT_KEY"), tok, "{}")
 	if status != http.StatusForbidden {
 		t.Fatalf("lease decoy: status %d body %s", status, body)
 	}
-	if got := decodeAPIError(t, body); got.Error != "PermissionError" || got.Detail != "Honeytoken access detected: prod/AWS_ROOT_KEY" {
+	if got := decodeAPIError(t, body); got.Error != "PolicyDeniedError" || got.Detail != "Agent 'cli' denied read access to 'AWS_ROOT_KEY' (prod/cli get)" {
 		t.Fatalf("lease decoy: %+v", got)
 	}
 
@@ -88,12 +88,13 @@ func TestHoneytokenAddTriggersOnServer(t *testing.T) {
 		t.Fatalf("lease missing: %+v", got)
 	}
 
-	// fingerprint of the decoy triggers the same check.
+	// fingerprint of the decoy triggers the same check and answers like a
+	// secret that does not exist.
 	status, body = httpDo(t, http.MethodGet, fpURL("AWS_ROOT_KEY"), tok, "")
-	if status != http.StatusForbidden {
+	if status != http.StatusNotFound {
 		t.Fatalf("fingerprint decoy: status %d body %s", status, body)
 	}
-	if got := decodeAPIError(t, body); got.Error != "PermissionError" || !strings.Contains(got.Detail, "Honeytoken access detected: prod/AWS_ROOT_KEY") {
+	if got := decodeAPIError(t, body); got.Error != "SecretNotFoundError" || strings.Contains(got.Detail, "oneytoken") {
 		t.Fatalf("fingerprint decoy: %+v", got)
 	}
 

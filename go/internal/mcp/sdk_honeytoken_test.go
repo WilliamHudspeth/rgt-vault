@@ -107,8 +107,24 @@ func TestSDKClient_HoneytokenIsIndistinguishableFromADenial(t *testing.T) {
 			}
 		}
 	}
-	// The operator's log keeps the real reason.
-	if !strings.Contains(logs.String(), "Honeytoken access detected") || !strings.Contains(logs.String(), "denied read access") {
-		t.Errorf("operator log lacks the real detail: %q", logs.String())
+	// The operator's log keeps the backend's answer. Since RGT-555 the server
+	// itself no longer says "Honeytoken access detected" to any client (the
+	// audit row HONEYTOKEN_TRIGGERED is where the operator sees the decoy), so
+	// the log carries the same denial text a real denial has.
+	if !strings.Contains(logs.String(), "denied read access") || strings.Contains(logs.String(), "Honeytoken access detected") {
+		t.Errorf("operator log: %q", logs.String())
+	}
+	var trips int
+	rows, err := st.GetAuditLog(context.Background(), 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Action == "HONEYTOKEN_TRIGGERED" {
+			trips++
+		}
+	}
+	if trips != 4 { // two decoys, two tools
+		t.Errorf("HONEYTOKEN_TRIGGERED rows = %d, want 4", trips)
 	}
 }

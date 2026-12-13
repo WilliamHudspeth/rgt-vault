@@ -170,6 +170,13 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 	if abacAction != "" && !h.Vault.PolicyAllows(agent, namespace, abacPurpose, abacAction) {
 		return true // the vault refuses and audits it
 	}
+	// A decoy is handled like a policy denial: never parked in the
+	// operator's queue; the vault trips the wire and refuses it at once, and
+	// the handler answers like a denial (RGT-548). A lookup error parks
+	// nothing special: the vault surfaces it.
+	if hit, err := h.Vault.IsHoneytoken(r.Context(), namespace, name); err == nil && hit {
+		return true
+	}
 	req := approval.NewRequest(agent, namespace, name, purpose,
 		approval.WithAction(string(op)), approval.With2FA(require2FA))
 	if id, ok := approval.RequesterFrom(r.Context()); ok {

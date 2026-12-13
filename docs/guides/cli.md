@@ -231,9 +231,11 @@ the vault id and key, so an export restores only into the same vault.
 
 ## Honeytokens
 
-A honeytoken is a decoy `(namespace, name)` path. Any agent that leases, uses or fingerprints one
-is refused (`PermissionError`, 403) and the attempt is written to the audit log as
-`HONEYTOKEN_TRIGGERED`; register names an agent should never touch.
+A honeytoken is a decoy `(namespace, name)` path. Any agent that leases, uses, fingerprints, writes
+(`set`) or revokes one is refused, and the attempt is written to the audit log as
+`HONEYTOKEN_TRIGGERED`; register names an agent should never touch. The refusal looks like an
+ordinary one (see below), so it does not tell the agent the name is a decoy. Which operations trip
+the wire is in [security-model.md](../concepts/security-model.md#honeytokens-what-trips-the-wire).
 
 ```bash
 rgt-vault honeytoken add AWS_ROOT_PRODUCTION --namespace aws   # register a decoy
@@ -248,13 +250,21 @@ and remove writes `HONEYTOKEN_ADDED` / `HONEYTOKEN_REMOVED` to the audit log.
 
 - `add` refuses a name that already holds a secret (any version or status): a decoy would make that
   secret unreadable. Registering the same decoy twice is harmless.
-- A secret written later under a decoy's name is stored, but every read, lease or fingerprint of it
-  is refused as a honeytoken hit (the decoy wins).
+- A write under a decoy's name is refused as a hit and stores nothing (RGT-548; before, the secret
+  was stored and then unreadable). `import` is an operator action and replaces the decoy list with
+  the payload's.
 - No route returns a decoy's name to an agent. The audit log does carry it (the
   `HONEYTOKEN_*` rows), and that is readable only with the `audit` or `operator` scope.
-- A decoy is **not** indistinguishable from a missing name: a hit answers 403 `PermissionError`
-  (`Honeytoken access detected: NS/NAME`), a missing name 404 `SecretNotFoundError`. This is the
-  Python line's behaviour, kept for parity.
+- A hit answers like the route's own refusal, never "honeytoken" (RGT-555; the Python line answered
+  `403 PermissionError: Honeytoken access detected: NS/NAME`, which named the decoy). On `lease`,
+  `use`, `set` and `revoke` it is `403 PolicyDeniedError` with the text of a policy denial of that
+  operation (`Agent 'a' denied read access to 'N' (NS/purpose)`, `... denied write access ...`,
+  `Unauthorized to revoke secret.`); on the fingerprint route (`GET /v1/secrets/{ns}/{name}`) it is
+  the `404 SecretNotFoundError` every refused or missing name gets. Status, error class, message and
+  headers are the same; only the incident id differs. A decoy is still distinguishable from a name
+  that does not exist on `lease`/`use` (403 against 404), as a secret the agent may not read is.
+  The audit row and the offline CLI (`get --offline`, which has no remote caller to protect) keep the
+  explicit `Honeytoken access detected` text.
 
 ## Two-factor approval
 
