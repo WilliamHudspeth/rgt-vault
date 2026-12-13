@@ -13,7 +13,7 @@ import (
 func TestFileWriterDirectoryAndFileModes(t *testing.T) {
 	// A PRE-EXISTING directory is never chmodded (it may be /var/log or a home
 	// directory); a pre-existing 0640 file is still tightened to 0600.
-	base := t.TempDir()
+	base := safeTempDir(t)
 	dir := filepath.Join(base, "logs")
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)

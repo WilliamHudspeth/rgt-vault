@@ -37,7 +37,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 // logrotate's sequence: rename the active file, create a new empty one, send
 // SIGHUP. The daemon must reopen the path and write to the NEW file.
 func TestSIGHUPReopensLogFile(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "logs")
+	dir := filepath.Join(secureDir(t), "logs")
 	logPath := filepath.Join(dir, "rgt-vault.log")
 	r := startTLS(t, "--port", "0", "--log-file", logPath)
 	do(t, "GET", "http://"+r.addr+"/healthz?marker=before", "", "")
@@ -85,7 +85,7 @@ func TestSIGHUPReopensLogFile(t *testing.T) {
 func TestSIGHUPReloadsTLSAndReopensLogFile(t *testing.T) {
 	ca := tlstest.NewCA(t)
 	f := ca.Localhost(t, t.TempDir())
-	logPath := filepath.Join(t.TempDir(), "both.log")
+	logPath := filepath.Join(secureDir(t), "both.log")
 	r := startTLS(t, tlsArgs(f, "--tls-reload-interval", "0", "--log-file", logPath)...)
 	first := serial(t, r.addr, ca)
 	want := replaceCert(t, ca, f)
@@ -107,7 +107,7 @@ func TestSIGHUPReloadsTLSAndReopensLogFile(t *testing.T) {
 
 // A failed reopen keeps logging to the old file and says so on stderr.
 func TestSIGHUPReopenFailureKeepsOldFile(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "logs")
+	dir := filepath.Join(secureDir(t), "logs")
 	logPath := filepath.Join(dir, "rgt-vault.log")
 	r := startTLS(t, "--port", "0", "--log-file", logPath)
 	// Make the path a directory: Reopen must refuse it.
@@ -127,5 +127,60 @@ func TestSIGHUPReopenFailureKeepsOldFile(t *testing.T) {
 	waitFor(t, "records still reaching the old file", func() bool {
 		b, _ := os.ReadFile(logPath + ".1")
 		return strings.Contains(string(b), "http_request")
+	})
+}
+
+// A SIGHUP during start-up (logrotate sends one every day) must not kill the
+// daemon: exit 129 counts as a clean stop for systemd's Restart=on-failure, so
+// it would stay down (RGT-512 review M1). The process catches it from the very
+// start (CaptureFreezeSignalsEarly, as main does) and replays it once the
+// handler is attached.
+func TestSIGHUPDuringStartupDoesNotKillTheDaemon(t *testing.T) {
+	CaptureFreezeSignalsEarly()
+	t.Cleanup(StopEarlyCapture)
+	logPath := filepath.Join(secureDir(t), "startup.log")
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() { // HUP every few ms while the vault is being opened (Argon2) and the server starts
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = syscall.Kill(os.Getpid(), syscall.SIGHUP)
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}()
+	r := startTLS(t, "--port", "0", "--log-file", logPath)
+	close(stop)
+	<-done
+	// Still alive and serving, and the daemon's own handler took over.
+	do(t, "GET", "http://"+r.addr+"/healthz", "", "")
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "SIGHUP handled after start-up", func() bool {
+		b, _ := os.ReadFile(logPath)
+		return strings.Contains(string(b), "log file reopened")
+	})
+}
+
+// A HUP that arrived BEFORE Run (between process start and the handler) is
+// replayed, not lost.
+func TestEarlySIGHUPIsReplayed(t *testing.T) {
+	CaptureFreezeSignalsEarly()
+	t.Cleanup(StopEarlyCapture)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	logPath := filepath.Join(secureDir(t), "early.log")
+	startTLS(t, "--port", "0", "--log-file", logPath)
+	waitFor(t, "the early SIGHUP to be replayed", func() bool {
+		b, _ := os.ReadFile(logPath)
+		return strings.Contains(string(b), "log file reopened")
 	})
 }

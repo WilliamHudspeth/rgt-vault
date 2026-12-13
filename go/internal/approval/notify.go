@@ -2,10 +2,13 @@ package approval
 
 import (
 	"context"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"log/slog"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 )
 
 // EventKind names a security event. The values double as the audit-log
@@ -95,13 +98,15 @@ type LogNotifier struct {
 func (l LogNotifier) Notify(ctx context.Context, e Event) {
 	if l.Logger == nil && l.Logf != nil {
 		// Quoted first (a newline can never survive), then scrubbed.
-		q := func(s string) string { return logging.Scrub(strconv.Quote(s)) }
+		q := func(s string) string { return logging.Scrub(strconv.Quote(logging.Truncate(s, maxEventField))) }
 		l.Logf("WARNING: security event %s request=%s agent=%s operator=%s detail=%s",
-			string(e.Kind), q(e.RequestID), q(e.Agent), q(e.Operator), q(e.Detail))
+			string(e.Kind), q(e.RequestID), q(e.Agent), q(e.Operator), q(publicKeys(e.Detail)))
 		return
 	}
-	request, agent := logging.Scrub(e.RequestID), logging.Scrub(e.Agent)
-	operator, detail := logging.Scrub(e.Operator), logging.Scrub(e.Detail)
+	// Bounded BEFORE scrubbing (scrubbing costs about a microsecond per byte).
+	c := func(s string) string { return logging.Scrub(logging.Truncate(s, maxEventField)) }
+	request, agent := c(e.RequestID), c(e.Agent)
+	operator, detail := c(e.Operator), c(publicKeys(e.Detail))
 	lg := l.Logger
 	if lg == nil {
 		lg = logging.For("approval")
@@ -124,4 +129,42 @@ func (m Multi) Notify(ctx context.Context, e Event) {
 			n.Notify(ctx, e)
 		}
 	}
+}
+
+// maxEventField bounds each event field before it is scrubbed.
+const maxEventField = 1024
+
+var (
+	reDetailToken  = regexp.MustCompile(`\btoken=(\S+)`)
+	reDetailSecret = regexp.MustCompile(`\bsecret=(\S+)`)
+	reTokenID      = regexp.MustCompile(`^(?:tok_)?[0-9a-f]{8,16}$|^-$`)
+	reSecretName   = regexp.MustCompile(`^[A-Za-z0-9_.:@-]+(?:/[A-Za-z0-9_.:@-]+)?$`)
+	reBare4344     = regexp.MustCompile(`^[A-Za-z0-9_-]{43}=?$`)
+)
+
+// publicKeys renames the two PUBLIC identifiers the server puts in an event's
+// detail, so that the Redactor (which treats `secret=` and `token=` as
+// credentials) keeps them: `token=<short id>` becomes `token_id=<id>` and
+// `secret=<ns/name>` becomes `secret_name=<ns/name>`. Only a value that has the
+// shape of an id or a name is renamed; a 43/44-character token-looking value,
+// a long name without a "/" (a random-looking value), or anything else, keeps the
+// credential key and is redacted.
+func publicKeys(detail string) string {
+	if !strings.Contains(detail, "token=") && !strings.Contains(detail, "secret=") {
+		return detail
+	}
+	detail = reDetailToken.ReplaceAllStringFunc(detail, func(m string) string {
+		v := strings.TrimPrefix(m, "token=")
+		if len(v) <= 20 && reTokenID.MatchString(v) {
+			return "token_id=" + v
+		}
+		return m
+	})
+	return reDetailSecret.ReplaceAllStringFunc(detail, func(m string) string {
+		v := strings.TrimPrefix(m, "secret=")
+		if len(v) <= 128 && reSecretName.MatchString(v) && !reBare4344.MatchString(v) && (len(v) < 32 || strings.Contains(v, "/")) {
+			return "secret_name=" + v
+		}
+		return m
+	})
 }

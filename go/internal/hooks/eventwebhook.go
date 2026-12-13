@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"net/http"
 	"net/url"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/netguard"
 )
 

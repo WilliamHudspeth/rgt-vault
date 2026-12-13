@@ -3,13 +3,13 @@ package handlers
 import (
 	"context"
 	"database/sql"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"log/slog"
 	"net"
 	"net/http"
 	"strings"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/validation"
 )
 

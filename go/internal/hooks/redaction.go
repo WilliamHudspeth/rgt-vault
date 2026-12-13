@@ -125,7 +125,7 @@ var reSensitivePair = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:pass|passwd|pas
 // logging Redactor and its control characters encoded (info), so a value can
 // neither leak a credential nor forge a log line.
 func field(s string) string {
-	return reSensitivePair.ReplaceAllString(s, "${1}"+Redacted)
+	return reSensitivePair.ReplaceAllString(logging.Truncate(s, 256), "${1}"+Redacted)
 }
 
 // NewLogRedactionHook logs to logger. A nil logger means the process logger at

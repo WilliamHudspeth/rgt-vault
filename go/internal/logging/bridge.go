@@ -38,7 +38,12 @@ type lazyOp struct {
 }
 
 func (h *lazyHandler) target() slog.Handler {
-	var t slog.Handler = &sanitizingHandler{next: slog.Default().Handler(), redactor: processRedactor}
+	t := slog.Default().Handler()
+	if _, hardened := t.(*sanitizingHandler); !hardened {
+		// A plain default: scrub here. The hardened logger of `serve` already
+		// scrubs once, and scrubbing twice would only cost CPU.
+		t = &sanitizingHandler{next: t, redactor: processRedactor}
+	}
 	for _, op := range h.ops {
 		if op.group != "" {
 			t = t.WithGroup(op.group)

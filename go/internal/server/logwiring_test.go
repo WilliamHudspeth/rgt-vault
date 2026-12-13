@@ -7,7 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 )
 
@@ -126,4 +128,55 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.Write(p)
+}
+
+// A client that sends 15 KB URL paths must not be able to burn CPU in the log
+// scrubber (RGT-512 review H1): the logged values are bounded BEFORE they are
+// scrubbed, and a record holds a few hundred bytes of path whatever was sent.
+// A keyword (pw) defeats the scrubber's fast path: the worst case.
+func TestHugePathCostsAboutAsMuchAsAShortOne(t *testing.T) {
+	var buf bytes.Buffer
+	logtest.Install(t, &buf)
+	h, _ := hardenedServer(t, nil)
+	huge := "/v1/" + strings.Repeat("a:pw/", 3000) // 15 KB; a keyword defeats the scrubber fast path
+	run := func(path string, n int) time.Duration {
+		start := time.Now()
+		for i := 0; i < n; i++ { // 404 (+401): "request refused" and http_request records
+			do(h, "GET", path, "", nil, "")
+		}
+		return time.Since(start) / time.Duration(n)
+	}
+	run("/v1/warm", 20)
+	short := run("/v1/x:pw/y", 100)
+	buf.Reset()
+	long := run(huge, 100)
+	t.Logf("per request: 15 KB path %v, short path %v", long, short)
+	if long > 20*short+5*time.Millisecond { // loose: -race and parallel packages; unbounded is ~800x
+		t.Errorf("a 15 KB path costs %v per request, a short one %v: the log is not bounded before scrubbing", long, short)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "TRUNCATED") && !strings.Contains(out, "...") {
+		t.Errorf("path not truncated in the log:\n%.600s", out)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if len(line) > 2048 {
+			t.Fatalf("a log record of %d bytes for a hostile path", len(line))
+		}
+	}
+}
+
+// A bearer token pasted into the path is not logged (it is a bare path segment,
+// which the Redactor alone leaves alone).
+func TestTokenInPathIsNotLogged(t *testing.T) {
+	var buf bytes.Buffer
+	logtest.Install(t, &buf)
+	h, _ := hardenedServer(t, nil)
+	tok, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	do(h, "GET", "/v1/secrets/ns/"+tok+"/lease", "", nil, "")
+	if strings.Contains(buf.String(), tok) || !strings.Contains(buf.String(), "[REDACTED]") {
+		t.Errorf("token in path logged:\n%s", buf.String())
+	}
 }

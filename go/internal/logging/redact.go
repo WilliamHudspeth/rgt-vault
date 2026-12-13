@@ -857,7 +857,72 @@ func safeTruncationPrefix(s string, limit int) string {
 	return kept
 }
 
+// slowTriggers are the substrings (lower case) without which none of the
+// keyword-driven inline scrubbers can match in an ASCII string: the key=value
+// pattern needs one of its key words, the header, scheme, prose, PEM, otpauth
+// and URL-userinfo patterns their keyword or "://", the known-token pattern its
+// prefix. They are deliberately short and common (a superset is safe; the full
+// scrub then decides).
+var slowTriggers = []string{"pass", "pwd", "pw", "auth", "bearer", "basic", "secret", "token", "cookie", "key",
+	"dek", "kek", "jwt", "session", "totp", "otp", "verification", "recovery", "pin", "x-api", "-----", "://",
+	"vlt_", "rgt_", "sk-", "gh", "github_pat_", "glpat-", "xox", "akia", "eyj", "%20"}
+
+// mayNeedInlineScrub reports whether the keyword-driven inline scrubbers could
+// change s. Non-ASCII strings always may (Unicode case folding, \p{Z} spaces).
+func mayNeedInlineScrub(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	lower := strings.ToLower(s)
+	for _, t := range slowTriggers {
+		if strings.Contains(lower, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasTokenRun reports whether s has a run of at least n characters from the
+// bare-token alphabet (plus '+', '/', '=' when wide): without one no bare
+// 43/44-character token can be in s.
+func hasTokenRun(s string, n int, wide bool) bool {
+	run := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+			(wide && (c == '+' || c == '/' || c == '='))
+		if ok {
+			run++
+			if run >= n {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
+
+// scrubInlineCredentials removes credentials from free text. The regexp passes
+// cost about a microsecond per byte, so a string that cannot match any of them
+// (mayNeedInlineScrub) only gets the bare-token pass.
 func scrubInlineCredentials(s string) string {
+	if !mayNeedInlineScrub(s) {
+		// Only the bare-token passes can still match, and only with a long run.
+		if hasTokenRun(s, 43, false) {
+			s = scrubAssignedBareTokens(s)
+		}
+		if hasTokenRun(s, 43, true) {
+			s = scrubBareVaultTokens(s)
+		}
+		return s
+	}
+	return scrubInlineCredentialsFull(s)
+}
+
+func scrubInlineCredentialsFull(s string) string {
 	s = rePEMPrivateKey.ReplaceAllString(s, RedactedPlaceholder)
 	s = reOTPAuthURI.ReplaceAllString(s, "${1}"+RedactedPlaceholder)
 	s = reURLUserInfo.ReplaceAllString(s, "${1}"+RedactedPlaceholder+"${3}")

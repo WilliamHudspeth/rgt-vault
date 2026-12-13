@@ -11,7 +11,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 )
 

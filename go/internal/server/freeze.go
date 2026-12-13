@@ -4,12 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"sync"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )

@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +32,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers/providerstest"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
@@ -1022,12 +1022,18 @@ func TestDeployLogRotationAndJournaldConfigs(t *testing.T) {
 		}
 	}
 	post := strings.Join(scripts["postrotate"], "\n")
-	if !strings.Contains(post, "-HUP") || !strings.Contains(post, "-u rgtvault") {
-		t.Errorf("logrotate postrotate = %q, want a SIGHUP to the rgtvault user's rgt-vault serve", post)
+	// logrotate runs postrotate as root: it may only signal the daemon through
+	// systemd (no pkill pattern that can silently match nothing), and must report
+	// a failed signal.
+	if !strings.Contains(post, "systemctl kill -s HUP --kill-whom=main") || !strings.Contains(post, "rgt-vault-go.service") || !strings.Contains(post, "rgt-vault-go-file.service") {
+		t.Errorf("logrotate postrotate = %q, want systemctl kill -s HUP --kill-whom=main for both Go units", post)
 	}
-	for _, bad := range []string{"chown", "chmod", "rm ", "mv ", "cp ", "ln ", "systemctl", "sudo", "kill -9", "-KILL", "-TERM"} {
+	if !strings.Contains(post, "logger ") {
+		t.Errorf("logrotate postrotate must report a failed signal: %q", post)
+	}
+	for _, bad := range []string{"chown", "chmod", "rm ", "mv ", "cp ", "ln ", "sudo", "kill -9", "-KILL", "-TERM", "pkill", "|| true"} {
 		if strings.Contains(post, bad) {
-			t.Errorf("logrotate postrotate must only send SIGHUP, found %q in %q", bad, post)
+			t.Errorf("logrotate postrotate must only send SIGHUP and not hide failures, found %q in %q", bad, post)
 		}
 	}
 	if su := directives["su"]; len(su) != 1 {

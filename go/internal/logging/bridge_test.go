@@ -3,9 +3,11 @@ package logging
 import (
 	"bytes"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func newTextLogger(t *testing.T, buf *bytes.Buffer, opts ...Option) *slog.Logger {
@@ -174,4 +176,96 @@ func TestSanitizeTextEncodesLineBreaksOnCleanAndDirtyInput(t *testing.T) {
 			t.Errorf("SanitizeText(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+// The fast path of the inline scrubber must never change a result: it is only
+// allowed to skip passes that cannot match.
+func TestInlineScrubFastPathIsEquivalent(t *testing.T) {
+	frags := []string{"/v1/", "a", "b/", "x", "secret", "=", ":", "Bearer ", "bearer", "token", " ", "ghp_", "AKIA", "eyJ", "sk-", "-----BEGIN PRIVATE KEY-----", "otpauth://totp/x?secret=", "%20", "//", "@", "password", "Basic ", "1234567", "QaaK-IzaKbVwSpYfJxKSRmLJRm7epFHqaok-i5-MRGw=", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq", "\u212a", "\u017f", ".", "_", "-", "api", "key", "pw", "pin", "session", "://", "u:p@", "dek", "kek", "x-api-key: ", "cookie: ", "totp", "otp=", "id=", "A", "0", "/", "+", "=="}
+	seed := uint32(1)
+	next := func() uint32 { seed = seed*1664525 + 1013904223; return seed >> 8 }
+	for n := 0; n < 60000; n++ {
+		var b strings.Builder
+		for k := int(next()%24) + 1; k > 0; k-- {
+			b.WriteString(frags[next()%uint32(len(frags))])
+		}
+		s := b.String()
+		if got, want := scrubInlineCredentials(s), scrubInlineCredentialsFull(s); got != want {
+			t.Fatalf("fast path differs for %q:\n fast %q\n full %q", s, got, want)
+		}
+	}
+}
+
+func TestTruncateAndSafePath(t *testing.T) {
+	long := "/v1/" + strings.Repeat("seg/", 5000)
+	got := Truncate(long, 256)
+	if len(got) > 256+20 || !strings.Contains(got, "[TRUNCATED ") || !strings.HasPrefix(got, "/v1/seg/") {
+		t.Errorf("Truncate: %q", got)
+	}
+	if got := Truncate("/short", 256); got != "/short" {
+		t.Errorf("short value changed: %q", got)
+	}
+	// Never splits a UTF-8 sequence, and a key=value pair is not cut in half.
+	if g := Truncate(strings.Repeat("é", 300), 101); !strings.HasPrefix(g, "é") || strings.ContainsRune(g, '\uFFFD') {
+		t.Errorf("utf8 split: %q", g)
+	}
+	tok := "QaaK-IzaKbVwSpYfJxKSRmLJRm7epFHqaok-i5-MRGw="
+	if got := SafePath("/v1/x/" + tok + "/lease"); strings.Contains(got, tok) || got != "/v1/x/[REDACTED]/lease" {
+		t.Errorf("token path segment kept: %q", got)
+	}
+	if got := SafePath("/v1/secrets/ns/name/lease"); got != "/v1/secrets/ns/name/lease" {
+		t.Errorf("ordinary path changed: %q", got)
+	}
+}
+
+// A hostile 16 KB value must be cheap once bounded, and the bound must be
+// applied before the scrub (RGT-512 review H1). Relative, so -race and slow CI do
+// not matter: the bounded record costs a small fraction of the unbounded one.
+func TestBoundedLongValueLogsFast(t *testing.T) {
+	var buf bytes.Buffer
+	l := newTextLogger(t, &buf)
+	path := "/v1/" + strings.Repeat("a:pw/", 3300) // 16 KB; a keyword defeats the scrubber fast path
+	timeIt := func(n int, f func(string) string) time.Duration {
+		start := time.Now()
+		for i := 0; i < n; i++ {
+			buf.Reset()
+			l.Warn("http_request", "http_path", f(path))
+		}
+		return time.Since(start) / time.Duration(n)
+	}
+	bounded := timeIt(20, SafePath)
+	unbounded := timeIt(3, func(s string) string { return s })
+	if bounded*8 > unbounded {
+		t.Errorf("bounded %v vs unbounded %v per record: the value is not bounded before scrubbing", bounded, unbounded)
+	}
+}
+
+func BenchmarkLogLongPath(b *testing.B) {
+	var buf bytes.Buffer
+	l, _ := New(WithWriter(&buf), WithFormat(FormatText))
+	path := "/v1/" + strings.Repeat("a/", 8000)
+	b.Run("bounded", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			buf.Reset()
+			l.Warn("http_request", "http_path", SafePath(path))
+		}
+	})
+	b.Run("unbounded", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			buf.Reset()
+			l.Warn("http_request", "http_path", path)
+		}
+	})
+}
+
+// safeTempDir is t.TempDir() with mode 0700: with a umask of 002 the default
+// 0775 is group-writable and the log directory check (secfile.CheckDir)
+// refuses it, by design.
+func safeTempDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

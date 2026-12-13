@@ -3,8 +3,6 @@ package handlers
 import (
 	"context"
 	"errors"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,7 +11,9 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/capabilities"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 )
 
 func TestSchemaKeys(t *testing.T) {

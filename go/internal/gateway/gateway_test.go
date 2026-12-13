@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 )
 
 // newBackend returns a test HTTP server that responds with bodyText for every request.

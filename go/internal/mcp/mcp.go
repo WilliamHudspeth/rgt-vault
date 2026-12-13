@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"io"
 	"log/slog"
 	"net"
@@ -32,6 +31,7 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/apierr"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/netguard"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/transport"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/validation"

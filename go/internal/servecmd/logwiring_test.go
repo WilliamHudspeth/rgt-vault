@@ -3,8 +3,8 @@ package servecmd
 import (
 	"bufio"
 	"encoding/json"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 )
 
 // Throw-away values planted in requests. None of them may reach any log sink.
@@ -98,7 +100,7 @@ func assertNoPlanted(t *testing.T, where, text string) {
 // A hardened log file: 0600, JSON lines, no credential in the file or on
 // stderr, and a forging attempt stays inside one encoded record.
 func TestLogFileHoldsNoCredentialsAndCannotBeForged(t *testing.T) {
-	logPath := filepath.Join(t.TempDir(), "logs", "rgt-vault.log")
+	logPath := filepath.Join(secureDir(t), "logs", "rgt-vault.log")
 	r := startTLS(t, "--port", "0", "--log-file", logPath)
 	hostileTraffic(t, r)
 	r.stop()
@@ -176,7 +178,7 @@ func TestStderrLogHoldsNoCredentials(t *testing.T) {
 
 // --log-level filters both sinks; a bad level is a usage error.
 func TestLogLevel(t *testing.T) {
-	logPath := filepath.Join(t.TempDir(), "l.log")
+	logPath := filepath.Join(secureDir(t), "l.log")
 	r := startTLS(t, "--port", "0", "--log-file", logPath, "--log-level", "warn")
 	do(t, "GET", "http://"+r.addr+"/healthz", "", "")
 	r.stop()
@@ -200,7 +202,7 @@ func TestLogFileSymlinkRefused(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks need privileges on Windows")
 	}
-	dir := t.TempDir()
+	dir := secureDir(t)
 	victim := filepath.Join(dir, "victim")
 	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
@@ -222,7 +224,7 @@ func TestLogFileSymlinkRefused(t *testing.T) {
 // left logging into a closed file.
 func TestRunRestoresDefaultLogger(t *testing.T) {
 	before := slog.Default()
-	logPath := filepath.Join(t.TempDir(), "r.log")
+	logPath := filepath.Join(secureDir(t), "r.log")
 	r := startTLS(t, "--port", "0", "--log-file", logPath)
 	if slog.Default() == before {
 		t.Error("the hardened logger was not installed as the default while serving")
@@ -233,9 +235,24 @@ func TestRunRestoresDefaultLogger(t *testing.T) {
 	}
 }
 
+// The log package's own output and flags come back too (slog.SetDefault
+// redirects them and does not undo it): a leaked redirect would send every later
+// log.Printf of the process into a closed file.
+func TestRunRestoresLogPackageOutput(t *testing.T) {
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	r := startTLS(t, "--port", "0", "--log-file", filepath.Join(secureDir(t), "o.log"))
+	if log.Writer() == prevOut {
+		t.Error("log package not redirected while serving: stray log.Printf would bypass the Redactor")
+	}
+	r.stop()
+	if log.Writer() != prevOut || log.Flags() != prevFlags {
+		t.Errorf("log package output/flags not restored: %v %v", log.Writer(), log.Flags())
+	}
+}
+
 // Many requests while the file is reopened repeatedly: no race, no lost file.
 func TestLogFileConcurrentRequestsAndReopen(t *testing.T) {
-	logPath := filepath.Join(t.TempDir(), "c.log")
+	logPath := filepath.Join(secureDir(t), "c.log")
 	r := startTLS(t, "--port", "0", "--log-file", logPath)
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -257,4 +274,15 @@ func TestLogFileConcurrentRequestsAndReopen(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), "http_request") {
 		t.Fatalf("log file empty after concurrent traffic: %v\n%s", err, raw)
 	}
+}
+
+// secureDir is a fresh directory with mode 0700: the log directory check
+// refuses group-writable directories (t.TempDir() is 0775 under a umask of 002).
+func secureDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

@@ -17,13 +17,19 @@
 #      also reloads the TLS certificate; that is harmless. There is NO
 #      copytruncate: it loses lines between the copy and the truncate and keeps
 #      the file the daemon holds open.
-#   3. Because rgtvault owns the directory, logrotate must NOT act as root in it:
-#      a root-run rotation or a root `chown`/`chmod` on a glob there follows
-#      symlinks the daemon user can plant (arbitrary-file chown/chmod). This
-#      policy therefore uses `su rgtvault adm`, creates the file itself with
-#      the final mode (0600, owner rgtvault) and has no chown/chmod anywhere.
-#      logrotate runs the postrotate script as the `su` user too; the script
-#      only sends SIGHUP to the daemon's own processes and touches no file.
+#   3. Because rgtvault owns the directory, logrotate must NOT touch files there as
+#      root: a root-run rotation or a root `chown`/`chmod` on a glob there
+#      follows symlinks the daemon user can plant (arbitrary-file chown/chmod).
+#      This policy therefore uses `su rgtvault adm` (the rename and the new file
+#      are made as rgtvault), creates the file itself with the final mode (0600,
+#      owner rgtvault) and has no chown/chmod anywhere. NOTE that logrotate
+#      (3.21 verified) runs the postrotate script as ROOT, whatever `su` says: it
+#      therefore only asks systemd to send SIGHUP to the unit's main process
+#      (`systemctl kill`, which touches no file). It loops over both shipped
+#      units (rgt-vault-go.service, rgt-vault-go-file.service); rename the loop
+#      if you named your unit differently. A unit that is not running is skipped;
+#      a failed signal is reported to the journal (`logger`), because a daemon
+#      that missed the HUP keeps writing to the renamed (soon compressed) file.
 #   4. What this does NOT give you: tamper-evidence against rgtvault. It owns the
 #      directory, so it can modify or delete its own archives. Use journald (the
 #      daemon keeps writing to stderr, so the journal holds a copy it cannot
@@ -44,6 +50,10 @@
     create 0600 rgtvault adm
     sharedscripts
     postrotate
-        /usr/bin/pkill -HUP -u rgtvault -f '^/opt/rgt-vault/bin/rgt-vault serve' || true
+        for u in rgt-vault-go.service rgt-vault-go-file.service; do
+            if systemctl is-active --quiet "$u"; then
+                systemctl kill -s HUP --kill-whom=main "$u" || logger -t rgt-vault-logrotate -p daemon.err "SIGHUP to $u failed: the daemon keeps writing to the rotated log file"
+            fi
+        done
     endscript
 }

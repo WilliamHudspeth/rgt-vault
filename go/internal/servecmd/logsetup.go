@@ -28,31 +28,27 @@ type logSetup struct {
 // file as JSON lines (0600, no symlink followed, reopened on SIGHUP); stderr
 // keeps its copy so the journal still has one the daemon user cannot edit.
 func setupLogging(cfg config, env Env) (*logSetup, error) {
-	text, err := logging.New(
+	opts := []logging.Option{
 		logging.WithWriter(env.logOutput()),
 		logging.WithFormat(logging.FormatText),
 		logging.WithLevelString(cfg.logLevel),
-	)
+	}
+	if cfg.logFile != "" {
+		// One logger, one scrub per record, fanned out to both sinks.
+		opts = append(opts, logging.WithTeeFile(cfg.logFile))
+	}
+	logger, closer, err := logging.NewWithCloser(opts...)
 	if err != nil {
 		return nil, err
 	}
-	ls := &logSetup{logger: text}
+	ls := &logSetup{logger: logger}
 	if cfg.logFile != "" {
-		jsonLogger, closer, err := logging.NewWithCloser(
-			logging.WithFile(cfg.logFile),
-			logging.WithFormat(logging.FormatJSON),
-			logging.WithLevelString(cfg.logLevel),
-		)
-		if err != nil {
-			return nil, err
-		}
 		fw, ok := closer.(*logging.FileWriter)
 		if !ok {
 			_ = closer.Close()
 			return nil, errors.New("logging: --log-file did not yield a reopenable file writer")
 		}
 		ls.file = fw
-		ls.logger = logging.Multi(text, jsonLogger)
 	}
 
 	prev, prevOut, prevFlags := slog.Default(), log.Writer(), log.Flags()

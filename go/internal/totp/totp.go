@@ -26,7 +26,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"hash"
 	"io/fs"
 	"log/slog"
@@ -36,6 +35,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 )
 
 // Defaults, identical to python/totp.py.

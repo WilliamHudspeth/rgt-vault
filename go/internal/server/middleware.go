@@ -22,7 +22,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -33,6 +32,7 @@ import (
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 )
 
@@ -197,8 +197,8 @@ func (mw *Middleware) RecoverMiddleware(next http.Handler) http.Handler {
 			// data. The stack is enough to locate the fault.
 			logging.For("http").LogAttrs(r.Context(), slog.LevelError, "panic in handler",
 				slog.String(logging.FieldIncidentID, id),
-				slog.String(logging.FieldHTTPMethod, handlers.LogSafe(r.Method)),
-				slog.String(logging.FieldHTTPPath, handlers.LogSafe(r.URL.Path)),
+				slog.String(logging.FieldHTTPMethod, handlers.LogMethod(r.Method)),
+				slog.String(logging.FieldHTTPPath, handlers.LogPath(r.URL.Path)),
 				slog.String("panic_type", fmt.Sprintf("%T", rec)),
 				slog.String("stack", string(debug.Stack())))
 			if committed {
@@ -302,8 +302,8 @@ func (mw *Middleware) LoggingMiddleware(next http.Handler) http.Handler {
 		}
 		// Path only: no query string, header, cookie, client address or body.
 		logging.For("http").LogAttrs(r.Context(), lvl, "http_request",
-			slog.String(logging.FieldHTTPMethod, handlers.LogSafe(r.Method)),
-			slog.String(logging.FieldHTTPPath, handlers.LogSafe(r.URL.Path)),
+			slog.String(logging.FieldHTTPMethod, handlers.LogMethod(r.Method)),
+			slog.String(logging.FieldHTTPPath, handlers.LogPath(r.URL.Path)),
 			slog.Int(logging.FieldHTTPStatus, wrapped.statusCode),
 			slog.Float64(logging.FieldDurationMS, float64(time.Since(start).Microseconds())/1000.0))
 	})

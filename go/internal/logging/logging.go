@@ -69,6 +69,7 @@ type config struct {
 	format        Format
 	writer        io.Writer
 	filePath      string
+	teePath       string
 	level         slog.Leveler
 	levelErr      error
 	addSource     bool
@@ -112,6 +113,15 @@ func WithFile(path string) Option {
 	return func(c *config) {
 		c.filePath = path
 	}
+}
+
+// WithTeeFile additionally writes every record as JSON lines to path, with the
+// same guarantees as WithFile (0600, no symlink, reopenable). The record is
+// scrubbed and encoded ONCE and then fanned out to both sinks. Use
+// NewWithCloser: the returned closer is the *FileWriter of path. WithFile (file
+// instead of the writer) takes precedence if both are given.
+func WithTeeFile(path string) Option {
+	return func(c *config) { c.teePath = path }
 }
 
 // WithLevel sets the minimum log level (accepts slog.Level or *slog.LevelVar).
@@ -219,6 +229,14 @@ func NewWithCloser(opts ...Option) (*slog.Logger, io.Closer, error) {
 		jsonHandler = slog.NewTextHandler(out, hopts)
 	} else {
 		jsonHandler = slog.NewJSONHandler(out, hopts)
+	}
+	if cfg.teePath != "" && cfg.filePath == "" {
+		fw, err := OpenFileWriter(cfg.teePath)
+		if err != nil {
+			return nil, nil, err
+		}
+		closer = fw
+		jsonHandler = slog.NewMultiHandler(jsonHandler, slog.NewJSONHandler(fw, hopts))
 	}
 
 	var h slog.Handler = &sanitizingHandler{

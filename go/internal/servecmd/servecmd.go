@@ -730,9 +730,7 @@ func clientAuthText(m transport.ClientAuthMode) string {
 // key when TLS is on, and also re-reads them when the files change (interval >
 // 0). With neither there is nothing to do and the signal is logged and ignored,
 // never left to terminate the process. The returned function stops it.
-func watchSIGHUP(ctx context.Context, logf func(string, ...any), t *transport.ServerTLS, interval time.Duration, reopen func() error) func() {
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGHUP)
+func watchSIGHUP(ctx context.Context, sig chan os.Signal, logf func(string, ...any), t *transport.ServerTLS, interval time.Duration, reopen func() error) func() {
 	trigger := make(chan struct{}, 1)
 	if t != nil {
 		go t.Watch(ctx, trigger, interval)
@@ -776,6 +774,8 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	// vault takes a while to open (key derivation); a freeze signal sent
 	// meanwhile is buffered and applied as soon as the kill switch exists,
 	// instead of being swallowed.
+	hup := takeHUP() // SIGHUP is caught from here on; a HUP during start-up is replayed
+	defer signal.Stop(hup)
 	freezeSigs := takeFreezeSignals() // started in main when possible (CaptureFreezeSignalsEarly)
 	defer freezeSigs.Stop()
 	ls, err := setupLogging(cfg, env)
@@ -969,7 +969,7 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	if ls.file != nil {
 		reopen = ls.file.Reopen
 	}
-	stopSig := watchSIGHUP(watchCtx, logf, tlsSrv, cfg.tls.ReloadInterval, reopen)
+	stopSig := watchSIGHUP(watchCtx, hup, logf, tlsSrv, cfg.tls.ReloadInterval, reopen)
 	defer stopSig()
 
 	errCh := make(chan error, 1)

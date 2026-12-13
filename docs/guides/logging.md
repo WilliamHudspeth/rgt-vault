@@ -39,7 +39,12 @@ With `--log-file`:
 
 - The file is created with mode **0600**, opened `O_NOFOLLOW` (a symlink at the path is refused, nothing is written
   through it), and a missing directory is created 0700. A path that is a directory, a FIFO or a device is refused. An
-  existing file with a looser mode is tightened to 0600.
+  existing file with a looser mode is tightened to 0600, but a file **owned by another user** is refused (it would
+  stay readable by its owner whatever its mode).
+- The directory and every parent must be owned by the daemon user or root and **not group- or world-writable**
+  (checked on open and again on every reopen; symlinks in the parents are resolved and the resolved path is used).
+  `/var/log/rgt-vault` from `LogsDirectory=` (0750) passes. A directory you own that is group-writable (typical with
+  a umask of 002: `~/logs` is 0775) is refused with the fix in the message: `chmod go-w DIR`.
 - Records are single-line JSON with `time` (UTC, RFC 3339 nano), `level`, `msg` and typed fields (`component`,
   `http_method`, `http_path`, `http_status`, `duration_ms`, `incident_id`, `event`, `agent`, …).
 - **SIGHUP reopens the file** (`logging.FileWriter.Reopen`): rename or remove the active file, send SIGHUP, and the
@@ -47,7 +52,13 @@ With `--log-file`:
   the daemon keeps writing to the file it already has and logs the failure to stderr.
 - The same SIGHUP still reloads the TLS certificate when `--tls-cert` is set (see [TLS](tls.md)); one signal does
   both. With neither TLS nor `--log-file`, SIGHUP is logged and ignored. SIGUSR1/SIGUSR2 (the kill switch) are not
-  touched.
+  touched. SIGHUP is caught from the very start of the process (a rotation that fires while the vault is still
+  opening is replayed once the handler is attached, not fatal).
+- **Windows has no SIGHUP**: `--log-file` works there, but the file is never reopened, so it cannot be rotated by an
+  external tool while the daemon runs; rotate it by restarting the service, or use the stderr/service log.
+- Values a client controls (the request path, the method, error text, event details) are cut to a few hundred bytes
+  **before** they are scrubbed (`…[TRUNCATED n]`), so a 16 KB URL cannot be used to burn CPU in the log, and a
+  43/44-character token-looking path segment is replaced by `[REDACTED]`.
 
 ## systemd and rotation
 
@@ -73,12 +84,17 @@ sudo logrotate --debug /etc/logrotate.d/rgt-vault      # dry run
 ```
 
 `deploy/logrotate.d/rgt-vault` rotates daily and keeps 90 days. The method is **rename + create + SIGHUP**:
-logrotate renames the file, creates an empty one (`create 0600 rgtvault adm`), and its `postrotate` sends SIGHUP to
-`rgt-vault serve`, which reopens the path. Two rules keep the user-owned directory safe:
+logrotate renames the file, creates an empty one (`create 0600 rgtvault adm`), and its `postrotate` asks systemd to
+send SIGHUP to the unit's main process (`systemctl kill -s HUP --kill-whom=main`, for `rgt-vault-go.service` and
+`rgt-vault-go-file.service`; edit the loop if your unit has another name). The daemon reopens the path. If the signal
+cannot be sent, `postrotate` writes an error to the journal (`logger -t rgt-vault-logrotate`): a daemon that missed the
+HUP keeps writing to the renamed file. Two rules keep the user-owned directory safe:
 
-- logrotate runs as the service user (`su rgtvault adm`), never as root in that directory: a root-run rotation, or a
-  root `chown`/`chmod` on a glob there, follows symlinks the daemon user can plant and so changes the owner or mode
-  of an arbitrary file. The policy has no `chown`/`chmod`; the daemon makes its own file 0600.
+- The files are rotated as the service user (`su rgtvault adm`), never as root in that directory: a root-run
+  rotation, or a root `chown`/`chmod` on a glob there, follows symlinks the daemon user can plant and so changes the
+  owner or mode of an arbitrary file. The policy has no `chown`/`chmod`; the daemon makes its own file 0600. (logrotate
+  itself runs the `postrotate` script as root whatever `su` says, which is why it only signals through systemd and
+  touches no file.)
 - There is no `copytruncate`: it loses the lines written between the copy and the truncate, and leaves the daemon
   holding the old file. (Releases before RGT-512 had no reopen and used it; the daemon now reopens on SIGHUP.)
 
