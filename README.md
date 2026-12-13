@@ -212,8 +212,10 @@ The honest version, in full, is [Trust boundary](docs/concepts/trust-boundary.md
 - **A kill switch.** `serve --freeze-file PATH` (or `SIGUSR1`) makes every vault operation and agent call
   answer `503 VaultFrozen` on the next request, and pending approvals are denied; the operator can still read
   and verify the audit log. There is no HTTP or MCP endpoint that unfreezes, so an agent cannot lift it through
-  the vault. Run agents as a different OS user: whoever can delete the freeze file lifts the freeze.
-  `SIGUSR1`/`SIGUSR2` are Unix-only and a restart clears them; use the file for a durable freeze.
+  the vault. The freeze is lifted only when neither the signal state nor the freeze file asserts it:
+  `SIGUSR2` clears the signal state, deleting the file clears the file. Run agents as a different OS user so
+  they cannot delete the file. Signals are Unix-only and a restart clears the signal state; use the file for
+  a durable freeze.
   [How it works](docs/concepts/security-model.md#kill-switch-freeze).
 - **Honeytokens and honey capabilities.** Decoy names nobody legitimate asks for; touching one is refused and
   raises a critical audit row and security event.
@@ -240,8 +242,9 @@ The honest version, in full, is [Trust boundary](docs/concepts/trust-boundary.md
   judge intent.
 - **The approval prompt shows who, which secret and why, not the destination** (showing it is not yet
   implemented). The destination list is what stops a bad URL, not the human.
-- **Rollback is not detected.** Restoring a matched old `vault.db` and `keychain.json` pair (a backup) is
-  not noticed: their key epochs agree. Only a stale `keychain.json` next to a current database fails closed.
+- **Rollback of a matched pair is not detected.** A mismatched pair fails closed in both directions (a stale
+  `keychain.json` with a current database, or the reverse). But restoring a matched old `vault.db` **and**
+  `keychain.json` (a backup) is not noticed: their key epochs agree.
 - **The `file` master-key provider is weaker than the TPM or the OS keyring at rest**: anyone who can read the
   key file and the vault can open it. Use it for CI, containers and demos, or deliver it as an encrypted
   systemd credential.

@@ -347,7 +347,7 @@ Revoke the token after the demo, and delete `gh.pat` (a copy is kept at `$DEMO/u
 - **An allowed agent, purpose and host is allowed.** The vault limits the blast radius; it does not judge
   intent, so prompt injection that stays inside the policy stays inside the policy.
 - **Do not show or claim:** a kill switch (not in this kit: RGT-540, PR #76, is in review and not merged; see
-  the optional beat above), policy `ttl` (not enforced), anything on Windows or macOS as tested here, the
+  the optional beat above), policy `ttl` (not enforced), anything on Windows or macOS as tested here,
   anything the top-level README's "What is and is not guaranteed" list does not say, or "zero trust"/"hardware
   root of trust".
 - **Python:** the Python line is end-of-life; this kit is the Go server only.

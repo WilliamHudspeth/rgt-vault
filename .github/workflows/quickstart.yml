@@ -45,5 +45,5 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - name: Check local links in the docs index and the getting-started pages
+      - name: Check local links in README.md, go/README.md, the docs index and the getting-started pages
         run: scripts/check_links.sh README.md go/README.md docs/README.md docs/getting-started/*.md
