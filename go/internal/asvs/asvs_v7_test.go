@@ -820,10 +820,14 @@ func TestRealServerAuthAuthzSeparationInjectionAndErrorSanitization(t *testing.T
 		}
 	}
 
-	// Global RecoverMiddleware on handler nil-Vault panic. An authenticated
-	// vault route is the trigger: unauthenticated /healthz no longer touches
-	// the vault.
-	panicRouter := server.NewRouter(&handlers.Handlers{}, server.NewStoreMiddleware(tokStore))
+	// Global RecoverMiddleware on a handler panic. An authenticated route is
+	// the trigger (unauthenticated /healthz skips the freeze gate). The panic
+	// is raised explicitly, not by a nil dereference: recovering a hardware
+	// fault corrupts the Go heap on Windows runners with AMX (RGT-506,
+	// golang/go#81238).
+	panicRouter := server.NewRouter(&handlers.Handlers{Frozen: func() bool {
+		panic("synthetic handler panic")
+	}}, server.NewStoreMiddleware(tokStore))
 	recPanic := send(panicRouter, "GET", "/v1/secrets", agentTok, "")
 	if recPanic.Code != http.StatusInternalServerError {
 		t.Fatalf("panic status = %d, want 500", recPanic.Code)

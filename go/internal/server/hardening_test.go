@@ -409,11 +409,21 @@ func TestRouterRecoversHandlerPanic(t *testing.T) {
 	log.SetOutput(io.Discard)
 	ts := auth.NewTokenStore(filepath.Join(t.TempDir(), "t"))
 	_ = ts.Write("tok")
-	// A nil Vault makes an authenticated vault route panic (nil deref) -> proves
-	// the router wires recover. (/healthz no longer touches the vault when
-	// unauthenticated, so it cannot be the trigger.)
-	h := NewRouter(&handlers.Handlers{}, NewMiddleware(ts))
+	// An authenticated route whose FreezeGate hook panics proves the router
+	// wires recover. The panic is raised explicitly (a software panic), NOT
+	// by dereferencing a nil Vault: a nil dereference is a hardware fault
+	// (an access violation on Windows), and recovering one on a Windows
+	// runner with AMX corrupts the Go heap (RGT-506, golang/go#81238), which
+	// crashed this package's tests intermittently.
+	reached := false
+	h := NewRouter(&handlers.Handlers{Frozen: func() bool {
+		reached = true
+		panic("synthetic handler panic")
+	}}, NewMiddleware(ts))
 	rec := do(h, "GET", "/v1/secrets", "tok", nil, "")
+	if !reached {
+		t.Fatal("the request did not reach the panicking hook: the test no longer exercises the router's recover")
+	}
 	if rec.Code != 500 || mustJSONError(t, rec)["incident_id"] == "" {
 		t.Errorf("router did not recover: %d %s", rec.Code, rec.Body.String())
 	}
