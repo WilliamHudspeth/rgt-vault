@@ -113,6 +113,14 @@ func runCapTokenKeygen(outPriv, outPub string, resume bool, out io.Writer) error
 	if err != nil {
 		return err
 	}
+	// RGT-546: serve and mint load the pair back through checks that refuse a
+	// public key in a folder others can write to; check it BEFORE writing
+	// anything, so a refusal leaves no file behind and a rerun is not blocked.
+	if !privExists || !pubExists {
+		if err := secfile.CheckCreatable(filepath.Dir(pubPath)); err != nil {
+			return fmt.Errorf("public key folder: serve would refuse a public key here: %w (nothing was created)", err)
+		}
+	}
 	if resume {
 		return resumeCapTokenKeygen(privPath, pubPath, privExists, pubExists, out)
 	}

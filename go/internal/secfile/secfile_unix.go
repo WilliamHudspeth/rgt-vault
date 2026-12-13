@@ -22,12 +22,12 @@ func openChecked(path string, opts Options) (*os.File, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	resolved, err := filepath.EvalSymlinks(abs)
+	resolved, err := ResolveLinks(abs) // every link's own folder is checked, not just the target's
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, 0, fmt.Errorf("%s: %w", path, fs.ErrNotExist)
 		}
-		return nil, 0, fmt.Errorf("resolve %s: %w", path, err)
+		return nil, 0, err
 	}
 	if err := checkDirChain(filepath.Dir(resolved)); err != nil {
 		return nil, 0, err

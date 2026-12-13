@@ -9,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"runtime"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
@@ -135,25 +134,25 @@ func privateKeyRefusal(err error) string {
 	return err.Error()
 }
 
-// readPublicKeyFile reads a public key file after checking the folders it is
-// reached through: the directory it is named in and, when the name is a
-// symlink, the directory of the file it points to. Both must pass
-// secfile.CheckDir (owned by the user or root, not writable by group or
-// others, ancestors included): otherwise someone who can write there can
-// swap the key or re-point the link.
+// readPublicKeyFile reads a public key file after checking every folder it
+// is reached through: the folder of EVERY symlink on the way (a link, a
+// directory link in the middle of the path, each hop of a chain: whoever can
+// write where a link lives can re-point it) and the folder of the final file.
+// All must pass secfile's directory checks (owned by the user or root, not
+// writable by group or others, ancestors included), except that a root-owned
+// sticky folder, such as the root of a Kubernetes/Docker secret mount, is
+// accepted for a link or a file owned by root or the user, because nobody else
+// can remove or rename it there (secfile.ResolveLinks, secfile.CheckEntryDir).
 func readPublicKeyFile(path string) ([]byte, error) {
-	abs, err := filepath.Abs(path)
+	resolved, err := secfile.ResolveLinks(path)
 	if err != nil {
-		return nil, keyErr(path, "cannot resolve")
-	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return nil, keyErr(path, "cannot open")
-	}
-	for _, dir := range []string{filepath.Dir(abs), filepath.Dir(resolved)} {
-		if err := secfile.CheckDir(dir); err != nil {
-			return nil, keyErr(path, "unsafe directory: "+err.Error())
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, keyErr(path, "cannot open")
 		}
+		return nil, keyErr(path, "unsafe directory: "+err.Error())
+	}
+	if err := secfile.CheckEntryDir(resolved); err != nil {
+		return nil, keyErr(path, "unsafe directory: "+err.Error())
 	}
 	return readKeyFile(resolved, 0o022)
 }

@@ -515,8 +515,8 @@ func (p *FileProvider) ConfirmMasterSecret(vaultID string, master []byte) error 
 		return fmt.Errorf("%w: master key file %s is bound to vault %s, not %s", ErrMasterSecretUnavailable, p.path, owner, vaultID)
 	}
 	prev := PrevPath(p.path)
+	p.cleanStaleFiles(prev)
 	if _, err := os.Lstat(prev); err != nil {
-		p.removeStalePrevOwner(prev)
 		return nil // nothing to remove: no lock needed (if .prev appears now, it is not removed)
 	}
 	unlock := func() {}
@@ -551,17 +551,36 @@ func (p *FileProvider) ConfirmMasterSecret(vaultID string, master []byte) error 
 	return nil
 }
 
-// removeStalePrevOwner removes <key>.prev.vault-id when no <key>.prev exists:
-// a crash between writing the record and creating .prev leaves it behind
-// (RotateMasterSecret writes the record first). It is harmless, the next
-// rotation overwrites it, but it is cleaned on the next open. A rotation in
-// progress elsewhere holds <key>.lock between the record and .prev, so the
-// removal happens only under that lock and after looking at .prev again. When
-// the lock is not free or the directory is read-only it does nothing. No lock
-// (and no lock file) is needed in the usual case, where there is no record.
-func (p *FileProvider) removeStalePrevOwner(prev string) {
+// cleanStaleFiles removes what a crash can leave beside the key:
+//   - <key>.prev.vault-id when no <key>.prev exists: a crash between writing
+//     the record and creating .prev (RotateMasterSecret writes the record
+//     first). It is harmless, the next rotation overwrites it;
+//   - the temp files of secfile.ReplaceSecret (".<name>.tmp-<random>") of the
+//     key and of that record, left by a process killed between creating the
+//     temp file and renaming it. They hold key material (or its record).
+//
+// A rotation (or seal --force) elsewhere holds <key>.lock while it writes
+// those files, so the removal happens only under that lock, after looking
+// again; when the lock is not free, or the directory is read-only, nothing is
+// done. No lock (and no lock file) is needed in the usual case, where there is
+// nothing to clean.
+func (p *FileProvider) cleanStaleFiles(prev string) {
+	dir, base := filepath.Dir(p.path), filepath.Base(p.path)
 	owner := PrevOwnerPath(p.path)
-	if _, err := os.Lstat(owner); err != nil {
+	temps := func() []string {
+		var out []string
+		for _, pat := range []string{"." + base + ".tmp-*", "." + base + ".prev.vault-id.tmp-*"} {
+			m, _ := filepath.Glob(filepath.Join(dir, pat))
+			out = append(out, m...)
+		}
+		return out
+	}
+	_, ownerErr := os.Lstat(owner)
+	staleOwner := ownerErr == nil
+	if _, err := os.Lstat(prev); err == nil {
+		staleOwner = false
+	}
+	if !staleOwner && len(temps()) == 0 {
 		return
 	}
 	if p.held == nil {
@@ -571,10 +590,16 @@ func (p *FileProvider) removeStalePrevOwner(prev string) {
 		}
 		defer unlock()
 	}
-	if _, err := os.Lstat(prev); err == nil {
-		return // .prev appeared while the lock was taken: not stale
+	if staleOwner {
+		if _, err := os.Lstat(prev); err != nil { // .prev may have appeared while the lock was taken
+			_ = os.Remove(owner)
+		}
 	}
-	_ = os.Remove(owner)
+	for _, t := range temps() {
+		if fi, err := os.Lstat(t); err == nil && fi.Mode().IsRegular() {
+			_ = os.Remove(t)
+		}
+	}
 }
 
 // RecoveryHint says how to roll back to the previous key.

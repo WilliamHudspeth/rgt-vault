@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -239,4 +240,87 @@ func TestKeyLockAcrossProcesses(t *testing.T) {
 		t.Fatalf("rotation after the lock holder was killed: %v", err)
 	}
 	_ = a.Close()
+}
+
+// RGT-546 review LOW-3: the stale .prev.vault-id is removed only if .prev is
+// STILL absent once the lock is taken. Here the "rotation elsewhere" finishes
+// (creates .prev) while the open waits for the lock: the record belongs to it.
+func TestStaleOwnerRecheckedUnderLock(t *testing.T) {
+	_, b, path, key := boundPair(t)
+	if err := secfile.ReplaceSecret(PrevOwnerPath(path), []byte("vault-1\n")); err != nil {
+		t.Fatal(err)
+	}
+	old := confirmLockTimeout
+	t.Cleanup(func() { confirmLockTimeout = old })
+	confirmLockTimeout = 10 * time.Second
+
+	unlock, err := secfile.Lock(LockPath(path)) // the rotation, between the record and .prev
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	// The open holds a key that is not the current one (the rotation changes
+	// it), so it keeps .prev and its record instead of confirming them.
+	stale := append([]byte(nil), key...)
+	stale[0] ^= 0xff
+	go func() { done <- b.ConfirmMasterSecret("vault-1", stale) }()
+	time.Sleep(400 * time.Millisecond) // the open is now waiting for the lock
+	if err := secfile.CreateSecret(PrevPath(path), []byte("old key material")); err != nil {
+		t.Fatal(err)
+	}
+	unlock() // the rotation is done; the open gets the lock
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the open did not return")
+	}
+	if _, err := os.Lstat(PrevOwnerPath(path)); err != nil {
+		t.Fatalf("the record of a .prev that appeared meanwhile was removed: %v", err)
+	}
+}
+
+// RGT-546 review nit: the temp files of ReplaceSecret that a kill -9 left
+// beside the key (they hold key material) are removed on the next open, under
+// the key lock only.
+func TestConfirmCleansOrphanTempFiles(t *testing.T) {
+	_, b, path, key := boundPair(t)
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	orphans := []string{
+		filepath.Join(dir, "."+base+".tmp-0123456789abcdef"),
+		filepath.Join(dir, "."+base+".prev.vault-id.tmp-0123456789abcdef"),
+	}
+	other := filepath.Join(dir, "."+base+"x.tmp-0123456789abcdef") // not ours
+	for _, f := range append(append([]string{}, orphans...), other) {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gone := func(f string) bool { _, err := os.Lstat(f); return errors.Is(err, os.ErrNotExist) }
+
+	unlock, err := secfile.Lock(LockPath(path)) // a rotation that may be writing one
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ConfirmMasterSecret("vault-1", key); err != nil {
+		t.Fatal(err)
+	}
+	if gone(orphans[0]) || gone(orphans[1]) {
+		t.Fatal("temp files removed while another process held the key lock")
+	}
+	unlock()
+	if err := b.ConfirmMasterSecret("vault-1", key); err != nil {
+		t.Fatal(err)
+	}
+	if !gone(orphans[0]) || !gone(orphans[1]) {
+		t.Fatal("orphan temp files survived an open")
+	}
+	if gone(other) {
+		t.Fatal("a file that is not a temp file of this key was removed")
+	}
+	if got, err := b.GetMasterSecret(); err != nil || string(got) != string(key) {
+		t.Fatalf("key damaged: %v", err)
+	}
 }

@@ -168,7 +168,12 @@ handle, never with a separate stat before the open. Each refusal names the fix (
 
 Linux and macOS (in the style of OpenSSH StrictModes):
 
-- The path is resolved once, so the symlink chains of Kubernetes/Docker secret mounts work.
+- Symlinks are followed one at a time, and the folder every link lives in (a link to the key, a link to a
+  directory in the middle of the path, each hop of a chain) must pass the same directory checks as the key's
+  own folder, because whoever can write there can re-point the link. One exception: a **root-owned sticky
+  folder** (the root of a Kubernetes/Docker secret mount is one, mode 1777) is accepted for a link that root or
+  you own, since nobody else can remove or rename it there. The key itself must still sit in a folder that
+  passes the checks below (the timestamped `..2026_…` directory of a Kubernetes mount does).
 - The key's own directory must be owned by you or root and must not be group- or world-writable.
 - Every ancestor directory up to `/` follows the same rule. A root-owned sticky directory such as `/tmp` is
   accepted as an ancestor, never as the key's own directory.
@@ -196,6 +201,24 @@ check above would refuse it (group bits show the ACL mask), so **for the credent
 accepts a file that is owned by root, has mode at most 0440, sits in a root-owned directory (and passes the
 directory chain checks) on a read-only tmpfs or ramfs (checked with `fstatfs`), and passes every other file
 check. Verified with systemd 255 (`systemd-run -p User=… -p LoadCredential=rgt-vault-master:…`).
+
+#### Containers (Kubernetes/Docker secrets)
+
+A mounted secret is usually root-owned, and Kubernetes sets its
+mode (`defaultMode`) and group (`fsGroup`), so a key that a non-root process may read is group-readable, which
+the "no group or other bits" rule refuses (`chmod 600` cannot be done on a read-only mount). Two layouts work:
+
+1. Run the container as root and mount the secret with `defaultMode: 0400`
+   (`secret.defaultMode: 256`). The key is then owned by the user that reads it, with no group or other bits.
+2. Keep a non-root user and add an init container that copies the secret into an `emptyDir` (mode 0700, owned
+   by that user: `securityContext.fsGroup` unset, `chown`/`chmod 0400` in the init container) and point
+   `--master-key-file` / `--harness-key-file` at the copy.
+
+Not accepted: a root-owned 0440 file with `fsGroup`, because rgt-vault cannot tell a group that holds only the
+service from a group that holds other users; accepting it would make the mode check meaningless. (The systemd
+credential exception above is allowed only because systemd's ACL, tmpfs and ownership can be checked.)
+The same applies to `serve --harness-key-file` (a systemd `LoadCredential=` key is accepted like the master
+credential). The public keys of `--harness-pubkey-file` are not secret: world-readable is fine there.
 
 ### Provisioning and migration
 

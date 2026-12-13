@@ -239,18 +239,29 @@ func NewProviderWith(name string, o ProviderOptions) (vault.MasterProvider, erro
 // `captoken mint --hmac-key-file`).
 const maxHarnessKeyFile = 4 << 10
 
+// containerKeyAdvice is added to a refusal of the HMAC key file. A container
+// secret mount often cannot satisfy chmod 600, so the way out is named.
+const containerKeyAdvice = " (in a container the key must be owned by the user the server runs as, mode 0400 or " +
+	"0600: run the server as root with the secret mounted with defaultMode 0400, or copy it into a 0700 " +
+	"emptyDir with an init container; a systemd LoadCredential= key is accepted as it is; see docs/guides/providers.md)"
+
 // readTrimmed reads a secret key file through secfile.OpenSecret, as `captoken
 // mint --hmac-key-file` does (RGT-546): owned by the user or root, not
-// accessible to group or others, a single hard link, and a directory chain
-// nobody else can write to; on Windows an owner-only ACL. A 0644 HMAC key is refused. Surrounding whitespace is
-// trimmed.
+// accessible to group or others, a single hard link, a directory chain
+// nobody else can write to (and the same for the folder of every symlink on
+// the way); on Windows an owner-only ACL. A 0644 HMAC key is refused. A
+// systemd credential (LoadCredential=) is accepted like the file provider
+// accepts one. Surrounding whitespace is trimmed.
 func readTrimmed(path, what string) ([]byte, error) {
 	p, err := ExpandHome(path)
 	if err != nil {
 		return nil, err
 	}
-	b, err := secfile.OpenSecret(p, secfile.Options{MaxSize: maxHarnessKeyFile})
+	b, err := secfile.OpenSecret(p, secfile.Options{MaxSize: maxHarnessKeyFile, Credential: true})
 	if err != nil {
+		if errors.Is(err, secfile.ErrInsecure) {
+			return nil, fmt.Errorf("read %s: %w%s", what, err, containerKeyAdvice)
+		}
 		return nil, fmt.Errorf("read %s: %w", what, err)
 	}
 	defer clear(b)

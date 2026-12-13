@@ -171,6 +171,12 @@ jobs:
         run: |
           out=$(go test -count=1 -v -run 'TestLockRefusesReparseAndDir' ./internal/secfile 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
+          # A renamed or filtered test prints "no tests to run" and exits 0: the
+          # test must be seen to PASS, and not to have skipped its symlink row.
+          if ! echo "$out" | grep -q -- "--- PASS: TestLockRefusesReparseAndDir"; then
+            echo "::error::TestLockRefusesReparseAndDir did not run and pass (renamed, moved or filtered out?)"
+            exit 1
+          fi
           if echo "$out" | grep -q "skipping the reparse row"; then
             echo "::error::the Windows reparse-point row of TestLockRefusesReparseAndDir was skipped (symlinks not permitted on this runner)"
             exit 1

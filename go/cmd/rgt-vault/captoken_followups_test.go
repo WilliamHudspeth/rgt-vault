@@ -96,3 +96,66 @@ func TestCapTokenKeygenResume(t *testing.T) {
 		}
 	}
 }
+
+// RGT-546 review LOW-2: a folder that serve/mint would refuse for the public
+// key (group-writable under umask 002) is reported BEFORE anything is
+// written, so no private key is left behind and a rerun is not refused
+// because "both files exist".
+func TestCapTokenKeygenChecksPublicFolderFirst(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX modes, non-root")
+	}
+	isolateEnv(t)
+	dir := privateDir(t)
+	gw := filepath.Join(dir, "gw")
+	if err := os.Mkdir(gw, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(gw, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	priv, pub := filepath.Join(dir, "a.key"), filepath.Join(gw, "a.pub")
+	code, _, stderr := runCLI(t, "", "captoken", "keygen", "--out-private", priv, "--out-public", pub)
+	if code == 0 || !strings.Contains(stderr, "nothing was created") || !strings.Contains(stderr, "group-writable") {
+		t.Fatalf("keygen into a group-writable folder: %d %q", code, stderr)
+	}
+	for _, p := range []string{priv, pub} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s was written before the folder check: %v", p, err)
+		}
+	}
+	// A not-yet-existing subfolder of a safe folder is fine.
+	if err := os.Chmod(gw, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runCLI(t, "", "captoken", "keygen", "--out-private", priv, "--out-public", filepath.Join(gw, "new", "a.pub")); code != 0 {
+		t.Fatalf("keygen into a safe folder: %d %q", code, stderr)
+	}
+}
+
+// RGT-546 review LOW-2: `init --harness-key-file` in such a folder says so up
+// front and creates nothing (it used to write the key and let serve refuse it).
+func TestInitHarnessKeyFolderCheckedFirst(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX modes, non-root")
+	}
+	e := newVaultEnv(t)
+	gw := filepath.Join(e.dir, "gw")
+	if err := os.Mkdir(gw, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(gw, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	hk := filepath.Join(gw, "harness.key")
+	code, _, stderr := runCLI(t, "", e.args(e.initArgs("--harness-key-file", hk)...)...)
+	if code == 0 || !strings.Contains(stderr, "serve would refuse") || !strings.Contains(stderr, "nothing was created") {
+		t.Fatalf("init into a group-writable folder: %d %q", code, stderr)
+	}
+	if _, err := os.Lstat(hk); !os.IsNotExist(err) {
+		t.Fatalf("harness key written: %v", err)
+	}
+	if _, err := os.Stat(e.db); !os.IsNotExist(err) {
+		t.Fatalf("the vault was created before the harness key folder was checked: %v", err)
+	}
+}

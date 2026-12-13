@@ -146,6 +146,19 @@ func runInit(cmd *cobra.Command, vf *servecmd.VaultFlags, o initOptions, out io.
 			"(the default is the per-agent token store)")
 	}
 
+	// RGT-546: serve refuses a harness key in a folder that group or others
+	// can write to (a umask of 002 makes a new folder group-writable). Say so
+	// now, before anything is written, instead of at the first serve.
+	if o.harnessKeyFile != "" {
+		hp, err := server.ExpandHome(o.harnessKeyFile)
+		if err != nil {
+			return err
+		}
+		if err := secfile.CheckCreatable(filepath.Dir(hp)); err != nil {
+			return fmt.Errorf("--harness-key-file %s: serve would refuse a key in this folder: %w (nothing was created)", hp, err)
+		}
+	}
+
 	// The vault first: if the master-secret provider is unusable nothing
 	// else has been written yet.
 	if !o.tokensOnly {

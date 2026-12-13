@@ -1,0 +1,27 @@
+//go:build !unix
+
+package secfile
+
+import (
+	"os"
+	"path/filepath"
+)
+
+// ResolveLinks resolves symlinks. Windows refuses a reparse point in the
+// secret file itself and in its directory (see [CheckDir]); there is no
+// per-hop owner check.
+func ResolveLinks(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
+}
+
+// CheckEntryDir checks the folder of the resolved file path.
+func CheckEntryDir(path string) error {
+	if _, err := os.Lstat(path); err != nil {
+		return err
+	}
+	return CheckDir(filepath.Dir(path))
+}

@@ -7,8 +7,11 @@
 // is read.
 //
 // Unix (Linux, macOS), in the style of OpenSSH StrictModes:
-//   - the path is resolved once (filepath.EvalSymlinks), so the symlink chains
-//     of Kubernetes/Docker secret mounts work;
+//   - symlinks are resolved one at a time ([ResolveLinks]) so the symlink
+//     chains of Kubernetes/Docker secret mounts work, and the folder every
+//     link lives in must pass the directory checks below too (whoever can write
+//     there can re-point the link), except that a root-owned sticky folder (the
+//     root of such a mount) is accepted for a link owned by root or the euid;
 //   - the key's own directory must be owned by the euid or root and must not
 //     be group/world-writable;
 //   - every ancestor directory up to / must be owned by the euid or root and

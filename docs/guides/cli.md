@@ -472,8 +472,16 @@ curl -s -H "Authorization: Bearer $BOT_TOKEN" -H 'Content-Type: application/json
   root, 0600 or stricter, one hard link, in a directory chain only you or root can write to; on Windows the
   file's ACL must name only you, SYSTEM and Administrators (`icacls FILE /inheritance:r /grant:r "%USERNAME%:F"
   /grant:r SYSTEM:F` fixes it). A public key file (`--harness-pubkey-file`) may be world-readable but not
-  writable by group or others, and neither it, nor the symlink you name it by, may sit in a directory anyone
-  else can write to (on Windows only "a real directory, not a reparse point" is checked for it).
+  writable by group or others, and no folder it is reached through (the folder of the file, and the folder of
+  every symlink on the way, ancestors included) may be one anyone else can write to. A root-owned sticky
+  folder, such as the root of a Kubernetes/Docker secret mount, is accepted for a link or file owned by root
+  or you. On Windows only "a real directory, not a reparse point" is checked for it.
+- In a container a mounted HMAC or private key is often group-readable and therefore refused: run as root with
+  `defaultMode: 0400`, or copy it into a 0700 `emptyDir` with an init container (details:
+  [providers.md](providers.md#containers-kubernetesdocker-secrets)). A systemd `LoadCredential=` key is
+  accepted as it is.
+- `init --harness-key-file` and `captoken keygen --out-public` check the target folder first and create nothing
+  if `serve` or `mint` would refuse the key there (for example a group-writable folder under `umask 002`).
 - An empty `--harness-pubkey-file ""` or an empty entry in `RGT_VAULT_HARNESS_PUBKEY_FILE` (a stray `:`, `;;`)
   is refused at start-up, not skipped.
 - Tokens are single-use: the server remembers each token id until it expires, so mint one per call. A restart

@@ -39,7 +39,8 @@ func TestStackHarnessKeyPermissions(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err := openCapStack(t, StackOptions{HarnessKeyFile: hk})
-		if err == nil || !errors.Is(err, secfile.ErrInsecure) || !strings.Contains(err.Error(), "chmod 600") {
+		if err == nil || !errors.Is(err, secfile.ErrInsecure) || !strings.Contains(err.Error(), "chmod 600") ||
+			!strings.Contains(err.Error(), "defaultMode 0400") || !strings.Contains(err.Error(), "init container") {
 			t.Errorf("HMAC key with mode %v: %v", mode, err)
 		}
 		if err != nil && strings.Contains(err.Error(), strings.Repeat(key, 8)) {
@@ -86,4 +87,46 @@ func TestStackHarnessKeyPermissions(t *testing.T) {
 		t.Errorf("public key in a group-writable folder: %v", err)
 	}
 	_ = os.Chmod(dir, 0o700)
+}
+
+// RGT-546 review: the HMAC key reached through a symlink is checked at every
+// hop, so a link in a folder anyone can write to (re-pointable) is refused.
+func TestStackHarnessKeyThroughLinks(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root: ownership rules differ")
+	}
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(name string, mode os.FileMode) string {
+		d := filepath.Join(root, name)
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(d, mode); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	safe, ww, safe2 := mk("safe", 0o700), mk("ww", 0o777), mk("safe2", 0o700)
+	hk := filepath.Join(safe, "harness.key")
+	if err := os.WriteFile(hk, []byte(strings.Repeat("ab", 32)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hk, filepath.Join(safe2, "ok.key")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openCapStack(t, StackOptions{HarnessKeyFile: filepath.Join(safe2, "ok.key")}); err != nil {
+		t.Fatalf("a link in a safe folder: %v", err)
+	}
+	if err := os.Symlink(hk, filepath.Join(ww, "k")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(ww, "k"), filepath.Join(safe2, "bad.key")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openCapStack(t, StackOptions{HarnessKeyFile: filepath.Join(safe2, "bad.key")}); !errors.Is(err, secfile.ErrInsecure) {
+		t.Errorf("a chain with a hop in a 0777 folder: %v", err)
+	}
 }
