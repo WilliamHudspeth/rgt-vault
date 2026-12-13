@@ -244,8 +244,15 @@ schemes, userinfo in the URL, and numeric or IDN host forms are always refused.
   `DestinationRefusedError`: for the first URL, every redirect hop, the name handed
   to the dial and the address the name resolved to. A loopback or wildcard bind
   covers every loopback name and address for that port; a wildcard bind also covers
-  the machine's interface addresses. A named non-loopback address that is not on
-  the machine (a load balancer in front of the vault) is not recognised.
+  the machine's interface addresses. An own address given as a NAME (library
+  `Config.OwnAddresses`; `serve` registers the bound IP) is also matched by what it
+  resolves to (looked up with the actions' resolver, cached for 30 s). A name that
+  is not an address of this machine (a load balancer in front of the vault) is not
+  recognised. A malformed own address (no port, an unbracketed IPv6 host, a bad port)
+  is an error at start-up, never skipped: `serve` fails, and so does
+  `NewBuiltinRegistry`.
+- `Config.MaxResponseBytes` is limited to 64 MiB (`MaxResponseBytesLimit`): the
+  response is held and scrubbed in memory.
 - **Webhook URLs: a validator exists, wiring is not done yet.**
   `netguard.CheckOutboundURL(url, allowInsecure)` is the check (https, or http to
   loopback, no userinfo, valid port). Nothing calls it yet: `hooks.NewWebhookHook`
@@ -269,8 +276,8 @@ occurrence of the leased secret in the response with the fixed marker `[REDACTED
   and MIME-wrapped base64 are found; also percent-encoded, as in a query string, and
   with PHP-style `\/`), hex, percent-encoding (including `encodeURIComponent`,
   every-byte `%XX`, either case, and one level of double encoding), JSON string
-  escaping (`\/`, `<`, every character as `\u00XX`, JSON inside JSON), HTML
-  entities, UTF-16LE and UTF-16BE text, and the secret broken by ASCII whitespace
+  escaping (`\/`, `\u003c`, every character as `\u00XX`, JSON inside JSON), HTML
+  entities (the escapers of Go, Python, PHP and XML: named, decimal and hex, either case, and every character as a numeric entity), UTF-16LE and UTF-16BE text, and the secret broken by ASCII whitespace
   anywhere (header line folding, wrapped values). Matching ignores ASCII case.
 - **Marker:** always the same text, `[REDACTED]`. It does not carry the secret's
   length, but the replacement still changes the size of the text, so anything that
@@ -300,13 +307,17 @@ occurrence of the leased secret in the response with the fixed marker `[REDACTED
   body withheld (`body_text` is empty and the result has `"body_withheld":
   "content-encoding"`): a compressed reflection cannot be scrubbed.
 - **Reported:** the result gains `"redacted": true` and the `ACTION_EXECUTED` audit row
-  ends with ` redacted=true`, only when a complete form was replaced. A response without
+  ends with ` redacted=true`, only when a marker is in the returned text or headers. A response without
   the secret has neither, and is returned exactly as before. The flag does not say how
   often or where.
 - **Limits:** this is a net for reflection, not a defence against a hostile
   destination. An upstream that encrypts, reverses, hex-encodes with separators
-  (`73:6b:...`), inserts zero-width or non-breaking spaces, pads the secret with more
-  than 64 KiB of whitespace, or splits it across two headers, or sends it somewhere
-  else, is not caught; that is what the allow-list is for, so list only hosts you
-  trust. The scrub is not constant time and does not try to be: its cost is a fixed
+  (`73:6b:...`), inserts zero-width or non-breaking spaces, uses another encoding
+  (quoted-printable `=3D`, punycode, uuencode, a different charset such as UTF-32
+  or Latin-1 transliteration), splits it across two headers, or sends it somewhere
+  else, is not caught. So is a secret padded with more than 64 KiB of whitespace:
+  the read margin bounds the length of a form, not the whitespace inside it, so
+  such a form is not matched and the part of it before the size cap is returned.
+  That is exfiltration by the destination, not reflection; the allow-list is what
+  stops it, so list only hosts you trust. The scrub is not constant time and does not try to be: its cost is a fixed
   number of linear passes over a bounded buffer, and the network latency dominates it.

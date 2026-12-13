@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,5 +65,25 @@ func TestServeRegistersItsOwnAddresses(t *testing.T) {
 	}
 	if cfg.IsOwnAddress("127.0.0.1", "1") {
 		t.Error("another port counted as own")
+	}
+}
+
+// A host the own-address check cannot parse must stop serve at start-up: the
+// protection of the vault's own API is never silently off.
+func TestServeFailsClosedOnAnUnusableOwnAddress(t *testing.T) {
+	e := map[string]string{
+		"RGT_VAULT_TOKEN_FILE": filepath.Join(t.TempDir(), "srv.token"),
+		"RGT_VAULT_DB":         filepath.Join(t.TempDir(), "vault", "vault.db"),
+	}
+	called := false
+	err := execute(context.Background(), []string{"--host", "bad host", "--port", "0", "--allow-insecure-non-loopback"}, Env{
+		Getenv: env(e), Stdout: &bytes.Buffer{}, LogOutput: &bytes.Buffer{},
+		Ready: func(string) { called = true },
+	})
+	if err == nil || !strings.Contains(err.Error(), "own address") {
+		t.Fatalf("serve --host 'bad host': %v", err)
+	}
+	if called {
+		t.Fatal("the server started")
 	}
 }

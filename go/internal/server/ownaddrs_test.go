@@ -52,10 +52,15 @@ func TestStackRefusesItsOwnAddress(t *testing.T) {
 	params := map[string]any{"url": srv.URL + "/v1/whoami"}
 
 	// the configured address first, then (as serve does after Listen) the real one
-	set := actions.NewAddrSet("127.0.0.1:0")
+	set, err := actions.NewAddrSet("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	s := open(set)
-	set.Set("127.0.0.1:" + port)
-	_, err := s.Actions.Execute(context.Background(), "http_get_with_auth", secret, params)
+	if err := set.Set("127.0.0.1:" + port); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Actions.Execute(context.Background(), "http_get_with_auth", secret, params)
 	if err == nil || !strings.Contains(err.Error(), "own address") {
 		t.Fatalf("own address not refused: %v", err)
 	}
@@ -66,5 +71,24 @@ func TestStackRefusesItsOwnAddress(t *testing.T) {
 	s2 := open(nil)
 	if out, err := s2.Actions.Execute(context.Background(), "http_get_with_auth", secret, params); err != nil || out["body_text"] != "vault api" {
 		t.Fatalf("control: %v %v", out, err)
+	}
+}
+
+// A malformed own address in the actions config stops the stack from opening
+// (fail closed) rather than leaving the vault's own API unprotected.
+func TestStackRefusesAMalformedOwnAddress(t *testing.T) {
+	dir := t.TempDir()
+	master := make([]byte, 32)
+	_, _ = rand.Read(master)
+	_, err := OpenStack(context.Background(), StackOptions{
+		DBPath:         filepath.Join(dir, "vault", "vault.db"),
+		MasterProvider: providerstest.File{Path: writeFile(t, filepath.Join(dir, "master.bin"), string(master))},
+		KDFParams:      testKDF,
+		actionsOverride: func(c *actions.Config) {
+			c.OwnAddresses = []string{"127.0.0.1"} // no port
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "own address") {
+		t.Fatalf("OpenStack: %v", err)
 	}
 }

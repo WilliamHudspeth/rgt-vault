@@ -139,3 +139,31 @@ func TestLongestFormFitsTheReadMargin(t *testing.T) {
 		t.Fatal("longest form not found")
 	}
 }
+
+// RGT-542 review: HTML entities from other stacks' escapers.
+func TestHTMLEntityFormsAreScrubbed(t *testing.T) {
+	const sec = `ab"cd'ef&gh<ij>kl_MNOP`
+	sc := mustScrubber(t, sec)
+	for name, v := range map[string]string{
+		"go":          `ab&#34;cd&#39;ef&amp;gh&lt;ij&gt;kl_MNOP`,
+		"python":      `ab&quot;cd&#x27;ef&amp;gh&lt;ij&gt;kl_MNOP`,
+		"php":         `ab&quot;cd&#039;ef&amp;gh&lt;ij&gt;kl_MNOP`,
+		"xml named":   `ab&quot;cd&apos;ef&amp;gh&lt;ij&gt;kl_MNOP`,
+		"decimal":     `ab&#34;cd&#39;ef&#38;gh&#60;ij&#62;kl_MNOP`,
+		"hex lower":   `ab&#x22;cd&#x27;ef&#x26;gh&#x3c;ij&#x3e;kl_MNOP`,
+		"hex upper":   `ab&#x22;cd&#x27;ef&#x26;gh&#x3C;ij&#x3E;kl_MNOP`,
+		"named + hex": `ab&#x22;cd&#x27;ef&amp;gh&lt;ij&gt;kl_MNOP`,
+		"all decimal": "&#97;&#98;&#34;&#99;&#100;&#39;&#101;&#102;&#38;&#103;&#104;&#60;&#105;&#106;&#62;&#107;&#108;&#95;&#77;&#78;&#79;&#80;",
+		"all hex":     "&#x61;&#x62;&#x22;&#x63;&#x64;&#x27;&#x65;&#x66;&#x26;&#x67;&#x68;&#x3c;&#x69;&#x6a;&#x3e;&#x6b;&#x6c;&#x5f;&#x4d;&#x4e;&#x4f;&#x50;",
+	} {
+		out, hit := sc.scrubBytes([]byte("<p>"+v+"</p>"), true)
+		if !hit || string(out) != "<p>[REDACTED]</p>" {
+			t.Errorf("%s: %q", name, out)
+		}
+	}
+	// the needle count stays bounded whatever the secret holds
+	worst := newScrubber([]byte(strings.Repeat(`"'&<>`, 100)))
+	if len(worst.needles) > 200 {
+		t.Fatalf("%d needles", len(worst.needles))
+	}
+}

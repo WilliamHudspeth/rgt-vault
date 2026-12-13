@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // RGT-509: the vault's own address is refused at four layers; each is tested
@@ -58,29 +59,37 @@ func TestOwnAddressMatching(t *testing.T) {
 		{"192.0.2.77:8765", "192.0.2.77", 8765, true, "192.0.2.77", true},
 		{"192.0.2.77:8765", "localhost", 8765, false, "127.0.0.1", false},
 		{"192.0.2.77:8765", "[::ffff:192.0.2.77]", 8765, false, "::ffff:192.0.2.77", true}, // the mapped form of the bound address
-		// a named bind matches that name
-		{"vault.internal:8765", "VAULT.internal.", 8765, true, "10.1.1.1", false},
+		// a named bind matches that name, and what it resolves to (the fake
+		// resolver below maps vault.internal to 10.1.1.1)
+		{"vault.internal:8765", "VAULT.internal.", 8765, true, "10.1.1.1", true},
+		{"vault.internal:8765", "VAULT.internal.", 8765, true, "10.1.1.2", false},
+		{"vault.internal:8765", "10.1.1.1", 8765, false, "10.1.1.1", true}, // by address, not by name
 	} {
-		cfg := &Config{OwnAddresses: []string{tc.own}}
+		cfg := &Config{OwnAddresses: []string{tc.own}, Resolver: &fakeResolver{table: map[string][]string{"vault.internal": {"10.1.1.1"}}}}
 		if got := cfg.isOwnName(tc.host, tc.port); got != tc.name {
 			t.Errorf("isOwnName(%s | %s:%d) = %v", tc.own, tc.host, tc.port, got)
 		}
-		if got := cfg.isOwnIP(netip.MustParseAddr(tc.ip), tc.port); got != tc.isIP {
+		if got := cfg.isOwnIP(context.Background(), netip.MustParseAddr(tc.ip), tc.port); got != tc.isIP {
 			t.Errorf("isOwnIP(%s | %s:%d) = %v", tc.own, tc.ip, tc.port, got)
 		}
 	}
 	// no own address configured: nothing is refused
-	if (&Config{}).isOwnName("localhost", 1) || (&Config{}).isOwnIP(netip.MustParseAddr("127.0.0.1"), 1) {
+	if (&Config{}).isOwnName("localhost", 1) || (&Config{}).isOwnIP(context.Background(), netip.MustParseAddr("127.0.0.1"), 1) {
 		t.Fatal("empty config refuses")
 	}
 	// the replaceable set (serve fills it after it listened)
-	set := NewAddrSet(":0")
+	set, err := NewAddrSet(":0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := &Config{OwnAddrSet: set}
 	if cfg.isOwnName("localhost", 4242) {
 		t.Fatal("port 0 entry matched a real port")
 	}
-	set.Set("127.0.0.1:4242")
-	if !cfg.isOwnName("localhost", 4242) || !cfg.isOwnIP(netip.MustParseAddr("127.0.0.1"), 4242) {
+	if err := set.Set("127.0.0.1:4242"); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.isOwnName("localhost", 4242) || !cfg.isOwnIP(context.Background(), netip.MustParseAddr("127.0.0.1"), 4242) {
 		t.Fatal("updated set not used")
 	}
 }
@@ -256,5 +265,99 @@ func TestOwnAddressMappedLiteralURL(t *testing.T) {
 	_, _ = run(t, r, "http_get_with_auth", map[string]any{"url": "https://[::ffff:192.0.2.77]:1/"})
 	if dials.Load() == 0 {
 		t.Fatal("a different port was refused")
+	}
+}
+
+// RGT-509 review: a malformed own address must fail loudly, never be skipped.
+func TestOwnAddressValidation(t *testing.T) {
+	for _, bad := range []string{
+		"", "127.0.0.1", "localhost", "::1:8765", "[::1]", "host:", "host:99999", "host:-1", "host:abc",
+		"bad host:80", "host/x:80", "[fe80::1%eth0]:80", "http://127.0.0.1:80", "127.0.0.1:80:80", "[::1]8765",
+	} {
+		if err := ValidateOwnAddress(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+		if _, err := NewBuiltinRegistry(Config{OwnAddresses: []string{"127.0.0.1:1", bad}}); err == nil {
+			t.Errorf("registry built with own address %q", bad)
+		}
+		if _, err := NewAddrSet(bad); err == nil {
+			t.Errorf("AddrSet accepted %q", bad)
+		}
+	}
+	for _, ok := range []string{":8765", "0.0.0.0:80", "[::]:80", "127.0.0.1:0", "vault.internal:8765", "[::1]:8765", "my_host-1.example.com:443"} {
+		if err := ValidateOwnAddress(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	// the error names the entry (a config value, not a secret)
+	_, err := NewBuiltinRegistry(Config{OwnAddresses: []string{"127.0.0.1"}})
+	if err == nil || !strings.Contains(err.Error(), `"127.0.0.1"`) {
+		t.Fatalf("error: %v", err)
+	}
+	// a failed Set leaves the list as it was
+	set, _ := NewAddrSet("127.0.0.1:4242")
+	if err := set.Set("127.0.0.1:1", "oops"); err == nil {
+		t.Fatal("Set accepted a malformed entry")
+	}
+	if !(&Config{OwnAddrSet: set}).isOwnName("localhost", 4242) {
+		t.Fatal("a failed Set replaced the list")
+	}
+	// the backstop: a malformed entry that got past validation refuses everything
+	cfg := &Config{OwnAddresses: []string{"garbage"}}
+	if !cfg.isOwnName("example.com", 443) || !cfg.isOwnIP(context.Background(), netip.MustParseAddr("93.184.216.34"), 443) {
+		t.Fatal("a malformed own address must fail closed")
+	}
+}
+
+// A named own address is resolved with the actions' resolver at check time and
+// cached briefly, so the name and address layers agree.
+func TestOwnAddressNamedEntryResolvedAndCached(t *testing.T) {
+	res := &fakeResolver{table: map[string][]string{"vault.internal": {"10.1.1.1"}}}
+	reg, err := NewBuiltinRegistry(Config{OwnAddresses: []string{"vault.internal:8765"}, Resolver: res, UnrestrictedDestinations: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reg
+	b, _ := newBuiltins(Config{OwnAddresses: []string{"vault.internal:8765"}, Resolver: res})
+	ip := netip.MustParseAddr("10.1.1.1")
+	now := time.Unix(1000, 0)
+	old := ownNow
+	ownNow = func() time.Time { return now }
+	t.Cleanup(func() { ownNow = old })
+	for i := 0; i < 5; i++ {
+		if !b.cfg.isOwnIP(context.Background(), ip, 8765) {
+			t.Fatal("named entry not matched by address")
+		}
+	}
+	if res.calls.Load() != 1 {
+		t.Fatalf("%d lookups within the TTL", res.calls.Load())
+	}
+	now = now.Add(ownResolveTTL + time.Second)
+	res.table["vault.internal"] = []string{"10.1.1.9"}
+	if b.cfg.isOwnIP(context.Background(), ip, 8765) || !b.cfg.isOwnIP(context.Background(), netip.MustParseAddr("10.1.1.9"), 8765) {
+		t.Fatal("the cache did not refresh after the TTL")
+	}
+	// end to end: the name resolves to the test server's loopback address, the
+	// URL names it by literal
+	_, port, hits, cfg := ownEnv(t)
+	cfg.Resolver = &fakeResolver{table: map[string][]string{"vault.internal": {"127.0.0.1"}}}
+	cfg.OwnAddresses = []string{"vault.internal:" + port}
+	r := registry(t, cfg)
+	_, err = run(t, r, "http_get_with_auth", map[string]any{"url": "https://127.0.0.1:" + port + "/"})
+	wantOwn(t, err, "resolved address")
+	if hits.Load() != 0 {
+		t.Fatal("reached the server")
+	}
+}
+
+func TestMaxResponseBytesIsBounded(t *testing.T) {
+	if _, err := NewBuiltinRegistry(Config{MaxResponseBytes: MaxResponseBytesLimit + 1}); err == nil {
+		t.Fatal("an unbounded response cap was accepted")
+	}
+	if _, err := NewBuiltinRegistry(Config{MaxResponseBytes: MaxResponseBytesLimit}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewBuiltinRegistry(Config{MaxResponseBytes: 1 << 40}); err == nil {
+		t.Fatal("1 TiB accepted")
 	}
 }

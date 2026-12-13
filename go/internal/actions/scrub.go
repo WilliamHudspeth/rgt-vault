@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"html"
 	"net/url"
 	"sort"
 	"strings"
@@ -43,7 +42,7 @@ import (
 //   - percent-encoding: Go's QueryEscape and PathEscape, encodeURIComponent,
 //     RFC 3986 unreserved-only, every byte, upper and lower case hex digits,
 //     and one level of double encoding;
-//   - JSON string escaping: the plain form, "\/", the HTML-safe < form,
+//   - JSON string escaping: the plain form, "\/", the HTML-safe \u003c form,
 //     every character as \u00XX, and one level of JSON-in-JSON;
 //   - HTML entity escaping;
 //   - the secret split by whitespace at any point: HTTP header line folding
@@ -65,9 +64,15 @@ import (
 // The response body is read whole before it is scrubbed, so a match cannot be
 // split by the upstream's chunk boundaries (chunked encoding, flushes, TCP
 // segments). The read runs scrubMargin bytes past the size cap, a CONSTANT,
-// and the body is scrubbed before it is cut at the cap: every match that
-// starts before the cap is seen whole, so the cut cannot leave the start of a
-// secret behind. Nothing about the secret decides where the cut falls, whether
+// and the body is scrubbed before it is cut at the cap: every form of the
+// secret (each at most scrubMargin bytes long, any whitespace in it
+// excluded) that starts before the cap is seen whole, so the cut cannot leave
+// the start of a secret behind. The one exception is a form PADDED with
+// whitespace: the margin bounds the form's length, not the whitespace inside
+// it, so a hostile host that spreads the secret over more than scrubMargin
+// bytes of whitespace is not matched and its first part can be returned. That
+// is exfiltration by the destination, not reflection, and is a documented
+// limit (docs/guides/policies.md). Nothing about the secret decides where the cut falls, whether
 // the result is marked truncated or what the result looks like unless a
 // complete form of the secret is present: an echoing host that returns an
 // agent-chosen body must not become an oracle for a secret's bytes, one probe
@@ -233,7 +238,12 @@ func newScrubber(secret []byte) *scrubber {
 		addS(jsonEscape(j, jsonOpts{}))
 	}
 
-	addS(html.EscapeString(str))
+	// HTML/XML entities: the escaper profiles of Go, Python, PHP and the
+	// all-named, all-decimal and all-hex styles, plus every character as a
+	// numeric entity. A fixed list, so the needle count stays bounded.
+	for _, f := range htmlEscapers {
+		addS(f(str))
+	}
 
 	s := &scrubber{needles: needles}
 	seenL := map[string]struct{}{}
@@ -253,6 +263,63 @@ func newScrubber(secret []byte) *scrubber {
 	sort.SliceStable(s.lneedles, func(i, j int) bool { return len(s.lneedles[i]) > len(s.lneedles[j]) })
 	return s
 }
+
+// htmlEscapers build the entity forms of a string. Each maps the five
+// characters that escapers touch (& < > " ') by one style.
+var htmlEscapers = func() []func(string) string {
+	type style struct{ amp, lt, gt, quot, apos string }
+	styles := []style{
+		{"&amp;", "&lt;", "&gt;", "&#34;", "&#39;"},        // Go html.EscapeString
+		{"&amp;", "&lt;", "&gt;", "&quot;", "&#x27;"},      // Python html.escape
+		{"&amp;", "&lt;", "&gt;", "&quot;", "&#039;"},      // PHP htmlspecialchars
+		{"&amp;", "&lt;", "&gt;", "&quot;", "&apos;"},      // all named (XML)
+		{"&#38;", "&#60;", "&#62;", "&#34;", "&#39;"},      // all decimal
+		{"&#x26;", "&#x3c;", "&#x3e;", "&#x22;", "&#x27;"}, // all hex, lower case
+		{"&#x26;", "&#x3C;", "&#x3E;", "&#x22;", "&#x27;"}, // all hex, upper case
+		{"&amp;", "&lt;", "&gt;", "&#x22;", "&#x27;"},      // named + hex
+	}
+	var out []func(string) string
+	for _, st := range styles {
+		st := st
+		out = append(out, func(s string) string {
+			var b strings.Builder
+			for i := 0; i < len(s); i++ {
+				switch s[i] {
+				case '&':
+					b.WriteString(st.amp)
+				case '<':
+					b.WriteString(st.lt)
+				case '>':
+					b.WriteString(st.gt)
+				case '"':
+					b.WriteString(st.quot)
+				case '\'':
+					b.WriteString(st.apos)
+				default:
+					b.WriteByte(s[i])
+				}
+			}
+			return b.String()
+		})
+	}
+	// every byte as a numeric entity, decimal and hex
+	out = append(out,
+		func(s string) string {
+			var b strings.Builder
+			for i := 0; i < len(s); i++ {
+				fmt.Fprintf(&b, "&#%d;", s[i])
+			}
+			return b.String()
+		},
+		func(s string) string {
+			var b strings.Builder
+			for i := 0; i < len(s); i++ {
+				fmt.Fprintf(&b, "&#x%02x;", s[i])
+			}
+			return b.String()
+		})
+	return out
+}()
 
 func keepNone(byte) bool { return false }
 
@@ -301,7 +368,7 @@ func lowerHexDigit(c byte) byte {
 
 type jsonOpts struct {
 	slash bool // "/" as "\/"
-	html  bool // < > & as < > &
+	html  bool // < > & as \u003c \u003e \u0026 &
 	all   bool // every byte as \u00XX
 	upper bool // upper-case hex digits in \u escapes
 }
@@ -343,6 +410,7 @@ func (s *scrubber) spans(data []byte, fold bool) [][2]int {
 		return nil
 	}
 	st := make([]byte, 0, len(data))
+	// int32 offsets: the buffer is at most MaxResponseBytesLimit+scrubMargin (MaxResponseBytesLimit in builtin.go).
 	pos := make([]int32, 0, len(data))
 	for i, c := range data {
 		if isScrubSpace(c) {

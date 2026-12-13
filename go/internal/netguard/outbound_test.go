@@ -161,6 +161,12 @@ func TestSchemeDecisionsAgree(t *testing.T) {
 	for _, u := range []string{
 		"HTTPS://example.com/", "HtTp://localhost/", "http://127.0.0.1.evil.com/", "http://localhost.evil.com/", "http://[::1]/",
 		"http://127.1/", "http://0x7f.1/", "http://2130706433/", "http://127.0.0.1@evil.com/", "http://[::1%25lo]/",
+		// the same forms over https: the host rules apply to every scheme
+		"https://127.1/", "https://0x7f.1/", "https://2130706433/", "https://0177.0.0.1/", "https://127.0.0.01/", "https://127.0.0.1@evil.com/",
+		"https://[::1%25lo]/", "https://[fe80::1%25lo]/", "https://localhost./", "https://example.com./", "https://exa%6dple.com/",
+		"https://%31%32%37.0.0.1/", "https://example.com:0/", "https://xn--e1afmkfd.example/", "https://under_score.example/",
+		"https://１２７.０.０.１/", "https://-.example/", "https://a..example/", "https://" + strings.Repeat("a", 64) + ".example/",
+		"https://user@example.com/", "https://:pw@example.com/", "https://example.com:80:80/", "https://[::ffff:127.0.0.1]/",
 		"http://[fe80::1%25lo]/", "http://localhost./", "http://LOCALHOST/", "http://127.255.255.254/", "http://[::ffff:127.0.0.1]/",
 		"http://[::ffff:7f00:1]/", "http://[0:0:0:0:0:0:0:1]/", "http://[::127.0.0.1]/", "http://0177.0.0.1/", "http://127.0.0.01/",
 		"http://localhost\\@evil.com/", "http://evil.com#@localhost/", "http://evil.com?@localhost/", "http:localhost/", "http:/localhost/",

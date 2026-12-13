@@ -173,7 +173,8 @@ func IsLoopbackHost(host string) bool {
 // CheckOutboundURL is the shared scheme policy for outbound webhook and
 // notification URLs that are not routed through a Guard (RGT-509): an
 // absolute https URL, or an http URL whose host is loopback, with no
-// userinfo. Plain http to any other host is refused unless allowInsecure is
+// userinfo, a host that passes the guard's host rules (normalizeHost: no
+// zones, percent-encoding, IDN or ambiguous numeric forms) and a valid port. Plain http to any other host is refused unless allowInsecure is
 // the operator's explicit override. It is syntactic only: it does not resolve
 // names or apply the address policy. The error never contains the URL (it
 // may carry a token in its path).
@@ -198,6 +199,12 @@ func CheckOutboundURL(raw string, allowInsecure bool) error {
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme == "https" || scheme == "http" {
+		// The same host and port rules as Guard.CheckURL (zones, percent
+		// encoding, IDN, ambiguous numeric forms, bad ports), so the webhook
+		// check and the actions cannot drift apart.
+		if _, _, err := normalizeHost(u.Hostname()); err != nil {
+			return err
+		}
 		if _, err := portOf(u, scheme); err != nil {
 			return err
 		}

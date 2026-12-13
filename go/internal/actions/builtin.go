@@ -20,6 +20,10 @@ const (
 	DefaultMaxResponseBytes = 1 << 20 // 1 MiB, as Python's _MAX_RESPONSE_BYTES
 	DefaultMaxRequestBytes  = 1 << 20
 	DefaultOpenAIBaseURL    = "https://api.openai.com"
+	// MaxResponseBytesLimit is the largest Config.MaxResponseBytes accepted
+	// (RGT-542): the response is held and scrubbed in memory, with 32-bit
+	// offsets, so the cap is bounded rather than trusted.
+	MaxResponseBytesLimit = 64 << 20
 )
 
 // Config is the operator-level policy for the built-in HTTP actions. The zero
@@ -59,6 +63,8 @@ type Config struct {
 	// address the listener really bound (a --port 0 listener has no port
 	// before it listens). Both lists apply.
 	OwnAddrSet *AddrSet
+	// ownCache holds resolved named own addresses (see own.go).
+	ownCache *ownResolveCache
 	// OnExecuted receives one record per HTTP action that was sent (RGT-527),
 	// after the response status is known. The server writes the
 	// ACTION_EXECUTED audit row from it. An error withholds the result.
@@ -106,6 +112,17 @@ type builtins struct {
 
 func newBuiltins(cfg Config) (*builtins, error) {
 	cfg.defaults()
+	if cfg.MaxResponseBytes > MaxResponseBytesLimit {
+		return nil, fmt.Errorf("actions: MaxResponseBytes %d exceeds the limit of %d bytes", cfg.MaxResponseBytes, MaxResponseBytesLimit)
+	}
+	// RGT-509: a malformed own address must fail loudly. Skipping it would
+	// silently turn the protection off for that address.
+	for _, e := range cfg.OwnAddresses {
+		if err := ValidateOwnAddress(e); err != nil {
+			return nil, fmt.Errorf("actions: OwnAddresses: %w", err)
+		}
+	}
+	cfg.ownCache = &ownResolveCache{}
 	b := &builtins{cfg: cfg, log: loggerOrDiscard(cfg.Logger), eps: map[string]*endpoint{}}
 	if len(cfg.HeaderAllowlist) > 0 {
 		b.allowed = map[string]struct{}{}

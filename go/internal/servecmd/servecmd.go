@@ -843,7 +843,12 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	// RGT-509: the server's own address is never a destination for an action.
 	// The configured address now; the one the listener really bound (a
 	// --port 0 listener has no port yet) once it listens.
-	ownAddrs := actions.NewAddrSet(net.JoinHostPort(cfg.host, cfg.port))
+	ownAddrs, err := actions.NewAddrSet(net.JoinHostPort(cfg.host, cfg.port))
+	if err != nil {
+		// fail closed: without the own address the actions could be aimed at
+		// the vault's own API
+		return fmt.Errorf("cannot protect the server's own address from the HTTP actions: %w", err)
+	}
 	stack, err := server.OpenStack(ctx, server.StackOptions{
 		OwnAddrs:               ownAddrs,
 		DBPath:                 cfg.vault.DB,
@@ -933,7 +938,10 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		return fmt.Errorf("listen on %s: %w", net.JoinHostPort(cfg.host, cfg.port), err)
 	}
 	addr := ln.Addr().String()
-	ownAddrs.Set(addr, net.JoinHostPort(cfg.host, cfg.port))
+	if err := ownAddrs.Set(addr, net.JoinHostPort(cfg.host, cfg.port)); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("cannot protect the server's own address from the HTTP actions: %w", err)
+	}
 	if env.OnOwnAddrs != nil {
 		env.OnOwnAddrs(ownAddrs)
 	}
