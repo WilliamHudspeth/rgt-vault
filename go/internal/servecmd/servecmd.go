@@ -159,6 +159,10 @@ type Env struct {
 	// Ready, if set, is called with the bound address once the listener is
 	// up (tests).
 	Ready func(addr string)
+	// OnOwnAddrs, when set, receives the set of the server's own addresses
+	// that the HTTP actions refuse as destinations, right after the listener
+	// bound (test seam, RGT-509).
+	OnOwnAddrs func(*actions.AddrSet)
 	// FreezePoll overrides how often the freeze file is polled for a
 	// transition (tests; zero = server.DefaultFreezePoll).
 	FreezePoll time.Duration
@@ -836,7 +840,12 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		}
 		notifier = approval.Multi{notifier, wh}
 	}
+	// RGT-509: the server's own address is never a destination for an action.
+	// The configured address now; the one the listener really bound (a
+	// --port 0 listener has no port yet) once it listens.
+	ownAddrs := actions.NewAddrSet(net.JoinHostPort(cfg.host, cfg.port))
 	stack, err := server.OpenStack(ctx, server.StackOptions{
+		OwnAddrs:               ownAddrs,
 		DBPath:                 cfg.vault.DB,
 		PolicyFile:             cfg.vault.Policy,
 		MasterProvider:         prov,
@@ -924,6 +933,10 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		return fmt.Errorf("listen on %s: %w", net.JoinHostPort(cfg.host, cfg.port), err)
 	}
 	addr := ln.Addr().String()
+	ownAddrs.Set(addr, net.JoinHostPort(cfg.host, cfg.port))
+	if env.OnOwnAddrs != nil {
+		env.OnOwnAddrs(ownAddrs)
+	}
 	if !tlsOn && !cfg.allowInsecure {
 		// CheckBind judged the NAME; judge the address actually bound (a
 		// host name such as "localhost" can resolve elsewhere).

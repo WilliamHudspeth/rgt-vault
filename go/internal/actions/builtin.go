@@ -55,6 +55,10 @@ type Config struct {
 	// or wildcard entry ("127.0.0.1:8765", ":8765", "0.0.0.0:8765") covers
 	// every loopback name for that port.
 	OwnAddresses []string
+	// OwnAddrSet is the same list, replaceable after start-up: serve sets the
+	// address the listener really bound (a --port 0 listener has no port
+	// before it listens). Both lists apply.
+	OwnAddrSet *AddrSet
 	// OnExecuted receives one record per HTTP action that was sent (RGT-527),
 	// after the response status is known. The server writes the
 	// ACTION_EXECUTED audit row from it. An error withholds the result.

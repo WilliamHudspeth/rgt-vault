@@ -3,21 +3,23 @@ package netguard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
 )
 
 func TestIsLoopbackHost(t *testing.T) {
-	for _, h := range []string{"localhost", "LOCALHOST", "127.0.0.1", "127.1.2.3", "::1", "[::1]", "::ffff:127.0.0.1"} {
+	for _, h := range []string{"localhost", "LOCALHOST", "localhost.", "LOCALHOST.", "127.0.0.1", "127.1.2.3", "::1", "[::1]", "::ffff:127.0.0.1"} {
 		if !IsLoopbackHost(h) {
 			t.Errorf("%q should be loopback", h)
 		}
 	}
 	for _, h := range []string{
 		"", "example.com", "localhost.example.com", "127.0.0.1.example.com", "10.0.0.5", "0.0.0.0",
-		"169.254.169.254", "::", "fe80::1", "::1%25lo", "::1%lo", "2130706433", "0x7f.1", "127.1", "foo.localhost",
+		"169.254.169.254", "::", "fe80::1", "::1%25lo", "::1%lo", "2130706433", "0x7f.1", "127.1", "foo.localhost", "localhost..", ".",
 	} {
 		if IsLoopbackHost(h) {
 			t.Errorf("%q must not be loopback", h)
@@ -130,7 +132,7 @@ func TestLocalhostIsNeverResolved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, h := range []string{"localhost", "LocalHost"} {
+	for _, h := range []string{"localhost", "LocalHost", "localhost.", "LOCALHOST."} {
 		dialled = nil
 		_, _ = g.DialContext(context.Background(), "tcp", h+":8080")
 		if len(dialled) == 0 {
@@ -202,5 +204,50 @@ func TestWithHostCheckChains(t *testing.T) {
 	}
 	if err := hc.CheckDial(ctx, "c.example", 443); err != nil {
 		t.Fatalf("unlisted: %v", err)
+	}
+}
+
+type addrCheck struct {
+	seen   []string
+	refuse netip.Addr
+}
+
+func (a *addrCheck) CheckDial(context.Context, string, int) error            { return nil }
+func (a *addrCheck) CheckRedirect(context.Context, *url.URL, *url.URL) error { return nil }
+func (a *addrCheck) CheckAddr(_ context.Context, host string, ip netip.Addr, port int) error {
+	a.seen = append(a.seen, fmt.Sprintf("%s=%s:%d", host, ip, port))
+	if ip == a.refuse {
+		return errors.New("refused address")
+	}
+	return nil
+}
+
+// An AddrCheck sees every resolved address before any is dialled, and a
+// refusal of one of them refuses the connection (also through a chain).
+func TestAddrCheckAfterResolve(t *testing.T) {
+	res := newFakeResolver(map[string][][]string{"multi.example": {{"93.184.216.34", "127.0.0.1"}}})
+	var dials int
+	g, err := NewGuard(WithAllowPrivate(true), WithResolver(res),
+		WithDialFunc(func(context.Context, string, string) (net.Conn, error) { dials++; return nil, errors.New("stop") }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ac := &addrCheck{refuse: netip.MustParseAddr("127.0.0.1")}
+	ctx := WithHostCheck(WithHostCheck(context.Background(), &recordingCheck{}), ac) // chained
+	_, err = g.DialContext(ctx, "tcp", "multi.example:8443")
+	if err == nil || err.Error() != "refused address" {
+		t.Fatalf("got %v", err)
+	}
+	if dials != 0 {
+		t.Fatalf("dialled %d time(s) although one address was refused", dials)
+	}
+	if len(ac.seen) != 2 || ac.seen[0] != "multi.example=93.184.216.34:8443" || ac.seen[1] != "multi.example=127.0.0.1:8443" {
+		t.Fatalf("seen %v", ac.seen)
+	}
+	// nothing refused: dialled
+	ac2 := &addrCheck{}
+	_, _ = g.DialContext(WithHostCheck(context.Background(), ac2), "tcp", "multi.example:8443")
+	if dials == 0 {
+		t.Fatal("not dialled")
 	}
 }

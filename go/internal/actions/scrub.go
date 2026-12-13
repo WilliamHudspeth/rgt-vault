@@ -22,12 +22,16 @@ import (
 // leased secret before it leaves the action.
 //
 // What is replaced: every occurrence of the secret, in the forms below, is
-// replaced by the fixed marker "[REDACTED]". The marker has the same size
-// whatever the secret's length, so the output does not reveal the length.
-// The result map gains "redacted": true only when something was replaced
-// (a response without the secret is returned exactly as before), and the
-// ACTION_EXECUTED audit row gains "redacted=true". Neither says how many
-// replacements were made or where.
+// replaced by the fixed marker "[REDACTED]". The marker is the same text
+// whatever the secret's length, but the replacement still changes the size of
+// the text: anything that reveals the size or the offsets of the original (the
+// upstream's Content-Length, which is dropped from the returned headers when
+// the text was changed or cut; a body that quotes its own length or lays the
+// reflected value at a position the agent chose) reveals the length. The
+// result map gains "redacted": true only when a marker is in the returned text
+// or headers (a response without the secret is returned exactly as before),
+// and the ACTION_EXECUTED audit row gains "redacted=true". Neither says how
+// many replacements were made or where.
 //
 // Forms covered (each also inside a larger value; "Bearer <secret>" is the
 // raw form):
@@ -51,9 +55,7 @@ import (
 // upstream invents (reversed, rot13, split across two headers, encrypted),
 // and a secret deliberately exfiltrated by a hostile host. A host on the
 // allow-list is trusted not to do that; the scrub is a net for reflection,
-// not a defence against a malicious destination. A secret shorter than a few
-// bytes is scrubbed too, which mangles the response around every
-// occurrence of those bytes; real tokens are long.
+// not a defence against a malicious destination.
 //
 // Work is bounded: the secret is limited to maxScrubSecret bytes (every form
 // of it is then at most scrubMargin bytes), the body is read up to
@@ -70,18 +72,26 @@ import (
 // complete form of the secret is present: an echoing host that returns an
 // agent-chosen body must not become an oracle for a secret's bytes, one probe
 // at a time (a "drop a trailing partial match" rule has exactly that flaw and
-// was removed). What an agent can still test is a complete guess of the whole
-// secret (or of an encoding of it), which is only feasible when the secret is
-// short: secrets under minScrubSecret bytes are refused with the HTTP actions.
+// was removed).
+//
+// What an agent can still test is a COMPLETE guess, and it can test a great
+// many at once: a body that is a de Bruijn sequence holds every possible
+// 8-digit run, the host echoes it, and the position of the marker names the
+// match, about a million guesses per request. So it is the secret's entropy
+// that decides, not its length. Secrets under minScrubSecret non-whitespace
+// bytes are refused with the HTTP actions, and a low-entropy secret (a PIN, a
+// short numeric code, a human-chosen password) must not be used with an action
+// that returns the response at all.
 
 const (
-	// minScrubSecret is the shortest secret the HTTP actions send. A shorter
-	// one can be guessed whole through a reflecting host (replaced or not is
-	// visible), so it is refused instead of being sent with a response the
-	// scrub cannot protect.
-	minScrubSecret = 8
+	// minScrubSecret is the fewest non-whitespace bytes of a secret the HTTP
+	// actions send. A shorter one can be guessed whole, in bulk, through a
+	// reflecting host, so it is refused instead of being sent with a response
+	// the scrub cannot protect. (Whitespace counts for nothing: the match
+	// ignores it.)
+	minScrubSecret = 16
 	// maxScrubSecret is the longest. It bounds the work and the read margin.
-	maxScrubSecret = 4096
+	maxScrubSecret = 8192
 	// scrubMargin is how far past the size cap the body is read. The longest
 	// form of a secret is under 8 bytes per secret byte (JSON in JSON with
 	// every byte as \u00XX is 7), so no form is longer than this.
@@ -379,22 +389,31 @@ func (s *scrubber) spans(data []byte, fold bool) [][2]int {
 	return out
 }
 
-// scrubBytes returns data with every match replaced, and whether any was.
-// A nil scrubber returns data unchanged.
-func (s *scrubber) scrubBytes(data []byte, fold bool) ([]byte, bool) {
+// scrub returns data with every match replaced, and the offsets in the
+// returned text where a marker starts. A nil scrubber returns data unchanged.
+func (s *scrubber) scrub(data []byte, fold bool) ([]byte, []int) {
 	sp := s.spans(data, fold)
 	if len(sp) == 0 {
-		return data, false
+		return data, nil
 	}
 	var out bytes.Buffer
+	var marks []int
 	last := 0
 	for _, r := range sp {
 		out.Write(data[last:r[0]])
+		marks = append(marks, out.Len())
 		out.WriteString(redactedMarker)
 		last = r[1]
 	}
 	out.Write(data[last:])
-	return out.Bytes(), true
+	return out.Bytes(), marks
+}
+
+// scrubBytes is scrub for callers that only need to know whether anything was
+// replaced.
+func (s *scrubber) scrubBytes(data []byte, fold bool) ([]byte, bool) {
+	out, marks := s.scrub(data, fold)
+	return out, len(marks) > 0
 }
 
 func (s *scrubber) scrubString(v string, fold bool) (string, bool) {

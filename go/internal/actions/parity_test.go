@@ -200,7 +200,11 @@ func TestParityActions(t *testing.T) {
 	seenDev := map[string]bool{}
 	for _, r := range v.Actions {
 		reg, reached := reachDial(t, Config{AllowPrivateNetwork: r.AllowPrivate, AllowInsecureHTTP: true}, v.FakeDNS)
-		out, err := reg.Execute(context.Background(), r.Action, []byte("SECRET-TOKEN"), r.Params)
+		secret := []byte("SECRET-TOKEN-0123456789") // the HTTP actions need 16+ non-space bytes (RGT-542)
+		if r.Action == "echo" {
+			secret = []byte("SECRET-TOKEN") // the vectors record its length
+		}
+		out, err := reg.Execute(context.Background(), r.Action, secret, r.Params)
 		got := "reject"
 		if err == nil || reached.Load() > 0 {
 			got = "accept"

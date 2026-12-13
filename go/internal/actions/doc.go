@@ -43,7 +43,7 @@
 //     body_text, content_type and error text, in raw, base64, hex,
 //     percent-encoded, JSON-escaped, HTML-escaped, UTF-16 and whitespace-split
 //     forms, replaced by "[REDACTED]". Nothing about the secret decides where
-//     a body is cut. Secrets under 8 or over 4096 bytes are refused;
+//     a body is cut. Secrets with under 16 non-whitespace or over 8192 bytes are refused;
 //     Accept-Encoding is identity and an encoded body is withheld. The result then has "redacted": true and the
 //     ACTION_EXECUTED row ends with " redacted=true".
 //   - No userinfo, no IDN (punycode only), no ambiguous numeric IPv4 forms,

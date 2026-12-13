@@ -204,6 +204,16 @@ func (g *Guard) DialContext(ctx context.Context, network, address string) (net.C
 	if err != nil {
 		return nil, err
 	}
+	// RGT-509: CheckDial judged the NAME; an AddrCheck judges what the name
+	// resolved to, for every address that may be dialled (a name that points
+	// at loopback, a trailing dot, a public name with a loopback A record).
+	if ac, ok := hostCheckFrom(ctx).(AddrCheck); ok {
+		for _, ip := range ips {
+			if err := ac.CheckAddr(ctx, host, ip, port); err != nil {
+				return nil, err
+			}
+		}
+	}
 	var lastErr error
 	for _, ip := range ips {
 		target := net.JoinHostPort(ip.String(), portStr)
@@ -256,7 +266,7 @@ func (g *Guard) resolve(ctx context.Context, host string) ([]netip.Addr, error) 
 	// it must mean loopback here too: a resolver or hosts file that maps it to
 	// a public address would otherwise receive the credential in clear text.
 	// It is never looked up.
-	if strings.EqualFold(host, "localhost") {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		out := make([]netip.Addr, 0, 2)
 		for _, lo := range []string{"127.0.0.1", "::1"} {
 			a := netip.MustParseAddr(lo)

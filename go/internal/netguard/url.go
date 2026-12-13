@@ -152,12 +152,14 @@ func normalizeHost(host string) (string, netip.Addr, error) {
 	return strings.ToLower(trimmed), netip.Addr{}, nil
 }
 
-// IsLoopbackHost reports whether host is "localhost" or a loopback IP literal
+// IsLoopbackHost reports whether host is "localhost" (one trailing dot allowed)
+// or a loopback IP literal
 // (127.0.0.0/8, ::1, ::ffff:127.0.0.0/104). host is a bare hostname as
 // url.URL.Hostname returns it (brackets stripped); a zone or a percent
 // sign makes it not loopback. It is a name check only: whether the address
 // may be dialled is still the guard's address policy.
 func IsLoopbackHost(host string) bool {
+	host = strings.TrimSuffix(host, ".") // "localhost." is the same name
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}

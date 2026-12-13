@@ -2,6 +2,7 @@ package netguard
 
 import (
 	"context"
+	"net/netip"
 	"net/url"
 )
 
@@ -18,6 +19,15 @@ type HostCheck interface {
 	// otherwise follow, before the guard's own checks. first is the original
 	// request URL, next the hop.
 	CheckRedirect(ctx context.Context, first, next *url.URL) error
+}
+
+// AddrCheck is an optional second interface of a HostCheck. CheckAddr is
+// called in DialContext after the name was resolved and validated, with every
+// address the dial may use (IPv4-mapped IPv6 addresses arrive as they were
+// resolved: Unmap them before comparing); a non-nil error refuses the whole
+// connection. It exists because CheckDial sees only the name.
+type AddrCheck interface {
+	CheckAddr(ctx context.Context, host string, ip netip.Addr, port int) error
 }
 
 type hostCheckKey struct{}
@@ -56,4 +66,16 @@ func hostCheckFrom(ctx context.Context) HostCheck {
 	}
 	hc, _ := ctx.Value(hostCheckKey{}).(HostCheck)
 	return hc
+}
+
+// CheckAddr forwards to the members that implement AddrCheck.
+func (c chainCheck) CheckAddr(ctx context.Context, host string, ip netip.Addr, port int) error {
+	for _, hc := range []HostCheck{c.a, c.b} {
+		if ac, ok := hc.(AddrCheck); ok {
+			if err := ac.CheckAddr(ctx, host, ip, port); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

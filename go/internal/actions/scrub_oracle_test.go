@@ -5,9 +5,9 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -102,7 +102,7 @@ func TestEchoingHostIsNoOracleAtTheCap(t *testing.T) {
 // For the same response bytes, two different secrets produce byte-identical
 // results unless a complete form of one of them is present.
 func TestResultIsIndependentOfTheSecretWithoutACompleteMatch(t *testing.T) {
-	secrets := []string{"sk-TEST-SECRET-1234567890", "tok_zzzzzzzzzzzzzzzzzzzz", "A1b2C3d4E5f6G7h8", "xxxxxxxx"}
+	secrets := []string{"sk-TEST-SECRET-1234567890", "tok_zzzzzzzzzzzzzzzzzzzz", "A1b2C3d4E5f6G7h8", "xxxxxxxxxxxxxxxx"}
 	body := strings.Repeat("lorem ipsum \\u00 %73%6B 736b2d ", 20) + "sk-TEST-SEC" + strings.Repeat(" ", 3)
 	var mu sync.Mutex
 	srvs := map[string]*httptest.Server{}
@@ -184,7 +184,7 @@ func TestSecretLengthLimits(t *testing.T) {
 	for _, tc := range []struct {
 		n  int
 		ok bool
-	}{{0, false}, {7, false}, {minScrubSecret, true}, {maxScrubSecret, true}, {maxScrubSecret + 1, false}} {
+	}{{0, false}, {7, false}, {minScrubSecret - 1, false}, {minScrubSecret, true}, {maxScrubSecret, true}, {maxScrubSecret + 1, false}} {
 		_, err := r.Execute(context.Background(), "http_get_with_auth", bytes.Repeat([]byte("k"), tc.n), map[string]any{"url": srv.URL})
 		if (err == nil) != tc.ok {
 			t.Errorf("%d bytes: err=%v", tc.n, err)
@@ -352,69 +352,41 @@ func TestFirstHopDestinationIsScrubbedInRefusalAndExecutedRow(t *testing.T) {
 	}
 }
 
-// RGT-509 review: loopback.
+// RGT-509 review: --destinations=warn never relaxes loopback, by name or by
+// the address a name resolves to.
 func TestWarnModeNeverRelaxesLoopback(t *testing.T) {
 	e := newDestEnv(t)
-	// a.test:PORTA is loopback by address, but the NAME rule is about literal
-	// loopback hosts: use 127.0.0.1 and localhost.
+	e.offLoopback()
+	res := e.cfg.Resolver.(*fakeResolver)
+	res.table["localtest.example"] = []string{"127.0.0.1"} // a public name with a loopback A record
+	res.table["mapped.example"] = []string{"::ffff:127.0.0.1"}
 	r := e.registry(allowAllRules, DestinationsWarn)
-	for _, u := range []string{"https://127.0.0.1:" + e.aPort + "/", "https://localhost:" + e.aPort + "/", "https://[::1]:" + e.aPort + "/"} {
+	for _, u := range []string{
+		"https://127.0.0.1:%s/", "https://localhost:%s/", "https://[::1]:%s/", // by name
+		"https://localhost.:%s/", "https://LOCALHOST.:%s/", "https://LocalHost:%s/", // trailing dot, case
+		"https://localtest.example:%s/", "https://mapped.example:%s/", // by resolved address
+	} {
+		u = strings.ReplaceAll(u, "%s", e.aPort)
 		before := e.aConns.Load()
 		_, err := e.get(r, &githubUse, u)
-		wantRefused(t, err, ReasonNoList)
+		if !errors.Is(err, ErrDestinationRefused) {
+			t.Fatalf("%s: warn mode let a loopback destination through: %v", u, err)
+		}
 		if e.aConns.Load() != before {
 			t.Fatalf("%s: warn mode sent a request to loopback", u)
 		}
-		if e.lastAudit().Sent {
-			t.Fatalf("%s: audited as sent", u)
-		}
 	}
-	// a named host in warn mode is still relaxed (the temporary behaviour)
+	// a named host that resolves off loopback is still relaxed (the temporary behaviour)
 	if out, err := e.get(r, &githubUse, e.aURL("/")); err != nil || out["body_text"] != "fine" {
 		t.Fatalf("warn mode for a named host: %v %v", out, err)
 	}
-}
-
-func TestOwnAddressesAreRefused(t *testing.T) {
-	var hits int
-	var mu sync.Mutex
-	srv, cfg := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		hits++
-		mu.Unlock()
-		if r.URL.Path == "/hop" {
-			http.Redirect(w, r, "https://localhost:"+r.URL.Query().Get("p")+"/own", http.StatusFound)
-			return
-		}
-		_, _ = fmt.Fprint(w, "ok")
-	}))
-	port := srv.URL[strings.LastIndex(srv.URL, ":")+1:]
-	cfg.OwnAddresses = []string{"0.0.0.0:" + port}
-	r := registry(t, cfg)
-	for _, u := range []string{srv.URL, "https://localhost:" + port + "/", "https://[::1]:" + port + "/", "https://127.0.0.2:" + port + "/"} {
-		_, err := run(t, r, "http_get_with_auth", map[string]any{"url": u})
-		if err == nil || !strings.Contains(err.Error(), "own address") {
-			t.Errorf("%s: %v", u, err)
-		}
+	// ... and a loopback destination WITH an entry is allowed (explicit)
+	e2 := newDestEnv(t)
+	r2 := e2.registry(allowAllRules+"destinations:\n  github/GITHUB_TOKEN: [\"127.0.0.1:PORTA\"]\n", DestinationsWarn)
+	if out, err := e2.get(r2, &githubUse, "https://127.0.0.1:"+e2.aPort+"/"); err != nil || out["body_text"] != "fine" {
+		// the test servers' certificates cover 127.0.0.1
+		t.Fatalf("explicit loopback entry: %v %v", out, err)
 	}
-	if hits != 0 {
-		t.Fatalf("%d request(s) reached the own address", hits)
-	}
-	// a redirect hop to it is refused too (and the first hop must be allowed:
-	// own address is a different port here)
-	cfg2 := cfg
-	cfg2.OwnAddresses = []string{"127.0.0.1:9"}
-	cfg2.MaxRedirects = 2
-	r = registry(t, cfg2)
-	_, err := run(t, r, "http_get_with_auth", map[string]any{"url": srv.URL + "/hop?p=9"})
-	if err == nil || !strings.Contains(err.Error(), "own address") {
-		t.Fatalf("redirect to the own address: %v", err)
-	}
-	// without OwnAddresses nothing changes
-	if out, err := run(t, registry(t, Config{AllowPrivateNetwork: true, RootCAs: cfg.RootCAs}), "http_get_with_auth", map[string]any{"url": srv.URL}); err != nil || out["body_text"] != "ok" {
-		t.Fatalf("no own address configured: %v %v", out, err)
-	}
-	_ = tls.VersionTLS12
 }
 
 // A secret whose base64 form has a '+' or '/' at every alignment, so a

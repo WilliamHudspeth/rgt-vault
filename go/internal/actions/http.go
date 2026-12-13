@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -42,8 +41,8 @@ func bearer(secret []byte) (string, error) {
 	if len(secret) == 0 {
 		return "", execErr("The leased secret is empty and cannot be used as a bearer token.")
 	}
-	if len(secret) < minScrubSecret {
-		return "", execErr("The leased secret is too short to be sent by an action that returns the response: its reflection could not be scrubbed safely (minimum %d bytes).", minScrubSecret)
+	if len(stripSpace(secret)) < minScrubSecret {
+		return "", execErr("The leased secret is too short (or too low in non-whitespace characters) to be used with an action that returns the upstream's response: a host that reflects an agent-chosen body would let the agent test about a million guesses per request, so a short secret cannot be protected (minimum %d non-whitespace bytes; not supported).", minScrubSecret)
 	}
 	if len(secret) > maxScrubSecret {
 		return "", execErr("The leased secret is too long to be used as a bearer token (maximum %d bytes).", maxScrubSecret)
@@ -102,8 +101,8 @@ func (e *endpoint) do(ctx context.Context, cfg *Config, log *slog.Logger, r *out
 	// RGT-523: the destination check runs on the URL the request is built
 	// from, before any DNS lookup or dial; the returned context carries the
 	// same decision to the dialer and the redirect check (backstops).
-	if cfg.isOwnAddress(u.Hostname(), portNum(u)) {
-		return nil, errOwnAddress
+	if cfg.isOwnName(u.Hostname(), portNum(u)) {
+		return nil, errOwnFirst
 	}
 	ctx = netguard.WithHostCheck(ctx, ownCheck{cfg})
 	ctx, err = cfg.authorizeDestination(ctx, e.name, u)
@@ -184,7 +183,16 @@ func (e *endpoint) do(ctx context.Context, cfg *Config, log *slog.Logger, r *out
 		if ce := strings.ToLower(strings.TrimSpace(strings.Join(resp.Header.Values("Content-Encoding"), ","))); ce != "" && ce != "identity" {
 			raw, withheld = nil, true
 		} else if sc != nil {
-			raw, redacted = sc.scrubBytes(raw, true)
+			var marks []int
+			raw, marks = sc.scrub(raw, true)
+			// "redacted" says what the agent can see: a marker inside the
+			// returned text. A match that starts after the cut (it can lie
+			// past the read limit) must not change the result.
+			for _, m := range marks {
+				if int64(m) < cfg.MaxResponseBytes {
+					redacted = true
+				}
+			}
 		}
 	}
 	truncated := atLimit && !withheld
@@ -204,6 +212,15 @@ func (e *endpoint) do(ctx context.Context, cfg *Config, log *slog.Logger, r *out
 	headers, hdrHit := flattenHeaders(resp.Header, sc)
 	ct, ctHit := sc.scrubString(contentType(resp.Header.Get("Content-Type")), true)
 	redacted = redacted || hdrHit || ctHit
+	if redacted || truncated || withheld {
+		// The upstream's size minus the returned size is the secret's length
+		// plus a constant: not returned when the text was changed or cut.
+		for k := range headers {
+			if strings.EqualFold(k, "Content-Length") {
+				delete(headers, k)
+			}
+		}
+	}
 	out := map[string]any{
 		"status":       resp.StatusCode,
 		"headers":      headers,
@@ -342,58 +359,4 @@ func (c *Config) authorizeDestination(ctx context.Context, action string, u *url
 		return ctx, errNoPolicy
 	}
 	return c.Destinations.authorize(ctx, action, u)
-}
-
-// portNum is u's port, defaulting from the scheme (0 when malformed; the
-// guard has already refused those).
-func portNum(u *url.URL) int {
-	if p := u.Port(); p != "" {
-		n, _ := strconv.Atoi(p)
-		return n
-	}
-	if strings.EqualFold(u.Scheme, "http") {
-		return 80
-	}
-	return 443
-}
-
-// isOwnAddress reports whether host:port is one of Config.OwnAddresses.
-func (c *Config) isOwnAddress(host string, port int) bool {
-	host = strings.ToLower(strings.Trim(host, "[]"))
-	for _, e := range c.OwnAddresses {
-		h, p, err := net.SplitHostPort(e)
-		if err != nil {
-			continue
-		}
-		if n, err := strconv.Atoi(p); err != nil || n != port {
-			continue
-		}
-		h = strings.ToLower(strings.Trim(h, "[]"))
-		wildcard := h == "" || h == "0.0.0.0" || h == "::"
-		if h == host || ((wildcard || netguard.IsLoopbackHost(h)) && netguard.IsLoopbackHost(host)) {
-			return true
-		}
-	}
-	return false
-}
-
-// ownCheck is the backstop for the dial and redirect hops.
-type ownCheck struct{ c *Config }
-
-// errOwnAddress is a destination refusal (403): the vault's own API is never
-// a destination, whatever the policy says.
-var errOwnAddress = &Error{kind: ErrDestinationRefused, msg: "destination refused: the vault server's own address is never a destination."}
-
-func (o ownCheck) CheckDial(_ context.Context, host string, port int) error {
-	if o.c.isOwnAddress(host, port) {
-		return errOwnAddress
-	}
-	return nil
-}
-
-func (o ownCheck) CheckRedirect(_ context.Context, _, next *url.URL) error {
-	if o.c.isOwnAddress(next.Hostname(), portNum(next)) {
-		return errOwnAddress
-	}
-	return nil
 }

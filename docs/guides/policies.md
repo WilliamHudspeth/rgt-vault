@@ -229,15 +229,20 @@ schemes, userinfo in the URL, and numeric or IDN host forms are always refused.
 
 - Loopback http still needs `--allow-private-network` to be dialled, and it needs a
   `destinations:` entry like any other host. `--destinations=warn` never relaxes a
-  loopback destination: a secret without an entry is refused for `localhost`,
-  `127.0.0.0/8` and `::1` even in warn mode.
-- `localhost` is never looked up in DNS: it means `127.0.0.1` and `::1`, so a hosts
-  file or resolver that maps it elsewhere cannot receive a clear-text credential.
-- `actions.Config.OwnAddresses` (the server's own `host:port`) is refused as a
-  destination, for the first request and every redirect hop (403
-  `DestinationRefusedError`), so an agent cannot use a secret against the vault's own
-  API over loopback. The library supports it; passing the listen address from `serve`
-  is tracked with the follow-up below.
+  loopback destination: a secret without an entry is refused for `localhost` (also
+  `localhost.`), `127.0.0.0/8` and `::1` even in warn mode, and also when a name
+  RESOLVES to a loopback address (a public name with a loopback A record): the
+  check runs again on the resolved address, before any connection.
+- `localhost` (with or without a trailing dot) is never looked up in DNS: it means
+  `127.0.0.1` and `::1`, so a hosts file or resolver that maps it elsewhere cannot
+  receive a clear-text credential.
+- `serve` registers its own listen address (the address the listener really bound, so
+  `--port 0` works) and the HTTP actions refuse it as a destination with 403
+  `DestinationRefusedError`: for the first URL, every redirect hop, the name handed
+  to the dial and the address the name resolved to. A loopback or wildcard bind
+  covers every loopback name and address for that port; a wildcard bind also covers
+  the machine's interface addresses. A named non-loopback address that is not on
+  the machine (a load balancer in front of the vault) is not recognised.
 - **Webhook URLs: a validator exists, wiring is not done yet.**
   `netguard.CheckOutboundURL(url, allowInsecure)` is the check (https, or http to
   loopback, no userinfo, valid port). Nothing calls it yet: `hooks.NewWebhookHook`
@@ -254,6 +259,8 @@ occurrence of the leased secret in the response with the fixed marker `[REDACTED
 - **Where:** header values, header names, `content_type`, `body_text`, and the text of
   action errors (a refused redirect names the host the upstream chose, which can be
   the token). The destination-refusal audit rows and alerts carry the scrubbed host.
+  The returned headers lose `Content-Length` when the text was changed or cut (the
+  upstream's size minus the returned size is the secret's length plus a constant).
 - **Forms:** raw (so `Bearer <secret>` becomes `Bearer [REDACTED]`), base64 (standard and
   URL alphabets, padded or not, at any offset inside a longer string, so HTTP Basic
   and MIME-wrapped base64 are found; also percent-encoded, as in a query string, and
@@ -262,8 +269,11 @@ occurrence of the leased secret in the response with the fixed marker `[REDACTED
   escaping (`\/`, `<`, every character as `\u00XX`, JSON inside JSON), HTML
   entities, UTF-16LE and UTF-16BE text, and the secret broken by ASCII whitespace
   anywhere (header line folding, wrapped values). Matching ignores ASCII case.
-- **Marker:** always `[REDACTED]`, whatever the secret's length, so the output does
-  not reveal the length. Chunk boundaries of a streamed body cannot split a match: the
+- **Marker:** always the same text, `[REDACTED]`. It does not carry the secret's
+  length, but the replacement still changes the size of the text, so anything that
+  tells the agent the original size or the offset of the reflected value (a
+  `Content-Length`, which is dropped; a body that quotes its own length) can reveal
+  it. Chunk boundaries of a streamed body cannot split a match: the
   body is read whole (up to `MaxResponseBytes` plus a fixed 32 KiB) and scrubbed as one
   buffer, then cut at the cap, so a secret that straddles the cap is replaced before
   the cut.
@@ -271,10 +281,17 @@ occurrence of the leased secret in the response with the fixed marker `[REDACTED
   result says `truncated`, or what it looks like, unless a COMPLETE form of the secret
   is present. An earlier version dropped a trailing partial match at the cap; that let
   an agent that controls what an echoing host returns recover the secret one byte at a
-  time, and was removed. What an agent can still test is a whole guess of the secret,
-  which is why a secret shorter than 8 bytes is refused with these actions (the action
-  fails before anything is sent) and one longer than 4096 bytes is refused as a bearer
-  token.
+  time, and was removed. The `redacted` flag says only whether a marker is in the
+  returned text or headers, so a reflection that lies past the cut changes nothing.
+- **Low-entropy secrets must not be used with these actions.** What an agent can
+  still test is a COMPLETE guess, and it can test a great many per request: an echoing
+  host returns the agent's body, a body that holds every possible 8-digit run is about
+  a million guesses, and the position of the marker names the match. It is the secret's
+  entropy that matters, not its length. A secret with fewer than 16 non-whitespace
+  bytes is refused (the action fails before anything is sent, "not supported": there is
+  no action that returns no response), and a PIN, a short numeric code or a
+  human-chosen password above that floor is still unsafe with a reflecting host. One
+  longer than 8192 bytes is refused as a bearer token.
 - **Compression:** the action sends `Accept-Encoding: identity` (a caller cannot set
   the header), and a response that arrives with any other `Content-Encoding` has its
   body withheld (`body_text` is empty and the result has `"body_withheld":

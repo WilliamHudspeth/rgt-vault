@@ -677,7 +677,8 @@ func (p *DestinationPolicy) authorize(ctx context.Context, action string, u *url
 			if aerr != nil {
 				return ctx, execErr("Request not sent: the destination audit row could not be written.")
 			}
-			return ctx, nil
+			// the relaxation never reaches loopback, by address either
+			return netguard.WithHostCheck(ctx, noLoopback{}), nil
 		}
 		return ctx, noListErr(use)
 	}
