@@ -41,8 +41,6 @@ const (
 	maxMintTTL = 24 * time.Hour
 	// maxParamsJSON bounds --params-json.
 	maxParamsJSON = 64 << 10
-	// maxHMACKeyFile bounds --hmac-key-file.
-	maxHMACKeyFile = 4 << 10
 )
 
 func newCapTokenCmd() *cobra.Command {
@@ -347,7 +345,7 @@ func mintKeys(o mintOptions) (tokenSigner, captoken.TokenVerifier, int, error) {
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	raw, err := secfile.OpenSecret(p, secfile.Options{MaxSize: maxHMACKeyFile})
+	raw, err := secfile.OpenSecret(p, secfile.Options{MaxSize: captoken.MaxHMACKeyFile, Credential: true})
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("HMAC key file: %w", err)
 	}

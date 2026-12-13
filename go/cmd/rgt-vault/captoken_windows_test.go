@@ -14,7 +14,9 @@ import (
 // RGT-546 (PR #72 review): on Windows `captoken mint --key` checks the
 // private key file's ACL (it used to check nothing: mode bits do not describe
 // an ACL). keygen writes an owner+SYSTEM ACL; a file anyone can read is
-// refused with the icacls fix, for the Ed25519 key and the HMAC key alike.
+// refused, naming the account that has access and the repair command. Only the
+// stable parts of the text are matched (not the path, which the runner shows
+// in its 8.3 short form).
 func TestCapTokenMintRefusesLooseACLOnWindows(t *testing.T) {
 	isolateEnv(t)
 	dir := privateDir(t)
@@ -26,7 +28,7 @@ func TestCapTokenMintRefusesLooseACLOnWindows(t *testing.T) {
 
 	winacltest.Loosen(t, priv)
 	code, out, stderr := runCLI(t, "", "captoken", "mint", "--key", priv, "--agent", "a", "--capability", "c")
-	if code == 0 || out != "" || !strings.Contains(stderr, "icacls") {
+	if code == 0 || out != "" || !strings.Contains(stderr, "Everyone") || !strings.Contains(stderr, "repair-acl") {
 		t.Fatalf("mint --key with an Everyone ACL: exit %d out %q err %q", code, out, stderr)
 	}
 	if _, err := captoken.LoadEd25519PrivateKeyFile(priv); err == nil {

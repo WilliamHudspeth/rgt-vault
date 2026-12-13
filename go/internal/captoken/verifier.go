@@ -36,6 +36,11 @@ type HMACTokenVerifier struct {
 
 var _ TokenVerifier = (*HMACTokenVerifier)(nil)
 
+// MaxHMACKeyFile bounds a v2 HMAC key file: `serve --harness-key-file` and
+// `captoken mint --hmac-key-file` both read it with this limit (a hex or base64
+// key of any real length is far below it; a larger file is not a key).
+const MaxHMACKeyFile = 4 << 10
+
 // NewHMACTokenVerifier returns a verifier for the shared secret (>= 32
 // bytes; the slice is copied).
 func NewHMACTokenVerifier(sharedSecret []byte, opts ...Option) (*HMACTokenVerifier, error) {

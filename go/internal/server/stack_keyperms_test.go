@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
@@ -61,7 +62,7 @@ func TestStackHarnessKeyPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A key far over any real size is refused, not read whole.
-	if err := os.WriteFile(hk, []byte(strings.Repeat("a", maxHarnessKeyFile+1)), 0o600); err != nil {
+	if err := os.WriteFile(hk, []byte(strings.Repeat("a", captoken.MaxHMACKeyFile+1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := openCapStack(t, StackOptions{HarnessKeyFile: hk}); !errors.Is(err, secfile.ErrTooLarge) {
@@ -168,5 +169,51 @@ func TestStackHarnessKeyFromCredential(t *testing.T) {
 	secfile.SetCredentialCheckForTest(t.Cleanup, func(string) error { return errors.New("not on a tmpfs") })
 	if _, err := openCapStack(t, StackOptions{HarnessKeyFile: hk}); !errors.Is(err, secfile.ErrInsecure) {
 		t.Fatalf("a 0440 key that fails the credential rule: %v", err)
+	}
+}
+
+// Kilo: a root-owned 0400/0600 secret mounted for a non-root server fails at
+// open with EACCES, not as an insecure file; the container advice applies too.
+func TestStackHarnessKeyUnreadableGetsContainerAdvice(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a 0000 file")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hk := filepath.Join(dir, "harness.key")
+	if err := os.WriteFile(hk, []byte(strings.Repeat("ab", 32)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hk, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hk, 0o600) })
+	_, err := openCapStack(t, StackOptions{HarnessKeyFile: hk})
+	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "defaultMode 0400") || !strings.Contains(err.Error(), "init container") {
+		t.Fatalf("an unreadable HMAC key: %v", err)
+	}
+}
+
+// Kilo: serve and mint read the HMAC key with ONE bound (captoken.MaxHMACKeyFile):
+// exactly that size is read, one byte more is refused by both.
+func TestHarnessKeyBoundIsOneConstant(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		n  int
+		ok bool
+	}{{captoken.MaxHMACKeyFile, true}, {captoken.MaxHMACKeyFile + 1, false}} {
+		p := filepath.Join(dir, "k")
+		if err := secfile.ReplaceSecret(p, []byte(strings.Repeat("a", c.n))); err != nil {
+			t.Fatal(err)
+		}
+		_, err := openCapStack(t, StackOptions{HarnessKeyFile: p})
+		if (err == nil) != c.ok || (!c.ok && !errors.Is(err, secfile.ErrTooLarge)) {
+			t.Errorf("serve with a %d-byte key: %v", c.n, err)
+		}
 	}
 }

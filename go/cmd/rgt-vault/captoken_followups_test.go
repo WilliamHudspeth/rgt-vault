@@ -294,3 +294,24 @@ func TestKeygenPublicKeyInStickyTmpMatchesLoader(t *testing.T) {
 		t.Fatalf("the loader refuses what keygen wrote: %v", err)
 	}
 }
+
+// Kilo: mint reads the HMAC key with the same bound as serve
+// (captoken.MaxHMACKeyFile): exactly that size is read, one byte more refused.
+func TestMintHMACKeyFileBound(t *testing.T) {
+	isolateEnv(t)
+	dir := privateDir(t)
+	for _, c := range []struct {
+		n  int
+		ok bool
+	}{{captoken.MaxHMACKeyFile, true}, {captoken.MaxHMACKeyFile + 1, false}} {
+		p := filepath.Join(dir, "hk")
+		_ = os.Remove(p)
+		if err := secfile.CreateSecret(p, []byte(strings.Repeat("a", c.n))); err != nil {
+			t.Fatal(err)
+		}
+		code, out, stderr := runCLI(t, "", "captoken", "mint", "--hmac-key-file", p, "--agent", "a", "--capability", "c")
+		if (code == 0) != c.ok || (!c.ok && (out != "" || !strings.Contains(stderr, "too large"))) {
+			t.Errorf("mint with a %d-byte key: exit %d out %q err %q", c.n, code, out, stderr)
+		}
+	}
+}

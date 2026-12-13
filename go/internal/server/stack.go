@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -240,10 +241,6 @@ func NewProviderWith(name string, o ProviderOptions) (vault.MasterProvider, erro
 	}
 }
 
-// maxHarnessKeyFile bounds the v2 HMAC key file (the same bound as
-// `captoken mint --hmac-key-file`).
-const maxHarnessKeyFile = 4 << 10
-
 // containerKeyAdvice is added to a refusal of the HMAC key file. A container
 // secret mount often cannot satisfy chmod 600, so the way out is named.
 const containerKeyAdvice = " (in a container the key must be owned by the user the server runs as, mode 0400 or " +
@@ -251,25 +248,36 @@ const containerKeyAdvice = " (in a container the key must be owned by the user t
 	"emptyDir with an init container; a systemd LoadCredential= key is accepted as it is; see docs/guides/providers.md)"
 
 // readTrimmed reads a secret key file through secfile.OpenSecret, as `captoken
-// mint --hmac-key-file` does (RGT-546): owned by the user or root, not
-// accessible to group or others, a single hard link, a directory chain
-// nobody else can write to (and the same for the folder of every symlink on
-// the way); on Windows an owner-only ACL. A 0644 HMAC key is refused. A
-// systemd credential (LoadCredential=) is accepted like the file provider
-// accepts one. Surrounding whitespace is trimmed.
+// mint --hmac-key-file` does (RGT-546; both with captoken.MaxHMACKeyFile and
+// the credential rule): owned by the user or root, not accessible to group or
+// others, a single hard link, a directory chain nobody else can write to (and
+// the same for the folder of every symlink on the way); on Windows an
+// owner-only ACL. A 0644 HMAC key is refused. Surrounding whitespace is
+// trimmed.
+//
+// Credential is set unconditionally on purpose: the credential rule looks only
+// at the file (owned by root, mode at most 0440, root-owned directory,
+// read-only tmpfs or ramfs), never at who asks, and that is exactly what
+// systemd LoadCredential= and container secret mounts produce. Nothing that is
+// not already protected that way is accepted because of it.
+//
+// The key returned is the caller's to wipe once the verifier has copied it.
 func readTrimmed(path, what string) ([]byte, error) {
 	p, err := ExpandHome(path)
 	if err != nil {
 		return nil, err
 	}
-	b, err := secfile.OpenSecret(p, secfile.Options{MaxSize: maxHarnessKeyFile, Credential: true})
+	b, err := secfile.OpenSecret(p, secfile.Options{MaxSize: captoken.MaxHMACKeyFile, Credential: true})
 	if err != nil {
-		if errors.Is(err, secfile.ErrInsecure) {
+		// A root-owned 0400/0600 secret mounted for a non-root server fails at
+		// open with EACCES, not as an insecure file: the container advice
+		// applies to both.
+		if errors.Is(err, secfile.ErrInsecure) || errors.Is(err, fs.ErrPermission) {
 			return nil, fmt.Errorf("read %s: %w%s", what, err, containerKeyAdvice)
 		}
 		return nil, fmt.Errorf("read %s: %w", what, err)
 	}
-	defer clear(b)
+	defer clear(b) // the file buffer
 	t := bytes.TrimSpace(b)
 	if len(t) == 0 {
 		return nil, fmt.Errorf("%s %s is empty", what, p)
@@ -292,6 +300,9 @@ func capabilityVerifier(o StackOptions) (captoken.TokenVerifier, string, error) 
 		if err != nil {
 			return nil, "", err
 		}
+		// The verifier keeps its own copy (it needs the key for the life of the
+		// process); the caller's copy is wiped as soon as it has been made.
+		defer clear(key)
 		if hv, err = captoken.NewHMACTokenVerifier(key); err != nil {
 			return nil, "", fmt.Errorf("harness key: %w", err)
 		}
