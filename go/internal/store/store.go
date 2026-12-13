@@ -44,6 +44,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
+
 	_ "modernc.org/sqlite" // registers the pure-Go "sqlite" driver (CGO_ENABLED=0)
 )
 

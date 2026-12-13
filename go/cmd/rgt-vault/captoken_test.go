@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
 // privateDir is a temp directory that passes secfile's directory checks
@@ -159,13 +160,15 @@ func TestCapTokenEndToEndV3(t *testing.T) {
 	}
 }
 
-// Both key types configured: each version is accepted on its own key, and
-// a token MAC'd with the HMAC key but labelled v3 is refused.
+// Both key types configured: a v3 token minted with the Ed25519 key and a v2
+// token minted with the HMAC key are each accepted. (That a token labelled
+// with the wrong version is never tried on the other key is checked in
+// package captoken: TestVersionDispatcherNoCrossRouting.)
 func TestCapTokenEndToEndBothVersions(t *testing.T) {
 	e := newVaultEnv(t)
 	priv, pub := keygen(t, privateDir(t), "harness")
 	hk := filepath.Join(privateDir(t), "harness.hmac")
-	if err := os.WriteFile(hk, []byte(strings.Repeat("cd", 32)+"\n"), 0o600); err != nil {
+	if err := secfile.CreateSecret(hk, []byte(strings.Repeat("cd", 32)+"\n")); err != nil { // owner-only on every OS (serve refuses a looser ACL)
 		t.Fatal(err)
 	}
 	t.Setenv("RGT_VAULT_HARNESS_PUBKEY_FILE", pub) // the env spelling
@@ -241,7 +244,7 @@ func TestCapTokenMintRefusesLooseKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out, stderr := runCLI(t, "", "captoken", "mint", "--key", priv, "--agent", "a", "--capability", "c")
-	if code == 0 || out != "" || !strings.Contains(stderr, "too open") {
+	if code == 0 || out != "" || !strings.Contains(stderr, "accessible by group/other") || !strings.Contains(stderr, "chmod 600") {
 		t.Fatalf("0644 private key: exit %d out %q err %q", code, out, stderr)
 	}
 	// The same for the v2 HMAC key file.

@@ -29,6 +29,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	rgtmcp "github.com/WilliamHudspeth/rgt-vault/go/internal/mcp"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers/providerstest"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server"
 )
 
@@ -72,9 +73,12 @@ func startRealBackend(t *testing.T) *realBackend {
 func startRealBackendWith(t *testing.T, mod func(*server.StackOptions)) *realBackend {
 	t.Helper()
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil { // the harness key's folder check (umask 002)
+		t.Fatal(err)
+	}
 	write := func(name, content string) string {
 		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		if err := secfile.ReplaceSecret(p, []byte(content)); err != nil { // owner-only on every OS
 			t.Fatal(err)
 		}
 		return p

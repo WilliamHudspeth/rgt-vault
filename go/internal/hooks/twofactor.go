@@ -116,8 +116,8 @@ func (h *TwoFactorHook) Consult(_ context.Context, req vault.HookRequest) (vault
 	// explicitly. The hook holds only the shared HMAC secret, so it could
 	// verify a v3 token only by also being given the issuer's public keys,
 	// and the vault's verifier (serve --harness-pubkey-file) already does
-	// that with its own replay guard; this hook and that guard must not
-	// both consume the same token (see captoken.ReplayGuard). Without this
+	// that with its own replay guard (a separate cache from this hook's, so
+	// nothing is consumed twice by mistake). Without this
 	// check a v3 token would fall through to the v1 parser and be refused
 	// as a bad v1 signature, which is correct but misleading.
 	if v, verr := captoken.PayloadVersion(req.CapabilityToken); verr == nil && v == captoken.TokenFormatVersionEd25519 {

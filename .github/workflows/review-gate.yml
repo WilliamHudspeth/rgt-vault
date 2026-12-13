@@ -162,6 +162,25 @@ jobs:
           # the job summary), pass or fail (RGT-555).
           RGT_TIMING_REPORT: ${{ runner.temp }}/honeytoken-timing.md
         run: go test -race -count=1 -coverprofile=cover.out ./...
+      # RGT-545: TestLockRefusesReparseAndDir skips its symlink row when the
+      # runner may not create symlinks, and a plain `go test` hides the skip.
+      # The hosted Windows runner is an administrator and can, so a skip here
+      # means the reparse-point refusal is no longer exercised: fail loudly.
+      - name: Windows reparse-point lock row runs (not skipped)
+        if: matrix.os == 'windows-latest'
+        run: |
+          out=$(go test -count=1 -v -run 'TestLockRefusesReparseAndDir' ./internal/secfile 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          # A renamed or filtered test prints "no tests to run" and exits 0: the
+          # test must be seen to PASS, and not to have skipped its symlink row.
+          if ! echo "$out" | grep -q -- "--- PASS: TestLockRefusesReparseAndDir"; then
+            echo "::error::TestLockRefusesReparseAndDir did not run and pass (renamed, moved or filtered out?)"
+            exit 1
+          fi
+          if echo "$out" | grep -q "skipping the reparse row"; then
+            echo "::error::the Windows reparse-point row of TestLockRefusesReparseAndDir was skipped (symlinks not permitted on this runner)"
+            exit 1
+          fi
       # A step's job-summary file is private to the step, so the table is also
       # printed here, to be in the log of every run.
       - name: Honeytoken timing table

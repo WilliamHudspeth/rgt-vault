@@ -57,6 +57,11 @@ func newVaultEnv(t *testing.T) *vaultEnv {
 	isolateEnv(t)
 	home, _ := os.UserHomeDir()
 	dir := t.TempDir()
+	// Key files (the harness key) must sit in a folder only the user can
+	// write to; t.TempDir() is group-writable under a umask of 002.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	e := &vaultEnv{t: t, home: home, dir: dir, db: filepath.Join(dir, "vault", "vault.db"), prov: providerstest.NewMemory()}
 	e.policy = filepath.Join(dir, "policy.yaml")
 	if err := os.WriteFile(e.policy, []byte(allowAllPolicy), 0o600); err != nil {

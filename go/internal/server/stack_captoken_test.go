@@ -20,6 +20,7 @@ import (
 // writeEd25519Pair writes a generated key pair (public 0644, private 0600).
 func writeEd25519Pair(t *testing.T, dir string) (privPath, pubPath string, priv ed25519.PrivateKey) {
 	t.Helper()
+	_ = os.Chmod(dir, 0o700) // folder checks: t.TempDir() is group-writable under umask 002
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)

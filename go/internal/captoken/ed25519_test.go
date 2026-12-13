@@ -19,6 +19,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
 var v3Now = time.Unix(1_900_000_000, 0)
@@ -464,7 +466,20 @@ func TestV3Race(t *testing.T) {
 
 func writeKey(t *testing.T, name string, data []byte, mode os.FileMode) string {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), name)
+	dir := t.TempDir()
+	// t.TempDir() is group-writable under a umask of 002, which the folder
+	// checks (rightly) refuse.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, name)
+	if mode == 0o600 {
+		// Owner-only on every OS (on Windows an owner+SYSTEM DACL).
+		if err := secfile.CreateSecret(p, data); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
 	if err := os.WriteFile(p, data, 0o600); err != nil {
 		t.Fatal(err)
 	}

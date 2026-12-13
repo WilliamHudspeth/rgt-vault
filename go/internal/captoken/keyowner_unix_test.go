@@ -17,7 +17,9 @@ func TestOwnerAllowed(t *testing.T) {
 }
 
 // TestKeyFileForeignOwnerRefused pretends the process runs as another uid,
-// so the test's own files look foreign-owned.
+// so the test's own file looks foreign-owned. This is the PUBLIC key
+// loader's own check; a private key goes through secfile.OpenSecret, whose
+// owner rule is tested in package secfile.
 func TestKeyFileForeignOwnerRefused(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("files created by root are root-owned, which is allowed")
@@ -33,9 +35,6 @@ func TestKeyFileForeignOwnerRefused(t *testing.T) {
 	real := geteuid
 	geteuid = func() int { return real() + 1 }
 	t.Cleanup(func() { geteuid = real })
-	if _, err := LoadEd25519PrivateKeyFile(privPath); !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "owned by uid") {
-		t.Fatalf("private: %v", err)
-	}
 	if _, err := LoadEd25519PublicKeyFile(pubPath); !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "owned by uid") {
 		t.Fatalf("public: %v", err)
 	}

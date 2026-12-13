@@ -18,6 +18,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/audit"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/capabilities"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
 
@@ -100,6 +101,11 @@ var statusRules = []statusRule{
 	{approval.ErrApproval, http.StatusBadRequest, "ApprovalError"},
 }
 
+// errKeyLockedDetail is the client text of a rotation refused because
+// another rgt-vault process holds the master key lock. It names no path.
+const errKeyLockedDetail = "another rgt-vault process holds the master key lock (a master-key rotation is in " +
+	"progress, or a process whose rotation failed has not exited yet); nothing was changed, try again later"
+
 // classify maps err to an AppError. Errors of a known kind keep their
 // message (vault, actions and capability errors carry Python's message,
 // which never contains a secret value); anything else becomes a generic 500
@@ -121,6 +127,13 @@ func classify(err error) (*AppError, bool) {
 		honeytokenBackstopHits.Add(1)
 		logging.For("http").Error("a honeytoken refusal reached the generic error mapping; the route must answer it like its own denial or a missing name")
 		return newAppError(http.StatusForbidden, "PolicyDeniedError", "access denied"), true
+	}
+	// RGT-545: a master rotation that finds <key>.lock held by another
+	// process is a retryable conflict, not a server fault. The provider's own
+	// text names the lock file (a path), which a client never sees: the
+	// operator gets it from the CLI, and the reply carries a fixed text.
+	if errors.Is(err, providers.ErrKeyLocked) {
+		return newAppError(http.StatusConflict, "KeyLockedError", errKeyLockedDetail), true
 	}
 	for _, r := range statusRules {
 		if errors.Is(err, r.kind) {

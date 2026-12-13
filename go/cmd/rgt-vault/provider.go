@@ -32,6 +32,9 @@ var (
 	stdoutIsTerminal = isTerminal
 )
 
+// sealForceLockWait bounds how long `seal file --force` waits for <key>.lock (a seam for tests).
+var sealForceLockWait = 5 * time.Second
+
 func newSealFileCmd(stdout io.Writer) *cobra.Command {
 	var src masterSource
 	var out string
@@ -85,7 +88,7 @@ func newSealFileCmd(stdout io.Writer) *cobra.Command {
 				// while a rotation is unresolved (review MED-A): <key>.prev
 				// may be the only key that opens its vault.
 				if _, err := os.Stat(path); err == nil {
-					unlock, err := secfile.TryLock(providers.LockPath(path), 5*time.Second)
+					unlock, err := secfile.TryLock(providers.LockPath(path), sealForceLockWait)
 					if err != nil {
 						return fmt.Errorf("refusing to replace %s: %w (another rgt-vault process may be rotating it)", path, err)
 					}
