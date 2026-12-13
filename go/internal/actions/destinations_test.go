@@ -85,6 +85,8 @@ func newDestEnv(t *testing.T) *destEnv {
 			http.Redirect(w, r, "https://b.test:"+e.bPort+"/ok", http.StatusFound)
 		case "/r-cross":
 			http.Redirect(w, r, "https://a.test:"+e.bPort+"/ok", http.StatusFound)
+		case "/r-secret": // RGT-542: the upstream puts the credential in the redirect host
+			http.Redirect(w, r, "https://"+string(e.secret)+".b.test:"+e.bPort+"/ok", http.StatusFound)
 		case "/r-same":
 			http.Redirect(w, r, "/ok", http.StatusFound)
 		default:
@@ -106,6 +108,23 @@ func newDestEnv(t *testing.T) *destEnv {
 }
 
 // policyYAML fills PORTA/PORTB in src.
+// offLoopback makes a.test and b.test resolve to a private (not loopback)
+// address and routes that address to the loopback test servers: what a named
+// host looks like in production. --destinations=warn never relaxes loopback.
+func (e *destEnv) offLoopback() {
+	res := e.cfg.Resolver.(*fakeResolver)
+	for _, h := range []string{"a.test", "b.test"} {
+		res.table[h] = []string{"10.0.0.7"}
+	}
+	inner := e.cfg.DialFunc
+	e.cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if host, port, err := net.SplitHostPort(addr); err == nil && host == "10.0.0.7" {
+			addr = net.JoinHostPort("127.0.0.1", port)
+		}
+		return inner(ctx, network, addr)
+	}
+}
+
 func (e *destEnv) policyYAML(src string) string {
 	return strings.NewReplacer("PORTA", e.aPort, "PORTB", e.bPort).Replace(src)
 }
@@ -583,6 +602,7 @@ func TestDestinationWildcardDepth(t *testing.T) {
 // Required test 15: warn mode relaxes only secrets with no entry.
 func TestDestinationWarnMode(t *testing.T) {
 	e := newDestEnv(t)
+	e.offLoopback()
 	r := e.registry(allowAllRules+"destinations:\n  github/GITHUB_TOKEN: [\"a.test:PORTA\"]\n", DestinationsWarn)
 	// No entry: sent, audited with mode=warn, before the send.
 	other := SecretUse{Agent: "coder", Namespace: "misc", Name: "OTHER", Purpose: "x"}
@@ -752,6 +772,7 @@ func TestDestinationExactEntryReplacesNamespace(t *testing.T) {
 // LOW-1: rows and alerts say whether the request went out.
 func TestDestinationOutcome(t *testing.T) {
 	e := newDestEnv(t)
+	e.offLoopback()
 	r := e.registry(githubOnA, DestinationsWarn)
 	other := SecretUse{Agent: "coder", Namespace: "misc", Name: "OTHER", Purpose: "x"}
 	if _, err := e.get(r, &other, e.aURL("/ok")); err != nil {

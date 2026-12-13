@@ -21,6 +21,10 @@ const (
 	DefaultMaxResponseBytes = 1 << 20 // 1 MiB, as Python's _MAX_RESPONSE_BYTES
 	DefaultMaxRequestBytes  = 1 << 20
 	DefaultOpenAIBaseURL    = "https://api.openai.com"
+	// MaxResponseBytesLimit is the largest Config.MaxResponseBytes accepted
+	// (RGT-542): the response is held and scrubbed in memory, with 32-bit
+	// offsets, so the cap is bounded rather than trusted.
+	MaxResponseBytesLimit = 64 << 20
 )
 
 // Config is the operator-level policy for the built-in HTTP actions. The zero
@@ -30,8 +34,9 @@ type Config struct {
 	// RFC1918, CGNAT and ULA targets become reachable. Link-local/metadata,
 	// multicast and unspecified addresses never are.
 	AllowPrivateNetwork bool
-	// AllowInsecureHTTP permits http:// targets (the bearer token would travel
-	// in clear text).
+	// AllowInsecureHTTP is the explicit override that permits http:// to any
+	// host (the bearer token would travel in clear text). Without it, http://
+	// is accepted only to a loopback host (RGT-509).
 	AllowInsecureHTTP bool
 	// HostAllowlist restricts targets per action: the key is an action name
 	// (or "*" for every HTTP action without its own entry), the value a list of
@@ -48,6 +53,19 @@ type Config struct {
 	// exists for library users and tests that need the old behaviour, and it
 	// must be asked for explicitly.
 	UnrestrictedDestinations bool
+	// OwnAddresses are the host:port pairs this process listens on (the
+	// server's --host/--port). The HTTP actions refuse them as destinations,
+	// for the first request and every redirect hop, so an agent cannot use a
+	// secret against the vault's own API over loopback (RGT-509). A loopback
+	// or wildcard entry ("127.0.0.1:8765", ":8765", "0.0.0.0:8765") covers
+	// every loopback name for that port.
+	OwnAddresses []string
+	// OwnAddrSet is the same list, replaceable after start-up: serve sets the
+	// address the listener really bound (a --port 0 listener has no port
+	// before it listens). Both lists apply.
+	OwnAddrSet *AddrSet
+	// ownCache holds resolved named own addresses (see own.go).
+	ownCache *ownResolveCache
 	// OnExecuted receives one record per HTTP action that was sent (RGT-527),
 	// after the response status is known. The server writes the
 	// ACTION_EXECUTED audit row from it. An error withholds the result.
@@ -95,6 +113,17 @@ type builtins struct {
 
 func newBuiltins(cfg Config) (*builtins, error) {
 	cfg.defaults()
+	if cfg.MaxResponseBytes > MaxResponseBytesLimit {
+		return nil, fmt.Errorf("actions: MaxResponseBytes %d exceeds the limit of %d bytes", cfg.MaxResponseBytes, MaxResponseBytesLimit)
+	}
+	// RGT-509: a malformed own address must fail loudly. Skipping it would
+	// silently turn the protection off for that address.
+	for _, e := range cfg.OwnAddresses {
+		if err := ValidateOwnAddress(e); err != nil {
+			return nil, fmt.Errorf("actions: OwnAddresses: %w", err)
+		}
+	}
+	cfg.ownCache = &ownResolveCache{}
 	b := &builtins{cfg: cfg, log: loggerOrDiscard(cfg.Logger), eps: map[string]*endpoint{}}
 	if len(cfg.HeaderAllowlist) > 0 {
 		b.allowed = map[string]struct{}{}
@@ -280,6 +309,24 @@ func guardOrGeneric(err error) error {
 	return rejectErr("'url' is not acceptable.")
 }
 
+// destination applies to the URL exactly what send applies before it dials:
+// the endpoint's guard (scheme, host and allow-list rules) and the refusal of
+// the server's own addresses. The destination shown to the operator therefore
+// is the destination that is dialled, and a URL the action refuses is
+// invalid here too (RGT-543). The refusals that need the secret (its length)
+// or a DNS answer (an own address behind a name, a private address) cannot be
+// known before the lease and still happen after the approval.
+func (b *builtins) destination(endpoint, rawURL string) (*url.URL, error) {
+	u, err := b.eps[endpoint].guard.CheckURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if b.cfg.isOwnName(u.Hostname(), portNum(u)) {
+		return nil, errOwnFirst
+	}
+	return u, nil
+}
+
 // destGet, destPost and destOpenAI return the URL the action would send to,
 // after the same validation the action runs (RGT-543).
 func (b *builtins) destGet(params map[string]any) (*url.URL, error) {
@@ -287,7 +334,7 @@ func (b *builtins) destGet(params map[string]any) (*url.URL, error) {
 	if err != nil {
 		return nil, err
 	}
-	return b.eps["http_get_with_auth"].guard.CheckURL(r.url)
+	return b.destination("http_get_with_auth", r.url)
 }
 
 func (b *builtins) destPost(params map[string]any) (*url.URL, error) {
@@ -295,7 +342,7 @@ func (b *builtins) destPost(params map[string]any) (*url.URL, error) {
 	if err != nil {
 		return nil, err
 	}
-	return b.eps["http_post_with_auth"].guard.CheckURL(r.url)
+	return b.destination("http_post_with_auth", r.url)
 }
 
 func (b *builtins) destOpenAI(params map[string]any) (*url.URL, error) {
@@ -303,7 +350,7 @@ func (b *builtins) destOpenAI(params map[string]any) (*url.URL, error) {
 	if err != nil {
 		return nil, err
 	}
-	return b.eps["openai_chat"].guard.CheckURL(r.url)
+	return b.destination("openai_chat", r.url)
 }
 
 func (b *builtins) httpGet(ctx context.Context, secret []byte, params map[string]any) (map[string]any, error) {

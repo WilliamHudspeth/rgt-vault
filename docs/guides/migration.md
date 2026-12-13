@@ -334,6 +334,24 @@ logging and auditing them. It is removed in the next release and never
 relaxes a secret that already has an entry. The Python line does not enforce
 this list.
 
+Two more changes in the same release can break a working setup (RGT-542, RGT-509):
+
+- **Short and very long secrets stop working with the HTTP actions.** A secret with
+  fewer than 16 non-whitespace bytes, or more than 8192 bytes, is refused by
+  `http_get_with_auth`, `http_post_with_auth` and `openai_chat` before anything is
+  sent. The server now scrubs the secret out of the upstream's response, and a short
+  one cannot be protected: a host that reflects an agent-chosen body lets the agent
+  test about a million guesses per request. Rotate it to a long random token. A PIN or
+  short code above the floor is still unsafe with a reflecting host.
+- **`--destinations=warn` stops at loopback.** Secrets without an entry are no longer
+  sent to `localhost`, `127.0.0.0/8`, `::1` or to a name that resolves to loopback,
+  even in warn mode (the audit shows a `NO_LIST outcome=sent` row and then a
+  `LOOPBACK_NEEDS_ENTRY outcome=refused` row for such a request). Add an explicit
+  `destinations:` entry (`ns/name: ["127.0.0.1:8080"]`) for a local service. The
+  vault's own listen address is refused for every secret.
+- Plain `http://` is accepted only to loopback (still needs `--allow-private-network`);
+  any other `http://` URL is refused unless the library override is set.
+
 ```yaml
 rules:
   - effect: allow

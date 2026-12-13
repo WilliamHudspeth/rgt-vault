@@ -216,3 +216,108 @@ namespaces only.
 
 The Python line ignores both keys (the file stays readable) and **does not
 enforce destinations**.
+
+### The request URL: https, or http to loopback (RGT-509)
+
+The `url` of `http_get_with_auth` and `http_post_with_auth`, the `base_url` of
+`openai_chat`, and every redirect hop must be `https://`, or `http://` to a
+loopback host (`localhost`, `127.0.0.0/8`, `::1`), the same rule the client
+applies to `--server`. Plain `http://` to any other host is refused (HTTP 422
+`ActionRejectedError`, nothing sent) unless the operator sets the explicit override
+(`actions.Config.AllowInsecureHTTP`, off by default and not a server flag). Other
+schemes, userinfo in the URL, and numeric or IDN host forms are always refused.
+
+- Loopback http still needs `--allow-private-network` to be dialled, and it needs a
+  `destinations:` entry like any other host. `--destinations=warn` never relaxes a
+  loopback destination: a secret without an entry is refused for `localhost` (also
+  `localhost.`), `127.0.0.0/8` and `::1` even in warn mode, and also when a name
+  RESOLVES to a loopback address (a public name with a loopback A record): the
+  check runs again on the resolved address, before any connection. A name that resolves to loopback
+  was relaxed before the lookup, so its trail is a `NO_LIST ... outcome=sent` row
+  followed by a `LOOPBACK_NEEDS_ENTRY ... outcome=refused` row (and an alert for each);
+  a loopback name or literal has only the refused row.
+- `localhost` (with or without a trailing dot) is never looked up in DNS: it means
+  `127.0.0.1` and `::1`, so a hosts file or resolver that maps it elsewhere cannot
+  receive a clear-text credential.
+- `serve` registers its own listen address (the address the listener really bound, so
+  `--port 0` works) and the HTTP actions refuse it as a destination with 403
+  `DestinationRefusedError`: for the first URL, every redirect hop, the name handed
+  to the dial and the address the name resolved to. A loopback or wildcard bind
+  covers every loopback name and address for that port; a wildcard bind also covers
+  the machine's interface addresses. An own address given as a NAME (library
+  `Config.OwnAddresses`; `serve` registers the bound IP) is also matched by what it
+  resolves to (looked up with the actions' resolver, cached for 30 s). A name that
+  is not an address of this machine (a load balancer in front of the vault) is not
+  recognised. A malformed own address (no port, an unbracketed IPv6 host, a bad port)
+  is an error at start-up, never skipped: `serve` fails, and so does
+  `NewBuiltinRegistry`.
+- `Config.MaxResponseBytes` is limited to 64 MiB (`MaxResponseBytesLimit`): the
+  response is held and scrubbed in memory.
+- **Webhook URLs: a validator exists, wiring is not done yet.**
+  `netguard.CheckOutboundURL(url, allowInsecure)` is the check (https, or http to
+  loopback, no userinfo, valid port). Nothing calls it yet: `hooks.NewWebhookHook`
+  and `hooks.NewEventWebhook` still accept http to any host. The wiring is tracked
+  in RGT-509, which stays open.
+
+### Responses are scrubbed of the secret (RGT-542)
+
+A listed host can still reflect the request back (an echo endpoint, a debug page,
+an error page quoting the `Authorization` header), and the HTTP actions return the
+response headers and `body_text` to the agent. The server therefore replaces every
+occurrence of the leased secret in the response with the fixed marker `[REDACTED]`:
+
+- **Where:** header values, header names, `content_type`, `body_text`, and the text of
+  action errors (a refused redirect names the host the upstream chose, which can be
+  the token). The destination-refusal audit rows and alerts carry the scrubbed host.
+  The returned headers lose `Content-Length` when the text was changed or cut (the
+  upstream's size minus the returned size is the secret's length plus a constant).
+- **Forms:** raw (so `Bearer <secret>` becomes `Bearer [REDACTED]`), base64 (standard and
+  URL alphabets, padded or not, at any offset inside a longer string, so HTTP Basic
+  and MIME-wrapped base64 are found; also percent-encoded, as in a query string, and
+  with PHP-style `\/`), hex, percent-encoding (including `encodeURIComponent`,
+  every-byte `%XX`, either case, and one level of double encoding), JSON string
+  escaping (`\/`, `\u003c`, every character as `\u00XX`, JSON inside JSON), HTML
+  entities (the escapers of Go, Python, PHP and XML: named, decimal and hex, either case, and every character as a numeric entity), UTF-16LE and UTF-16BE text, and the secret broken by ASCII whitespace
+  anywhere (header line folding, wrapped values). Matching ignores ASCII case.
+- **Marker:** always the same text, `[REDACTED]`. It does not carry the secret's
+  length, but the replacement still changes the size of the text, so anything that
+  tells the agent the original size or the offset of the reflected value (a
+  `Content-Length`, which is dropped; a body that quotes its own length) can reveal
+  it. Chunk boundaries of a streamed body cannot split a match: the
+  body is read whole (up to `MaxResponseBytes` plus a fixed 64 KiB) and scrubbed as one
+  buffer, then cut at the cap, so a secret that straddles the cap is replaced before
+  the cut.
+- **No oracle:** nothing about the secret decides where the cut falls, whether the
+  result says `truncated`, or what it looks like, unless a COMPLETE form of the secret
+  is present. An earlier version dropped a trailing partial match at the cap; that let
+  an agent that controls what an echoing host returns recover the secret one byte at a
+  time, and was removed. The `redacted` flag says only whether a marker is in the
+  returned text or headers, so a reflection that lies past the cut changes nothing.
+- **Low-entropy secrets must not be used with these actions.** What an agent can
+  still test is a COMPLETE guess, and it can test a great many per request: an echoing
+  host returns the agent's body, a body that holds every possible 8-digit run is about
+  a million guesses, and the position of the marker names the match. It is the secret's
+  entropy that matters, not its length. A secret with fewer than 16 non-whitespace
+  bytes is refused (the action fails before anything is sent, "not supported": there is
+  no action that returns no response), and a PIN, a short numeric code or a
+  human-chosen password above that floor is still unsafe with a reflecting host. One
+  longer than 8192 bytes is refused as a bearer token.
+- **Compression:** the action sends `Accept-Encoding: identity` (a caller cannot set
+  the header), and a response that arrives with any other `Content-Encoding` has its
+  body withheld (`body_text` is empty and the result has `"body_withheld":
+  "content-encoding"`): a compressed reflection cannot be scrubbed.
+- **Reported:** the result gains `"redacted": true` and the `ACTION_EXECUTED` audit row
+  ends with ` redacted=true`, only when a marker is in the returned text or headers. A response without
+  the secret has neither, and is returned exactly as before. The flag does not say how
+  often or where.
+- **Limits:** this is a net for reflection, not a defence against a hostile
+  destination. An upstream that encrypts, reverses, hex-encodes with separators
+  (`73:6b:...`), inserts zero-width or non-breaking spaces, uses another encoding
+  (quoted-printable `=3D`, punycode, uuencode, a different charset such as UTF-32
+  or Latin-1 transliteration), splits it across two headers, or sends it somewhere
+  else, is not caught. So is a secret padded with more than 64 KiB of whitespace:
+  the read margin bounds the length of a form, not the whitespace inside it, so
+  such a form is not matched and the part of it before the size cap is returned.
+  That is exfiltration by the destination, not reflection; the allow-list is what
+  stops it, so list only hosts you trust. The scrub is not constant time and does not try to be: its cost is a fixed
+  number of linear passes over a bounded buffer, and the network latency dominates it.

@@ -189,7 +189,8 @@ and the `secrets.use` capability. `secret_name` is the secret; `destination` is 
 (a refused connection also writes `error`). The agent is in the `agent_id` column and, because that
 column is not part of the audit hash, also as `agent=` in the hashed details; `audit` shows the
 hashed value, so a forged `agent_id` is visible and a forged `agent=` breaks `verify-audit`. The row
-never holds the URL path, the query, a header, a body or the secret. It is written after the
+never holds the URL path, the query, a header, a body or the secret. When the upstream reflected the
+secret and the server replaced it in the response (RGT-542), the details end with ` redacted=true`. It is written after the
 response status is known, so a `4xx`/`5xx` answer that makes the action fail has its row too.
 
 Not written: a request refused before it was sent (a destination that is not on the secret's list
@@ -348,7 +349,7 @@ Request 6f0c...
 Approve this request? [y/N]
 ```
 
-`destination: <invalid>` means the URL cannot be used (plain `http://`, credentials in the URL, a host the address
+`destination: <invalid>` means the URL cannot be used (plain `http://` to a non-loopback host, credentials in the URL, the vault's own address, a host the address
 rules refuse): the action will be refused whatever you answer. `destination: <unknown>` is an action that does not say where it sends the secret (none of the built-ins):
 treat it with suspicion. An action that sends nothing (`echo`) shows
 `runs:` only, and a plain `lease`, a `set`, a `rotate` and a `revoke` show the action only. In `requests list` the

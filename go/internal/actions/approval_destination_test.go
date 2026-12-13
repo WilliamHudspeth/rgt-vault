@@ -61,3 +61,38 @@ func TestApprovalDestination(t *testing.T) {
 		t.Errorf("plain http without the switch: %q", got)
 	}
 }
+
+// RGT-543 x RGT-509: the destination shown is the destination dialled, so a
+// URL the action refuses before dialling (the server's own address, in any of
+// its loopback spellings) is "<invalid>", while http:// to another loopback
+// port is shown as it is dialled.
+func TestApprovalDestinationFollowsTheActionsRules(t *testing.T) {
+	reg, err := NewBuiltinRegistry(Config{UnrestrictedDestinations: true, AllowPrivateNetwork: true, OwnAddresses: []string{"127.0.0.1:8765"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(u string) string {
+		return reg.ApprovalDestination("http_get_with_auth", map[string]any{"url": u})
+	}
+	for _, own := range []string{
+		"http://127.0.0.1:8765/v1/secrets", "http://localhost:8765/x", "http://localhost.:8765/x", "http://[::1]:8765/x", "http://LOCALHOST:8765/",
+	} {
+		if got := get(own); got != DestinationInvalid {
+			t.Errorf("own address %s: %q, want %q", own, got, DestinationInvalid)
+		}
+	}
+	if got := get("http://127.0.0.1:9000/x"); got != "127.0.0.1:9000" {
+		t.Errorf("http to another loopback port: %q", got)
+	}
+	if got := get("http://localhost:9000/x"); got != "localhost:9000" {
+		t.Errorf("http to localhost: %q", got)
+	}
+	if got := get("http://example.com/x"); got != DestinationInvalid {
+		t.Errorf("http to a public host: %q", got)
+	}
+	// openai base_url goes through the same check.
+	if got := reg.ApprovalDestination("openai_chat", map[string]any{"model": "m", "base_url": "http://127.0.0.1:8765",
+		"messages": []any{map[string]any{"role": "user", "content": "x"}}}); got != DestinationInvalid {
+		t.Errorf("openai base_url on the own address: %q", got)
+	}
+}

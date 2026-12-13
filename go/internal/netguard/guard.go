@@ -53,9 +53,11 @@ func WithAllowPrivate(v bool) Option {
 	return func(g *Guard) error { g.allowPrivate = v; return nil }
 }
 
-// WithAllowInsecureHTTP permits http:// URLs. The default refuses them: a
-// guard is used for requests that carry a credential, which must not travel
-// in clear text.
+// WithAllowInsecureHTTP permits http:// URLs to any host: the explicit
+// override. The default allows https, and http only to a loopback host
+// (RGT-509; the credential does not leave the machine, and the address policy
+// still decides whether loopback may be dialled). Plain http to any other host
+// would send a credential in clear text.
 func WithAllowInsecureHTTP(v bool) Option {
 	return func(g *Guard) error { g.allowInsecure = v; return nil }
 }
@@ -202,6 +204,16 @@ func (g *Guard) DialContext(ctx context.Context, network, address string) (net.C
 	if err != nil {
 		return nil, err
 	}
+	// RGT-509: CheckDial judged the NAME; an AddrCheck judges what the name
+	// resolved to, for every address that may be dialled (a name that points
+	// at loopback, a trailing dot, a public name with a loopback A record).
+	if ac, ok := hostCheckFrom(ctx).(AddrCheck); ok {
+		for _, ip := range ips {
+			if err := ac.CheckAddr(ctx, host, ip, port); err != nil {
+				return nil, err
+			}
+		}
+	}
 	var lastErr error
 	for _, ip := range ips {
 		target := net.JoinHostPort(ip.String(), portStr)
@@ -249,6 +261,21 @@ func (g *Guard) resolve(ctx context.Context, host string) ([]netip.Addr, error) 
 	}
 	if strings.ContainsRune(host, '%') {
 		return nil, blocked(ReasonHost, host, "zone identifiers are not allowed")
+	}
+	// RGT-509: "localhost" is let through http:// by NAME (IsLoopbackHost), so
+	// it must mean loopback here too: a resolver or hosts file that maps it to
+	// a public address would otherwise receive the credential in clear text.
+	// It is never looked up.
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		out := make([]netip.Addr, 0, 2)
+		for _, lo := range []string{"127.0.0.1", "::1"} {
+			a := netip.MustParseAddr(lo)
+			if err := checkAddr(a, g.allowPrivate, host); err != nil {
+				return nil, err
+			}
+			out = append(out, a)
+		}
+		return out, nil
 	}
 	res, err := g.resolver.LookupIPAddr(ctx, host)
 	if err != nil {

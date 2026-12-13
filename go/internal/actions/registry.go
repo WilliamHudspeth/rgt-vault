@@ -151,14 +151,14 @@ func (r *Registry) Execute(ctx context.Context, name string, secret []byte, para
 		// Registered before the recover below, so it runs after it: a panic
 		// after the request was sent still leaves its row.
 		defer func() {
-			dest, stat, ok := sent.snapshot()
+			dest, stat, redacted, ok := sent.snapshot()
 			if !ok {
 				return
 			}
 			use, _ := SecretUseFrom(ctx)
 			actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), execAuditTimeout)
 			defer cancel()
-			if aerr := hook(actx, Executed{Use: use, Action: name, Destination: dest, Status: stat}); aerr != nil {
+			if aerr := hook(actx, Executed{Use: use, Action: name, Destination: dest, Status: stat, Redacted: redacted}); aerr != nil {
 				r.log.Error("action audit row could not be written; result withheld", "action", spec.Name)
 				out, err = nil, auditAfterSendErr(name)
 			}
