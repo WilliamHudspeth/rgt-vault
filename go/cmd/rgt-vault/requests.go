@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 )
 
 // pendingRequest is one entry of GET /v1/requests.
@@ -23,6 +25,12 @@ type pendingRequest struct {
 	Action     string  `json:"action"`
 	Require2FA bool    `json:"require_2fa"`
 	CreatedAt  float64 `json:"created_at"`
+	// UseAction and Destination (RGT-543): for a request made through an
+	// action, its name and the validated host:port the secret will be sent to
+	// (computed by the server; "<invalid>" when the action will be refused).
+	// Empty for a plain lease, set, rotate and revoke.
+	UseAction   string `json:"use_action,omitempty"`
+	Destination string `json:"destination,omitempty"`
 	// Decoy: the secret named is a honeytoken. Shown to the operator only;
 	// the agent that asked sees nothing different (RGT-548).
 	Decoy bool `json:"decoy,omitempty"`
@@ -78,6 +86,11 @@ func (c *cli) runRequestsListTo(reqs []pendingRequest) error {
 			safeText(r.ID, maxIDCol), safeText(r.Agent, maxNameCol),
 			safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol),
 			safeText(r.Action, maxNameCol), safeText(r.Purpose, maxDescCol), twoFA, created)
+		// Only an HTTP action adds a column, so the list of every other
+		// request keeps the shape scripts parse.
+		if r.Destination != "" {
+			fmt.Fprintf(c.stdout, "\t%s", destinationSummary(r))
+		}
 		switch {
 		case r.Decoy:
 			fmt.Fprint(c.stdout, "\tDECOY")
@@ -90,6 +103,18 @@ func (c *cli) runRequestsListTo(reqs []pendingRequest) error {
 }
 
 const maxIDCol = 64
+
+// destinationSummary is "action -> host:port" (or just the action) for the
+// list: the server's words, encoded for the terminal.
+func destinationSummary(r pendingRequest) string {
+	out := safeText(r.UseAction, maxNameCol)
+	if r.Destination != "" {
+		out += " -> " + safeText(r.Destination, maxDestCol)
+	}
+	return out
+}
+
+const maxDestCol = 270
 
 // onlyPending resolves --latest. It is a convenience for a person at a
 // terminal, and it never acts on a request the person has not looked at:
@@ -126,10 +151,24 @@ func (c *cli) onlyPending(verb string, stderr io.Writer) (pendingRequest, error)
 	if r.Require2FA {
 		twoFA = "yes (you will be asked for the code)"
 	}
-	fmt.Fprintf(stderr, "Request %s\n  agent:        %s\n  secret:       %s/%s\n  action:       %s\n  purpose:      %s\n  2FA:          %s\n  waiting:      %s\n"+
-		"  destination:  not part of the request (the server checks the secret's destination list when the action runs)\n",
+	fmt.Fprintf(stderr, "Request %s\n  agent:        %s\n  secret:       %s/%s\n  action:       %s\n",
 		safeText(r.ID, maxIDCol), safeText(r.Agent, maxNameCol), safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol),
-		safeText(r.Action, maxNameCol), safeText(r.Purpose, maxDescCol), twoFA, waiting)
+		safeText(r.Action, maxNameCol))
+	// RGT-543: where the secret will be sent, as the server validated it.
+	if r.UseAction != "" {
+		fmt.Fprintf(stderr, "  runs:         %s\n", safeText(r.UseAction, maxNameCol))
+	}
+	switch r.Destination {
+	case "":
+	case approval.DestinationInvalid:
+		fmt.Fprintln(stderr, "  destination:  <invalid> (the URL cannot be used: the action will be refused)")
+	case approval.DestinationUnknown:
+		fmt.Fprintln(stderr, "  destination:  <unknown> (this action does not report where it sends the secret; treat it with suspicion)")
+	default:
+		fmt.Fprintf(stderr, "  destination:  %s (host and port only; the path and query are not shown)\n", safeText(r.Destination, maxDestCol))
+	}
+	fmt.Fprintf(stderr, "  purpose:      %s\n  2FA:          %s\n  waiting:      %s\n",
+		safeText(r.Purpose, maxDescCol), twoFA, waiting)
 	if r.DecoyUnknown {
 		fmt.Fprintln(stderr, "  DECOY?:       the server could not check whether this name is a honeytoken; treat it with suspicion")
 	}

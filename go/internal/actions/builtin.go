@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -199,21 +200,25 @@ func RegisterBuiltins(r *Registry, cfg Config) error {
 				"upstream response (status, headers, body_text).",
 			ParamsSchema: []string{"model", "messages", "base_url", "max_tokens", "temperature"},
 			Fn:           b.openaiChat,
+			Destination:  b.destOpenAI,
 		},
 		{
 			Name:         "http_get_with_auth",
 			Description:  "GET a URL with the leased secret as a Bearer token.",
 			ParamsSchema: []string{"url", "headers"},
 			Fn:           b.httpGet,
+			Destination:  b.destGet,
 		},
 		{
 			Name:         "http_post_with_auth",
 			Description:  "POST to a URL with the leased secret as a Bearer token.",
 			ParamsSchema: []string{"url", "body", "headers"},
 			Fn:           b.httpPost,
+			Destination:  b.destPost,
 		},
 		{
-			Name: "echo",
+			Name:          "echo",
+			NoDestination: true,
 			Description: "Diagnostic. Returns a fixed object confirming the lease " +
 				"worked; the secret is NEVER included in the response.",
 			ParamsSchema: []string{"message"},
@@ -302,6 +307,50 @@ func guardOrGeneric(err error) error {
 		return m
 	}
 	return rejectErr("'url' is not acceptable.")
+}
+
+// destination applies to the URL exactly what send applies before it dials:
+// the endpoint's guard (scheme, host and allow-list rules) and the refusal of
+// the server's own addresses. The destination shown to the operator therefore
+// is the destination that is dialled, and a URL the action refuses is
+// invalid here too (RGT-543). The refusals that need the secret (its length)
+// or a DNS answer (an own address behind a name, a private address) cannot be
+// known before the lease and still happen after the approval.
+func (b *builtins) destination(endpoint, rawURL string) (*url.URL, error) {
+	u, err := b.eps[endpoint].guard.CheckURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if b.cfg.isOwnName(u.Hostname(), portNum(u)) {
+		return nil, errOwnFirst
+	}
+	return u, nil
+}
+
+// destGet, destPost and destOpenAI return the URL the action would send to,
+// after the same validation the action runs (RGT-543).
+func (b *builtins) destGet(params map[string]any) (*url.URL, error) {
+	r, err := b.planGet(params)
+	if err != nil {
+		return nil, err
+	}
+	return b.destination("http_get_with_auth", r.url)
+}
+
+func (b *builtins) destPost(params map[string]any) (*url.URL, error) {
+	r, err := b.planPost(params)
+	if err != nil {
+		return nil, err
+	}
+	return b.destination("http_post_with_auth", r.url)
+}
+
+func (b *builtins) destOpenAI(params map[string]any) (*url.URL, error) {
+	r, err := b.planOpenAI(params)
+	if err != nil {
+		return nil, err
+	}
+	return b.destination("openai_chat", r.url)
 }
 
 func (b *builtins) httpGet(ctx context.Context, secret []byte, params map[string]any) (map[string]any, error) {

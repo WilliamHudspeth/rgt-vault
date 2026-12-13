@@ -50,6 +50,14 @@ type LeaseRequest struct {
 	// Version selects a specific version (any status); 0 means the newest
 	// ACTIVE version.
 	Version int64
+	// UseAction and Destination are shown to the operator in the approval
+	// prompt (RGT-543): the registered action the secret will be used with and
+	// the validated host:port it will be sent to. The caller computes them
+	// from what the agent asked for (actions.Registry.ApprovalDestination);
+	// both are empty for a plain lease. They take no part in any decision, and
+	// the approval broker keeps only a plain action name and a plain host:port.
+	UseAction   string
+	Destination string
 }
 
 // ListRequest are the arguments of ListSecrets.
@@ -291,7 +299,8 @@ func (v *Vault) unseal(ctx context.Context, req LeaseRequest) ([]byte, error) {
 
 	// Live approval gate: after static policy, before any ciphertext is read.
 	gd := v.approval.Consult(ctx, approval.NewRequest(agent, ns, name, req.Purpose,
-		approval.WithAction("read"), approval.With2FA(require2FA)))
+		approval.WithAction("read"), approval.With2FA(require2FA),
+		approval.WithUseAction(req.UseAction), approval.WithDestination(req.Destination)))
 	if !gd.Allowed {
 		if err := v.withR(func() error {
 			return v.logAudit(ctx, "APPROVAL_DENIED", store.Name(name),
