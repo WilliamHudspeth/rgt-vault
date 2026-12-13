@@ -13,13 +13,20 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/tlstest"
 )
 
-func reopenLogFile(t *testing.T, r *tlsRun) {
+// reopenLogFile sends SIGHUP five times, each one only after the previous was
+// handled (a "log file reopened" record in the file). A signal still in flight
+// when the daemon stops would arrive with no handler left and kill the test
+// binary ("signal: hangup") under load.
+func reopenLogFile(t *testing.T, logPath string) {
 	t.Helper()
-	for i := 0; i < 10; i++ {
+	for i := 1; i <= 5; i++ {
 		if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(5 * time.Millisecond)
+		waitFor(t, "the SIGHUP to be handled", func() bool {
+			b, _ := os.ReadFile(logPath)
+			return strings.Count(string(b), "log file reopened") >= i
+		})
 	}
 }
 
@@ -159,13 +166,24 @@ func TestSIGHUPDuringStartupDoesNotKillTheDaemon(t *testing.T) {
 	<-done
 	// Still alive and serving, and the daemon's own handler took over.
 	do(t, "GET", "http://"+r.addr+"/healthz", "", "")
+	// The HUPs sent during start-up were replayed and logged "reopened" already:
+	// wait until that count stops moving, then send one more and wait for ITS
+	// record. Stopping the daemon with a signal still in flight would leave the
+	// signal no handler and kill the test binary.
+	reopened := func() int { b, _ := os.ReadFile(logPath); return strings.Count(string(b), "log file reopened") }
+	base, stable := reopened(), 0
+	for stable < 10 {
+		time.Sleep(20 * time.Millisecond)
+		if n := reopened(); n != base {
+			base, stable = n, 0
+		} else {
+			stable++
+		}
+	}
 	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "SIGHUP handled after start-up", func() bool {
-		b, _ := os.ReadFile(logPath)
-		return strings.Contains(string(b), "log file reopened")
-	})
+	waitFor(t, "SIGHUP handled after start-up", func() bool { return reopened() > base })
 }
 
 // A HUP that arrived BEFORE Run (between process start and the handler) is
