@@ -69,7 +69,19 @@ type Spec struct {
 	// Schema validates payloads; nil means "accept anything".
 	Schema  Schema
 	Handler Handler
+	// LeasesSecrets marks a capability whose handler leases a stored secret.
+	// Its lease is checked against the ABAC policy with the fixed purpose
+	// "capability:<Name>" (see CapabilityPurpose), and GET
+	// /v1/capabilities/list lists it only for an agent the policy lets lease
+	// under that purpose. A capability that leases nothing needs no policy
+	// rule (RGT-537).
+	LeasesSecrets bool
 }
+
+// CapabilityPurpose is the ABAC purpose a capability's handler uses when it
+// leases a secret: "capability:<name>". The agent cannot choose it, so a
+// policy rule that names it constrains exactly that capability.
+func CapabilityPurpose(name string) string { return "capability:" + name }
 
 var _ vault.CapabilitySpec = (*Spec)(nil)
 

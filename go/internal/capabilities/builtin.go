@@ -51,6 +51,14 @@ func ActionNotFound(name string, registered []string) error {
 		"Unknown action '%s'. Registered: %s", name, pyfmt.SortedStringsRepr(registered))
 }
 
+// badPayloadErr is Python's ActionExecutionError for a missing or mistyped
+// payload field of secrets.use: same class, text and ErrActionExecution kind
+// as before (audit rows and parity unchanged), and also a validation error, so
+// the HTTP layer answers 400 with this fixed text (RGT-537).
+func badPayloadErr(format string, a ...any) error {
+	return newError("ActionExecutionError", nil, []error{ErrActionExecution, vault.ErrValidation}, format, a...)
+}
+
 func actionErr(cause error, format string, a ...any) error {
 	return newError("ActionExecutionError", cause, []error{ErrActionExecution}, format, a...)
 }
@@ -72,9 +80,10 @@ func RegisterBuiltins(r *Registry, actions ActionRegistry) error {
 		Name: UseCapability,
 		Description: "Lease a stored secret and run a registered v0.2 action against it. " +
 			"Bridges legacy server-side actions into the capability model.",
-		Versions: []int{1},
-		Schema:   ParamList{"secret_name", "namespace", "action", "params"},
-		Handler:  useHandler(actions),
+		Versions:      []int{1},
+		Schema:        ParamList{"secret_name", "namespace", "action", "params"},
+		Handler:       useHandler(actions),
+		LeasesSecrets: true,
 	})
 }
 
@@ -99,17 +108,17 @@ func useHandler(actions ActionRegistry) Handler {
 	return func(ctx context.Context, payload map[string]any, c vault.CapabilityContext) (any, error) {
 		secretName, _ := payload["secret_name"].(string)
 		if secretName == "" {
-			return nil, actionErr(nil, "'secret_name' is required")
+			return nil, badPayloadErr("'secret_name' is required")
 		}
 		actionName, _ := payload["action"].(string)
 		if actionName == "" {
-			return nil, actionErr(nil, "'action' is required")
+			return nil, badPayloadErr("'action' is required")
 		}
 		params := map[string]any{}
 		if p, ok := payload["params"]; ok && pyTruthy(p) {
 			m, isMap := p.(map[string]any)
 			if !isMap {
-				return nil, actionErr(nil, "'params' must be a dict")
+				return nil, badPayloadErr("'params' must be a dict")
 			}
 			params = m
 		}
@@ -129,8 +138,7 @@ func useHandler(actions ActionRegistry) Handler {
 		if ns, ok := payload["namespace"]; ok {
 			s, isStr := ns.(string)
 			if !isStr {
-				return nil, newError("ValidationError", nil, []error{vault.ErrValidation},
-					"'namespace' must be a string. Got %s.", pyTypeName(ns))
+				return nil, payloadErr("'namespace' must be a string. Got %s.", pyTypeName(ns))
 			}
 			namespace = s
 		}
@@ -142,12 +150,12 @@ func useHandler(actions ActionRegistry) Handler {
 			Name:      secretName,
 			Namespace: namespace,
 			Agent:     c.AgentID,
-			Purpose:   "capability:" + c.Capability,
+			Purpose:   CapabilityPurpose(c.Capability),
 		}, func(secret []byte) error {
 			// RGT-523: name the secret for the destination check, with
 			// exactly the values passed to Lease above.
 			actx := actionspkg.WithSecretUse(ctx, actionspkg.SecretUse{
-				Agent: c.AgentID, Namespace: namespace, Name: secretName, Purpose: "capability:" + c.Capability,
+				Agent: c.AgentID, Namespace: namespace, Name: secretName, Purpose: CapabilityPurpose(c.Capability),
 			})
 			r, rerr := act.Run(actx, secret, params)
 			if rerr != nil {

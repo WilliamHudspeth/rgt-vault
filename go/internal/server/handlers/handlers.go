@@ -1120,7 +1120,7 @@ func (h *Handlers) Approve(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, badRequest("'totp_code' is too long."))
 		return
 	}
-	operator, ok := h.subject(w, r, req.Operator, "operator", false)
+	operator, ok := h.subjectField(w, r, req.Operator, "operator", false, "operator")
 	if !ok {
 		return
 	}
@@ -1149,7 +1149,7 @@ func (h *Handlers) Deny(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, e)
 		return
 	}
-	operator, ok := h.subject(w, r, req.Operator, "operator", false)
+	operator, ok := h.subjectField(w, r, req.Operator, "operator", false, "operator")
 	if !ok {
 		return
 	}
@@ -1236,6 +1236,12 @@ func executeError(capability string, err error) error {
 		return newAppError(http.StatusInternalServerError, "AuditFailureAfterSendError", dr.Error())
 	}
 	if errors.Is(err, vault.ErrCapabilityFailed) {
+		// RGT-537: a handler error that is the caller's doing keeps its class
+		// (403 policy, 400/422 validation, 404, 429); anything else is a
+		// handler fault.
+		if ae := handlerRefusal(capability, err); ae != nil {
+			return ae
+		}
 		// The handler's own error: never echoed.
 		log.Printf("ERROR: capability %s failed; details suppressed from response: %s", LogSafe(capability), LogSafe(err.Error()))
 		return newAppError(http.StatusInternalServerError, "ActionExecutionError",
@@ -1250,6 +1256,72 @@ func executeError(capability string, err error) error {
 	log.Printf("ERROR: capability %s raised an unhandled error; details suppressed from response: %s", LogSafe(capability), LogSafe(err.Error()))
 	return newAppError(http.StatusInternalServerError, "ActionExecutionError",
 		"capability "+pyfmt.Repr(capability)+" failed; see server logs for details")
+}
+
+// handlerRefusal maps an error a capability handler returned (wrapped by the
+// vault as ErrCapabilityFailed) to the client error it is, or nil when it is
+// a real fault. Only the kinds below are mapped, and only fixed text or text
+// built from caller-supplied names is returned: a handler's own error text is
+// never echoed. A denied or rejected call is logged at WARNING.
+//
+// It is only reached after the registry lookup, so a honey capability (never
+// run) answers exactly as an unknown name and this map cannot tell the two
+// apart (RGT-30, RGT-537).
+func handlerRefusal(capability string, err error) *AppError {
+	var ae *actions.Error
+	switch {
+	case errors.Is(err, vault.ErrUnsupportedDEKVersion):
+		// A corrupt row also matches ErrValidation, but it is a server
+		// fault: logged, generic 500.
+		return nil
+	case errors.As(err, &ae) && errors.Is(ae, actions.ErrActionRejected):
+		// The action's own refusal text names only caller-supplied values.
+		log.Printf("WARNING: capability %s refused the request: %s", LogSafe(capability), LogSafe(ae.Error()))
+		return newAppError(http.StatusUnprocessableEntity, "ActionRejectedError", ae.Error())
+	case errors.Is(err, vault.ErrPolicyDenied), errors.Is(err, vault.ErrHoneytoken):
+		// A honeytoken answers exactly like a policy denial (same status,
+		// class and text), so the capability path is no oracle for which
+		// secrets are decoys. The vault has already audited and alerted.
+		log.Printf("WARNING: capability %s was denied inside its handler: %s", LogSafe(capability), LogSafe(err.Error()))
+		return newAppError(http.StatusForbidden, "PolicyDeniedError", policyDeniedMessage(capability))
+	case errors.Is(err, vault.ErrRateLimited):
+		return newAppError(http.StatusTooManyRequests, "PermissionError", "rate limit exceeded for this agent")
+	case errors.Is(err, vault.ErrNotFound):
+		return newAppError(http.StatusNotFound, "SecretNotFoundError", "the secret named in the payload was not found")
+	case errors.Is(err, capabilities.ErrActionNotFound), errors.Is(err, actions.ErrActionNotFound):
+		return newAppError(http.StatusNotFound, "ActionNotFoundError", "the action named in the payload is not registered")
+	case errors.Is(err, vault.ErrValidation):
+		// Only the text of a typed validation error is returned: the
+		// vault's own (validation.Error) or a capability's payload error
+		// (fixed in the capabilities package). The wrapper's text is the
+		// handler's own error text and is never echoed, so a handler that
+		// wraps the bare sentinel with upstream or secret text gets the
+		// fixed message.
+		var ve *validation.Error
+		var ce *capabilities.Error
+		switch {
+		case errors.As(err, &ve):
+			return newAppError(http.StatusBadRequest, "ValidationError", ve.Error())
+		case errors.As(err, &ce) && errors.Is(ce, vault.ErrValidation):
+			return newAppError(http.StatusBadRequest, "ValidationError", ce.Error())
+		}
+		return newAppError(http.StatusBadRequest, "ValidationError", "the payload is not valid for this capability")
+	}
+	return nil
+}
+
+// policyDeniedMessage is the answer to every denial inside a handler (policy,
+// hook, approval, decoy secret): the same text, so none can be told apart. For
+// the built-in secrets.use, whose lease uses the fixed purpose
+// "capability:secrets.use", it also tells a policy author what to write
+// (docs/guides/policies.md, "Purposes used by capabilities").
+func policyDeniedMessage(capability string) string {
+	msg := "capability " + pyfmt.Repr(capability) + " was denied by policy"
+	if capability == capabilities.UseCapability {
+		msg += ": its secret access uses the purpose " + pyfmt.Repr(capabilities.CapabilityPurpose(capability)) +
+			"; see docs/guides/policies.md (Purposes used by capabilities)"
+	}
+	return msg
 }
 
 type capabilityView struct {
@@ -1298,8 +1370,20 @@ func (h *Handlers) ListCapabilities(w http.ResponseWriter, r *http.Request) {
 }
 
 // ListAuthorizedCapabilities handles GET /v1/capabilities/list?agent=
-// [&namespace=*][&purpose=*]: the capabilities the ABAC policy allows the
-// agent to execute (action = capability name).
+// [&namespace=*][&purpose=*]: the registered capabilities the agent can run
+// (RGT-537).
+//
+// What "can run" means: the harness-minted capability token is what
+// authorizes a call, and the vault checks no ABAC rule for the capability
+// name unless a deny rule names it (Vault.CapabilityDenied, which execution
+// enforces too). So a capability that leases no secret (secrets.echo) is
+// listed for every agent the policy does not deny it. A capability whose
+// handler leases a secret (Spec.LeasesSecrets,
+// secrets.use) is listed only when the policy lets the agent lease under the
+// purpose "capability:<name>" (action "read"), for the namespace asked about
+// or, with no namespace, for some namespace. An allow rule with
+// `action: <capability name>` adds nothing, and the query's `purpose` is
+// accepted and checked but does not matter: a capability's purpose is fixed.
 func (h *Handlers) ListAuthorizedCapabilities(w http.ResponseWriter, r *http.Request) {
 	if !h.requireScope(w, r, auth.ScopeAgent) {
 		return
@@ -1332,7 +1416,10 @@ func (h *Handlers) ListAuthorizedCapabilities(w http.ResponseWriter, r *http.Req
 	engine := h.Vault.Policy()
 	out := []capabilityView{}
 	for _, s := range h.capabilityList() {
-		if engine.Evaluate(agent, namespace, purpose, s.Name).Allowed {
+		if h.Vault.CapabilityDenied(agent, s.Name) {
+			continue
+		}
+		if !s.LeasesSecrets || leaseAllowed(engine, agent, namespace, capabilities.CapabilityPurpose(s.Name)) {
 			out = append(out, viewOf(s))
 		}
 	}
