@@ -802,3 +802,145 @@ func TestInstallPendingDoesNotSpinOnOtherErrors(t *testing.T) {
 		t.Fatal("isBusy")
 	}
 }
+
+// An Open that waited behind a rotation in flight re-reads the master secret
+// (and the epoch) on every attempt: that rotation, and another one after it,
+// may have switched the provider while it waited (RGT-562 review).
+func TestOpenRereadsTheMasterAfterWaitingForARotation(t *testing.T) {
+	old := recoverLockWait
+	recoverLockWait = 200 * time.Millisecond
+	defer func() { recoverLockWait = old }()
+	defer SetRecoverBudgets(20*time.Second, 3*time.Second)()
+	for _, k := range append(realProviders(), dpapiKind(nil)) {
+		for _, killC := range []bool{false, true} {
+			name := k.name
+			if killC {
+				name += "/C-killed-at-the-switch"
+			}
+			t.Run(name, func(t *testing.T) {
+				dir := t.TempDir()
+				v0 := mustOpenReal(t, dir, k)
+				set(t, v0, "ns", "s", "value")
+				_ = v0.Close()
+
+				// C is mid-rotation: the provider has switched to C's master, C's
+				// .new is staged, and C holds the database write lock.
+				c := mustOpenReal(t, dir, k)
+				cPaused, cGo, cDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+				c.testMasterPreCommit = func() error {
+					close(cPaused)
+					<-cGo
+					if killC {
+						return errors.New("C killed after the switch, before its commit")
+					}
+					return nil
+				}
+				go func() { cDone <- c.RotateMaster(context.Background()) }()
+				<-cPaused
+
+				var once sync.Once
+				testAfterRecoverWait = func() {
+					once.Do(func() {
+						// While the opener waits: C finishes, and D rotates the
+						// master again. The provider now holds D's master.
+						close(cGo)
+						err := <-cDone
+						_ = c.Close()
+						if killC { // C died: its lock is released, its .new and the switched master stay
+							if err == nil {
+								t.Error("C should have been killed")
+							}
+							return
+						}
+						if err != nil {
+							t.Errorf("C: %v", err)
+						}
+						d := mustOpenReal(t, dir, k)
+						if err := d.RotateMaster(context.Background()); err != nil {
+							t.Errorf("D: %v", err)
+						}
+						_ = d.Close()
+					})
+				}
+				defer func() { testAfterRecoverWait = nil }()
+				v, err := openReal(t, dir, k) // A: reads C's master, then waits
+				if err != nil {
+					t.Fatalf("an open that waited behind a rotation must use the master of the moment: %v", err)
+				}
+				defer func() { _ = v.Close() }()
+				if got, err := get(t, v, "ns", "s", 0); err != nil || got != "value" {
+					t.Fatalf("%q %v", got, err)
+				}
+				want := int64(3) // C and D rotated
+				if killC {
+					want = 2 // C's rotation, completed by the open
+				}
+				if v.KeyEpoch() != want {
+					t.Fatalf("epoch %d, want %d", v.KeyEpoch(), want)
+				}
+			})
+		}
+	}
+}
+
+// Open's recovery meets a .new that another process already installed, and that
+// process rotated again: the epoch is past the .new being installed. The
+// recovery must not fail the open; it starts again from the database's epoch.
+func TestRecoveryAfterAnotherProcessInstalledAndRotatedAgain(t *testing.T) {
+	for _, k := range realProviders() {
+		for _, dOp := range []rotateOp{opDEK, opMaster} {
+			t.Run(k.name+"/D-"+dOp.name, func(t *testing.T) {
+				dir := t.TempDir()
+				v0 := mustOpenReal(t, dir, k)
+				set(t, v0, "ns", "s", "value")
+				_ = v0.Close()
+				b := mustOpenReal(t, dir, k)
+				b.testBeforeSwap = func() error { return errors.New("B killed before its rename") }
+				if err := b.RotateDEK(context.Background()); !errors.Is(err, ErrInconsistent) {
+					t.Fatal(err)
+				}
+				_ = b.Close()
+
+				var once sync.Once
+				cPaused, cGo := make(chan struct{}), make(chan struct{})
+				testRecoverBeforeInstall = func() {
+					first := false
+					once.Do(func() { first = true })
+					if first { // only A's open waits
+						close(cPaused)
+						<-cGo
+					}
+				}
+				defer func() { testRecoverBeforeInstall = nil }()
+				type res struct {
+					v   *Vault
+					err error
+				}
+				aDone := make(chan res, 1)
+				go func() { v, err := openReal(t, dir, k); aDone <- res{v, err} }()
+				select {
+				case <-cPaused:
+				case <-time.After(20 * time.Second):
+					t.Fatal("A's open never reached its install")
+				}
+				d := mustOpenReal(t, dir, k)       // installs B's .new
+				if err := dOp.run(d); err != nil { // and rotates again: the epoch is past B's
+					t.Fatalf("D: %v", err)
+				}
+				_ = d.Close()
+				close(cGo)
+				r := <-aDone
+				if r.err != nil {
+					t.Fatalf("A's recovery must not fail because the rotation it completes was completed and superseded: %v", r.err)
+				}
+				defer func() { _ = r.v.Close() }()
+				if got, err := get(t, r.v, "ns", "s", 0); err != nil || got != "value" {
+					t.Fatalf("%q %v", got, err)
+				}
+				if r.v.KeyEpoch() != 3 {
+					t.Fatalf("epoch %d, want 3", r.v.KeyEpoch())
+				}
+			})
+		}
+	}
+}

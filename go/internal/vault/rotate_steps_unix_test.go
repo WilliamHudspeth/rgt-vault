@@ -36,9 +36,10 @@ func stepKind(dir string, k provKind, phase string) provKind {
 	}
 	switch k.name {
 	case "tpm":
-		// The three blobs are renamed one by one: die after the n-th ("prevonly":
-		// the first, "afterswitch": all of them, recorded complete, "installN").
-		at := map[string]int{"prevonly": 1, "afterswitch": -1, "install1": 1, "install2": 2, "install3": 3}[phase]
+		// The three blobs are renamed one by one: die before the first rename
+		// ("prevonly": the install is recorded, nothing replaced), after the n-th
+		// ("installN"), or after all of them, recorded complete ("afterswitch").
+		at := map[string]int{"prevonly": 0, "afterswitch": -1, "install1": 1, "install2": 2, "install3": 3}[phase]
 		return tpmKind(func(n int) {
 			if n == at {
 				selfKill()

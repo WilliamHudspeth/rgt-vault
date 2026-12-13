@@ -344,7 +344,7 @@ func (v *Vault) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer keychain.Wipe(master)
+	defer func() { keychain.Wipe(master) }()
 
 	km := keychain.New(v.keychainPath)
 	var dek []byte
@@ -358,7 +358,7 @@ func (v *Vault) load(ctx context.Context) error {
 		}
 	}
 	if !fresh {
-		km, dek, err = v.openKeychain(ctx, master, openRecoverBudget)
+		km, dek, master, err = v.openKeychain(ctx, master, openRecoverBudget)
 	}
 	if err != nil {
 		if errors.Is(err, keychain.ErrUnwrapFailed) {
@@ -411,11 +411,16 @@ var (
 	reloadRecoverBudget = 3 * time.Second
 )
 
-// openKeychain loads keychain.json at v.keyEpoch, completing an interrupted
-// rotation if needed, and, while another process holds the database write lock
-// of a rotation in flight (ErrRotationInProgress), retries with a short backoff
-// for up to budget, re-reading the key epoch each time.
-func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Duration) (*keychain.Manager, []byte, error) {
+// openKeychain loads keychain.json at v.keyEpoch with master, completing an
+// interrupted rotation if needed. It retries with a short backoff for up to
+// budget while another process holds the database write lock of a rotation in
+// flight (ErrRotationInProgress) and when the rotation it was completing was
+// already completed by another process that rotated again
+// (errInstallEpochMoved). Every retry re-reads the key epoch AND the master
+// secret from the provider: the rotation it waited behind may have switched the
+// provider (RGT-562). It returns the master it finally used (the caller wipes
+// it; the master passed in is wiped here when it is replaced).
+func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Duration) (*keychain.Manager, []byte, []byte, error) {
 	deadline := time.Now().Add(budget)
 	for pause := 50 * time.Millisecond; ; {
 		km := keychain.New(v.keychainPath)
@@ -424,18 +429,30 @@ func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Dur
 			errors.Is(err, fs.ErrNotExist)) {
 			km, dek, err = v.recoverRotation(ctx, master, err, budget)
 		}
-		if err == nil || !errors.Is(err, ErrRotationInProgress) || time.Now().After(deadline) {
-			return km, dek, err
+		if err == nil || !(errors.Is(err, ErrRotationInProgress) || errors.Is(err, errInstallEpochMoved)) ||
+			time.Now().After(deadline) {
+			return km, dek, master, err
 		}
 		time.Sleep(pause)
 		if pause < 500*time.Millisecond {
 			pause *= 2
 		}
+		if testAfterRecoverWait != nil {
+			testAfterRecoverWait()
+		}
 		if e, eerr := v.store.KeyEpoch(ctx); eerr == nil {
 			v.keyEpoch = e
 		}
+		if fresh, gerr := v.provider.GetMasterSecret(); gerr == nil {
+			keychain.Wipe(master)
+			master = fresh
+		}
 	}
 }
+
+// testAfterRecoverWait runs in openKeychain after it waited out a rotation in
+// flight, before it reads the epoch and the master again (tests only).
+var testAfterRecoverWait func()
 
 // recoverRotation completes a rotation that was interrupted around the
 // replacement of keychain.json by keychain.json.new:
@@ -670,7 +687,7 @@ func (v *Vault) reloadKeys(ctx context.Context) error {
 			v.keyEpoch = oldEpoch
 			return reloadFailed(err)
 		}
-		km, dek, err = v.openKeychain(ctx, master, reloadRecoverBudget)
+		km, dek, master, err = v.openKeychain(ctx, master, reloadRecoverBudget)
 		if err == nil {
 			break
 		}

@@ -38,7 +38,8 @@ type TPMProvider struct {
 	PCRList     []int
 	run         Runner
 
-	// AfterInstallStep, when set, runs in CommitMasterSecret after the n-th
+	// AfterInstallStep, when set, runs in CommitMasterSecret with n = 0 after
+	// the install was recorded and before any blob is renamed, after the n-th
 	// blob was renamed into place (n = 1 .. number of blobs installed), and
 	// once more, with n = -1, after the install was recorded as complete and
 	// before the backups are removed. A test seam (kill -9 at that point); nil
@@ -430,8 +431,8 @@ func installAll(files []installFile) error {
 // rename the plan (which destinations existed) is written to marker, atomically;
 // after the last rename marker is renamed to done (the one atomic step that
 // turns "roll back" into "roll forward"), the backups are removed and done is
-// removed. hook, when not nil, is called after each rename with the 1-based
-// count, and with -1 after marker became done.
+// removed. hook, when not nil, is called with 0 before the first rename, after
+// each rename with the 1-based count, and with -1 after marker became done.
 func installAllMarked(marker, done string, files []installFile, hook func(int)) error {
 	type undo struct{ dst, bak string }
 	var undos []undo
@@ -474,6 +475,9 @@ func installAllMarked(marker, done string, files []installFile, hook func(int)) 
 		if err := writeFileAtomic(marker, []byte(plan.String()), 0o600); err != nil {
 			return err
 		}
+	}
+	if hook != nil {
+		hook(0)
 	}
 	for n, f := range active {
 		bak, err := backupFile(f.dst)
