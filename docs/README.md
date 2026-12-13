@@ -28,6 +28,7 @@ Welcome to the RGT Vault documentation. This hub points to the resources for und
   * [Policies](guides/policies.md)
   * [Providers (master-key storage)](guides/providers.md)
   * [TLS](guides/tls.md)
+  * [Logging (operations)](guides/logging.md)
   * [Windows service (SYSTEM task, DPAPI)](guides/windows-service.md)
   * [Python API guide (Python line, end-of-life)](guides/api.md)
   * [Capability tokens](guides/capabilities.md)
@@ -46,6 +47,7 @@ Welcome to the RGT Vault documentation. This hub points to the resources for und
   * [Go memory hygiene (research)](research/go-memory-hygiene.md)
 
 * **Project**
+  * [Releasing](development/releasing.md): the exact steps to cut a release, and to withdraw one
   * [Roadmap](ROADMAP.md)
   * [Governance](governance/GOVERNANCE.md)
   * [Security assessment of 2026-11-27](assessment/2026-11-27/ASSESSMENT.md)

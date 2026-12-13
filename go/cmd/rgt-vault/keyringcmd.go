@@ -23,6 +23,7 @@ type keyringEntryTool interface {
 	RestorePreviousSecret(verify func() error) error
 	UsePreviousSecret()
 	LockVault() (func(), error)
+	PreviousSecretKept() (account string, kept bool)
 	ShareLock(other any)
 	Mode() string
 	Location() string
@@ -168,8 +169,13 @@ func runKeyringRestore(ctx context.Context, vf *servecmd.VaultFlags, stdout io.W
 	err = openClose(ctx, res, p)
 	switch {
 	case err == nil:
-		fmt.Fprintf(stdout, "The current master secret (%s) opens vault %s: nothing to restore "+
-			"(a leftover previous secret has been removed).\n", p.Location(), res.DB)
+		fmt.Fprintf(stdout, "The current master secret (%s) opens vault %s: nothing to restore.\n", p.Location(), res.DB)
+		// The open removes a leftover previous secret only while it can take the vault's keyring lock:
+		// say what is true now, not what usually happens.
+		if acct, kept := p.PreviousSecretKept(); kept {
+			fmt.Fprintf(stdout, "A previous master secret is still kept in the keyring (account %q): another rgt-vault "+
+				"process may be rotating this vault's master key right now. Run this command again once it has finished.\n", acct)
+		}
 		return nil
 	case !errors.Is(err, keychain.ErrUnwrapFailed):
 		return fmt.Errorf("opening vault %s: %w", res.DB, servecmd.WithKeyringRemedy(err))

@@ -31,9 +31,16 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/mcp"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/quietterm"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/servecmd"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
+
+// RGT-554: quietterm's init() set TERM=dumb before bubbletea's init() could query the terminal for its
+// background colour (a 5 s wait on a terminal that never answers). Every import has initialised by the
+// time this init() runs, so TERM goes back to what the user had; the tui command asks for the
+// colour itself.
+func init() { quietterm.Restore() }
 
 // defaultHost is the server URL the client subcommands talk to (decision
 // D6: Python's port, 8765).
@@ -187,6 +194,13 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 		Version: buildinfo.String(),
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
 			rootCtx = cmd.Context()
+			// ArgsRunServe is a guess made before flags are parsed ("serve" as any
+			// argument, e.g. `mcp --agent serve`). Now the command is known: anything
+			// but serve gives back SIGHUP/SIGUSR1/SIGUSR2, which the early capture
+			// would otherwise swallow for the whole run.
+			if cmd.Name() != "serve" {
+				servecmd.StopEarlyCapture()
+			}
 		},
 		Run: func(cmd *cobra.Command, args []string) {
 			_ = cmd.Help()

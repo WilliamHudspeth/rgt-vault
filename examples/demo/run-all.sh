@@ -90,12 +90,12 @@ ok "no token, key or credential value appears in the transcript, the server log 
 OUTSIDE=$(touched_outside || true)
 [ -z "$OUTSIDE" ] || die "files under the real vault/config were touched: $OUTSIDE"
 ok "the real ~/.secure-vault and ~/.config/rgt-vault are untouched"
-STRAY=$(find "$DEMO/home" -type f 2>/dev/null | head -3)
+STRAY=$(find "$DEMO/home" -type f 2>/dev/null | sed -n '1,3p')
 [ -z "$STRAY" ] || die "something wrote to a default location under HOME (sandboxed at $DEMO/home): $STRAY"
 ok "nothing fell back to a default path under \$HOME"
 # 3. permissions
-if find "$DEMO" -type f \( -name '*.token' -o -name 'master.key' -o -name 'totp.secret' -o -name 'harness.key' \) \
-    -perm /077 | grep -q .; then die "a secret file is readable by group/other"; fi
+LOOSE=$(find "$DEMO" -type f \( -name '*.token' -o -name 'master.key' -o -name 'totp.secret' -o -name 'harness.key' \) -perm /077)
+[ -z "$LOOSE" ] || die "a secret file is readable by group/other"
 ok "token and key files are mode 0600"
 
 END=$(date +%s)

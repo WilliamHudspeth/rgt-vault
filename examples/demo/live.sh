@@ -118,7 +118,7 @@ cmd intern-bot fail "honeytoken" use AWS_ROOT_PRODUCTION --namespace aws --actio
 assert_has "the decoy refuses like any refusal" "PolicyDeniedError" "$OUT"
 assert_lacks "the refusal does not say it is a decoy" "oneytoken" "$OUT"
 tell "It is told no, in the same words as any other refusal, and the vault has just raised a critical event: nobody legitimate asks for that name."
-wait_for "the honeytoken alert in the server log" 10 grep -q 'HONEYTOKEN_TRIGGERED' "$DEMO/serve.log"
+wait_for "the honeytoken alert in the server log" 10 grep -q 'security event HONEYTOKEN_TRIGGERED' "$DEMO/serve.log"
 ok "serve.log carries a HONEYTOKEN_TRIGGERED security event (agent intern-bot)"
 note "The same through MCP, as a coding assistant would: execute_capability 'aws.admin.full' (a built-in decoy)."
 MCP_OUT=$(printf '%s\n' \
@@ -133,7 +133,10 @@ ok "serve.log carries a HONEY_CAPABILITY_TRIGGERED security event (agent intern-
 pause
 
 step "4:10  The operator revokes the bot. Its next call fails. No restart."
-INTERN_ID=$(as operator token list | awk '$2 == "intern-bot" { print $1; exit }')
+# Capture first, then read the copy: `producer | awk ... exit` under pipefail is a race (awk exits at the
+# first match, the producer may still be writing and dies of SIGPIPE: exit 141).
+TOKENS=$(as operator token list)
+INTERN_ID=$(awk '$2 == "intern-bot" { print $1; exit }' <<<"$TOKENS")
 [ -n "$INTERN_ID" ] || die "no intern-bot token id"
 cmd operator ok "revoke" token revoke "$INTERN_ID"
 cmd intern-bot fail "revoked token" use AWS_ROOT_PRODUCTION --namespace aws --action echo --purpose explore

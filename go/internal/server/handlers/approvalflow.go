@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"sync"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
@@ -88,7 +89,7 @@ func (h *Handlers) auditEvent(r *http.Request, event string, secret sql.NullStri
 	}
 	// A client that hangs up must not cancel the record of a security event.
 	if err := h.Vault.Audit(context.WithoutCancel(r.Context()), event, secret, details, agent); err != nil {
-		log.Printf("ERROR: writing %s audit row: %s", event, LogSafe(err.Error()))
+		logging.For("audit").Error("writing audit row failed", slog.String(logging.FieldEvent, event), slog.String("error", LogSafe(err.Error())))
 	}
 }
 
@@ -184,7 +185,8 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 	// its own error if it still cannot); it never silently skips the check.
 	hit, err := h.Vault.IsHoneytoken(ctx, namespace, name)
 	if err != nil {
-		log.Printf("WARNING: honeytoken lookup before approval of %s failed, the vault checks again when it runs: %s", op, LogSafe(err.Error()))
+		logging.For("approval").Warn("honeytoken lookup before approval failed, the vault checks again when it runs",
+			slog.String(logging.FieldEvent, string(op)), slog.String("error", LogSafe(err.Error())))
 	} else if hit && (op == approval.OpSet || op == approval.OpRevoke) {
 		trip := purpose
 		if trip == "" {
@@ -202,7 +204,8 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 			_, rerr = h.Vault.RecordHoneytokenAccess(context.WithoutCancel(ctx), namespace, name, agent, trip)
 		}
 		if rerr != nil {
-			log.Printf("ERROR: the HONEYTOKEN_TRIGGERED row for %s of a decoy could not be written before approval: %s", op, LogSafe(rerr.Error()))
+			logging.For("approval").Error("the HONEYTOKEN_TRIGGERED row could not be written before approval; the vault writes it when the operation runs",
+				slog.String(logging.FieldEvent, string(op)), slog.String("error", LogSafe(rerr.Error())))
 		} else {
 			ctx = vault.WithHoneytokenRecorded(ctx)
 		}

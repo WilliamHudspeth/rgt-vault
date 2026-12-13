@@ -1,42 +1,229 @@
 name: Release
 
+# Cutting a release is a human act: docs/development/releasing.md has the exact steps.
+#
+# TAGS. The person cutting the release pushes ONLY the release tag:
+#
+#     git push origin v0.4.0
+#
+# This workflow builds that tag and creates a DRAFT pre-release (go/.goreleaser.yaml). A person
+# reads the draft, and only then pushes the second tag, `go/v0.4.0`, and publishes the draft:
+#
+#     git push origin go/v0.4.0
+#
+# Why the go/ tag comes last. The Go module lives in go/, so `go install ...@v0.4.0` needs the
+# tag `go/v0.4.0`. A go/ tag makes that Go version public and PERMANENT the moment anyone
+# (or `@latest`, or the module proxy) looks at it, and GitHub's "pre-release" flag means nothing
+# to Go. So it must not exist before the gate below has passed and the draft has been read.
+# `go/v0.4.0` does not trigger this workflow (the pattern below needs a leading `v`, and `*`
+# does not cross `/`), so the pair of tags gives ONE run and ONE release. If go/<tag> already
+# exists when the run starts it must sit on the same commit.
+#
+# Publishing the release starts install-check.yml, which runs the install page's commands
+# (including `go install` through the real module proxy) against the published release.
+#
+# This gate protects commits that contain this file. Pushing a tag on an OLDER commit runs that
+# commit's (ungated) release.yml. The real protection is a tag ruleset limiting who can create
+# `v*` and `go/v*` tags and blocking their deletion and force-push: docs/development/releasing.md,
+# "One-time settings".
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-rc[0-9]+'
+  # To re-run for an existing tag: "Run workflow", choosing the TAG (not a branch) in "Use
+  # workflow from". The gate refuses any other ref.
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Pinned tool versions. Bump them in their own pull request, not in a release.
+  # GoReleaser and syft are fetched by version from their GitHub releases (not verified by a
+  # signature here: no cosign is installed). The actions are pinned by commit SHA.
+  GORELEASER_VERSION: v2.20.6
+  SYFT_VERSION: v1.57.2
+  GOVULNCHECK_VERSION: v1.11.0
 
 jobs:
-  goreleaser:
-    runs-on: ubuntu-latest
+  gate:
+    name: gate (tag, checks, vet, race tests, govulncheck)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read    # the workflow runs of the tagged commit
+      statuses: read   # its commit statuses
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 0   # all history and all tags: the checks below need them
+          persist-credentials: false
 
-      - name: Setup Go
-        uses: actions/setup-go@v7
+      - name: Check the tag (shape, master, go/ tag)
+        id: tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: scripts/release-gate.sh tag
+
+      - name: Check the commit is green (latest run of every workflow, required workflows present)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-gate.sh checks
+
+      - name: Check the installation page pins the version being released
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: scripts/release-gate.sh pinned
+
+      - name: go/LICENSE is the root LICENSE
+        run: cmp LICENSE go/LICENSE
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
+          cache: false   # a release never restores a cache written by another workflow
 
-      - name: Install Syft
-        uses: anchore/sbom-action/download-syft@v0
-
-      - name: Run Tests
+      - name: go mod tidy leaves go.mod and go.sum unchanged
         working-directory: go
-        run: go test ./...
+        run: go mod tidy -diff
 
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7
+      - name: go vet
+        working-directory: go
+        run: go vet ./...
+
+      - name: go test -race
+        working-directory: go
+        run: go test -race -count=1 ./...
+
+      - name: govulncheck
+        working-directory: go
+        run: |
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
+  release:
+    name: build and draft the release
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write   # create the draft release and upload the assets: nothing else runs in this job
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          version: "~> v2"
-          args: "release --clean"
+          fetch-depth: 0   # GoReleaser builds the changelog from the history
+          persist-credentials: false   # GoReleaser uses GITHUB_TOKEN from the environment
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache: false   # a release never restores a cache written by another workflow
+
+      - name: Install syft (for the SBOMs)
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+
+      - name: Check the tags did not move while the gate ran
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: scripts/release-gate.sh tag-moved
+
+      - name: Where the changelog starts
+        id: prev
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: |
+          prev=$(scripts/release-gate.sh previous-tag)
+          echo "changelog from '${prev}' to ${TAG}"
+          echo "tag=${prev}" >>"$GITHUB_OUTPUT"
+
+      - name: GoReleaser (draft pre-release)
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de  # v7.3.0
+        with:
+          distribution: goreleaser
+          version: ${{ env.GORELEASER_VERSION }}
+          args: release --clean
           workdir: go
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The release commit may carry two tags (vX.Y.Z and go/vX.Y.Z). Name the one that is the
+          # release, so GoReleaser never picks go/vX.Y.Z or an older tag, and say where the
+          # changelog starts (a final release lists everything since the last FINAL tag).
+          GORELEASER_CURRENT_TAG: ${{ needs.gate.outputs.tag }}
+          GORELEASER_PREVIOUS_TAG: ${{ steps.prev.outputs.tag }}
+
+      - name: Publish the checksums in the run summary and keep the build for the install check
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: |
+          {
+            echo "### ${TAG} drafted"
+            echo
+            echo "A **draft pre-release** was created. Nothing is public yet. Next (docs/development/releasing.md):"
+            echo
+            echo "1. Wait for the \`install-check (dist)\` job of this run to go green; open the draft and read it."
+            echo "2. Push the Go module tag: \`git push origin go/${TAG}\`."
+            echo "3. Publish the draft (keep **Set as a pre-release** ticked). That runs install-check.yml on the published release."
+            echo
+            echo "SHA-256 of every file in the release (compare with the draft's \`checksums.txt\`):"
+            echo
+            echo '```text'
+            cat go/dist/checksums.txt
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the build for the install check
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist
+          path: |
+            go/dist/*.tar.gz
+            go/dist/*.zip
+            go/dist/*.sbom.json
+            go/dist/checksums.txt
+          retention-days: 7
+          if-no-files-found: error
+
+  # The install page's commands, run against the files GoReleaser just built (not against
+  # GitHub): no write token in this job.
+  install-check:
+    name: install-check (dist)
+    needs: [gate, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Run the documented install commands against the build
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+          INSTALL_CHECK_REQUIRE_CLEAN: '1'   # a release binary that says "dirty" fails
+        run: scripts/install-check.sh --dist dist --tag "$TAG"

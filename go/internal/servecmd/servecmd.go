@@ -84,7 +84,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -101,6 +101,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
@@ -146,8 +147,9 @@ type Env struct {
 	Getenv func(string) string
 	// Stdout receives the startup banner (default os.Stdout).
 	Stdout io.Writer
-	// Logger receives warnings and progress (default log.Default()).
-	Logger *log.Logger
+	// LogOutput receives the human-readable log (default os.Stderr). Every line
+	// is written by the hardened logger of internal/logging.
+	LogOutput io.Writer
 	// NewProvider builds the named master-secret provider (default
 	// server.NewProviderWith with the resolved --master-key-file).
 	NewProvider func(name string) (vault.MasterProvider, error)
@@ -176,11 +178,11 @@ func (e Env) stdout() io.Writer {
 	return os.Stdout
 }
 
-func (e Env) logger() *log.Logger {
-	if e.Logger != nil {
-		return e.Logger
+func (e Env) logOutput() io.Writer {
+	if e.LogOutput != nil {
+		return e.LogOutput
 	}
-	return log.Default()
+	return os.Stderr
 }
 
 func (e Env) newProvider(r Resolved) (vault.MasterProvider, error) {
@@ -262,6 +264,11 @@ func (v *VaultFlags) Resolve(getenv func(string) string) (Resolved, error) {
 
 // Flags holds the raw `serve` flag values.
 type Flags struct {
+	// LogFile, when set, also writes the log as JSON lines to this file (0600,
+	// reopened on SIGHUP); LogLevel is the minimum level (debug, info, warn, error).
+	LogFile  string
+	LogLevel string
+
 	Host                     string
 	Port                     string
 	AllowInsecureNonLoopback bool
@@ -305,6 +312,9 @@ type Flags struct {
 
 // config is the resolved server configuration.
 type config struct {
+	logFile  string
+	logLevel string
+
 	host string
 	port string
 	// allowInsecure permits a non-loopback bind without TLS.
@@ -379,6 +389,8 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 		return config{}, err
 	}
 	cfg := config{
+		logFile:       firstNonEmpty(f.LogFile, getenv("RGT_VAULT_LOG_FILE")),
+		logLevel:      firstNonEmpty(f.LogLevel, getenv("RGT_VAULT_LOG_LEVEL"), "info"),
 		host:          firstNonEmpty(f.Host, getenv("RGT_VAULT_HOST"), DefaultHost),
 		port:          firstNonEmpty(f.Port, getenv("RGT_VAULT_PORT"), DefaultPort),
 		allowInsecure: f.AllowInsecureNonLoopback || f.AllowNonLoopback,
@@ -401,6 +413,16 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 		harnessKeyFile:      firstNonEmpty(f.HarnessKeyFile, getenv("RGT_VAULT_HARNESS_KEY_FILE")),
 		harnessPubKeyFiles:  pubKeyFiles(f.HarnessPubKeyFiles, getenv("RGT_VAULT_HARNESS_PUBKEY_FILE")),
 		allowPrivateNetwork: f.AllowPrivateNetwork,
+	}
+	if _, err := logging.ParseLevel(cfg.logLevel); err != nil {
+		return config{}, fmt.Errorf("invalid --log-level: %w", err)
+	}
+	if cfg.logFile != "" {
+		p, err := server.ExpandHome(cfg.logFile)
+		if err != nil {
+			return config{}, fmt.Errorf("--log-file: %w", err)
+		}
+		cfg.logFile = p
 	}
 	gated, err := approval.ParseGatedOps(firstNonEmpty(f.RequireApprovalFor, getenv("RGT_VAULT_REQUIRE_APPROVAL_FOR")))
 	if err != nil {
@@ -532,6 +554,8 @@ func NewCommand(env Env, vf *VaultFlags) *cobra.Command {
 		vf.Register(cmd, false)
 	}
 	fs := cmd.Flags()
+	fs.StringVar(&f.LogFile, "log-file", "", "also write the log as JSON lines to this file (env RGT_VAULT_LOG_FILE; created 0600, never through a symlink; SIGHUP reopens it for log rotation, see docs/guides/logging.md). Without it the log goes to stderr only")
+	fs.StringVar(&f.LogLevel, "log-level", "", "minimum log level: debug, info, warn or error (env RGT_VAULT_LOG_LEVEL, default info)")
 	fs.StringVar(&f.Host, "host", "", "listen address (env RGT_VAULT_HOST, default "+DefaultHost+")")
 	fs.StringVar(&f.Port, "port", "", "listen port (env RGT_VAULT_PORT, default "+DefaultPort+")")
 	fs.StringVar(&f.TLSCert, "tls-cert", "", "PEM certificate (chain) to serve HTTPS with (env RGT_VAULT_TLS_CERT); needs --tls-key")
@@ -618,7 +642,7 @@ const LegacyPrivilegedWarning = "WARNING: --legacy-allow-privileged-routes: EVER
 	"plaintext secrets (as any agent it names), rotate keys and read the audit log; there is no scope enforcement"
 
 // loadAuth prepares authentication. The tokens themselves are never printed.
-func loadAuth(cfg config, logger *log.Logger) (authSetup, string, error) {
+func loadAuth(cfg config, logf func(string, ...any)) (authSetup, string, error) {
 	if !cfg.legacy {
 		p, err := server.ExpandHome(cfg.tokenStore)
 		if err != nil {
@@ -643,18 +667,18 @@ func loadAuth(cfg config, logger *log.Logger) (authSetup, string, error) {
 			}
 		}
 		if cfg.requireApproval && ops == 0 {
-			logger.Printf("WARNING: --require-approval but the token store has no live operator-scoped token: " +
+			logf("WARNING: --require-approval but the token store has no live operator-scoped token: " +
 				"nobody can approve until one is minted (rgt-vault token mint --agent NAME --scope operator)")
 		}
-		logger.Printf("Token store: %s (%d tokens, %d with operator scope)", handlers.LogSafe(p), len(infos), ops)
+		logf("Token store: %s (%d tokens, %d with operator scope)", handlers.LogSafe(p), len(infos), ops)
 		return authSetup{store: st}, fmt.Sprintf("per-agent tokens from %s (%d)", p, len(infos)), nil
 	}
 
-	logger.Print(LegacyWarning)
+	logf("%s", LegacyWarning)
 	if cfg.legacyPrivileged {
-		logger.Print(LegacyPrivilegedWarning)
+		logf("%s", LegacyPrivilegedWarning)
 	} else {
-		logger.Print("Legacy mode: the lease route, /v1/rotate and the audit log are refused for the shared token " +
+		logf("%s", "Legacy mode: the lease route, /v1/rotate and the audit log are refused for the shared token "+
 			"(use get/verify-audit --offline, or --legacy-allow-privileged-routes)")
 	}
 	path, token, err := loadToken(cfg.tokenFile, "agent token")
@@ -662,8 +686,8 @@ func loadAuth(cfg config, logger *log.Logger) (authSetup, string, error) {
 		return authSetup{}, "", err
 	}
 	tokenID := auth.TokenID(token)
-	logger.Printf("Token file: %s", handlers.LogSafe(path))
-	logger.Printf("Token ID: %s", tokenID)
+	logf("Token file: %s", handlers.LogSafe(path))
+	logf("Token ID: %s", tokenID)
 	setup := authSetup{agent: auth.NewTokenStore(path)}
 	if cfg.operatorTokenFile != "" {
 		opPath, opToken, err := loadToken(cfg.operatorTokenFile, "operator token")
@@ -674,7 +698,7 @@ func loadAuth(cfg config, logger *log.Logger) (authSetup, string, error) {
 			return authSetup{}, "", errors.New("the operator token must differ from the agent token")
 		}
 		setup.operator = auth.NewTokenStore(opPath)
-		logger.Printf("Operator token file: %s (id %s)", handlers.LogSafe(opPath), auth.TokenID(opToken))
+		logf("Operator token file: %s (id %s)", handlers.LogSafe(opPath), auth.TokenID(opToken))
 	}
 	return setup, fmt.Sprintf("LEGACY shared bearer token from %s (id %s)", path, tokenID), nil
 }
@@ -700,41 +724,41 @@ func clientAuthText(m transport.ClientAuthMode) string {
 	return "not requested"
 }
 
-// watchSIGHUP reloads the TLS material on SIGHUP and (interval > 0) when the
-// files change. The returned function stops it.
-func watchSIGHUP(ctx context.Context, t *transport.ServerTLS, interval time.Duration) func() {
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGHUP)
+// watchSIGHUP is the daemon's one SIGHUP handler (`systemctl reload`,
+// logrotate's postrotate): it reopens the log file when one is in use (so a
+// rotated file is replaced by a fresh one) and reloads the TLS certificate and
+// key when TLS is on, and also re-reads them when the files change (interval >
+// 0). With neither there is nothing to do and the signal is logged and ignored,
+// never left to terminate the process. The returned function stops it.
+func watchSIGHUP(ctx context.Context, sig chan os.Signal, logf func(string, ...any), t *transport.ServerTLS, interval time.Duration, reopen func() error) func() {
 	trigger := make(chan struct{}, 1)
+	if t != nil {
+		go t.Watch(ctx, trigger, interval)
+	}
 	go func() {
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-sig:
-				select {
-				case trigger <- struct{}{}:
-				default:
+				if reopen != nil {
+					// A failed reopen keeps the old file open (FileWriter.Reopen),
+					// so logging continues; the failure goes to the other sinks.
+					if err := reopen(); err != nil {
+						logf("ERROR: SIGHUP: could not reopen the log file, still writing to the old one: %v", err)
+					} else {
+						logf("SIGHUP: log file reopened")
+					}
 				}
-			}
-		}
-	}()
-	go t.Watch(ctx, trigger, interval)
-	return func() { signal.Stop(sig) }
-}
-
-// ignoreSIGHUP swallows SIGHUP (logging it) while the server has no TLS
-// material to reload.
-func ignoreSIGHUP(ctx context.Context, logger *log.Logger) func() {
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGHUP)
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-sig:
-				logger.Printf("SIGHUP ignored: TLS is not enabled, nothing to reload")
+				if t != nil {
+					select {
+					case trigger <- struct{}{}:
+					default:
+					}
+				}
+				if reopen == nil && t == nil {
+					logf("SIGHUP ignored: TLS is not enabled and there is no --log-file, nothing to reload")
+				}
 			}
 		}
 	}()
@@ -746,14 +770,21 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	logger := env.logger()
-	stdout := env.stdout()
 	// RGT-540 (review M-2): capture SIGUSR1/SIGUSR2 from the very start. The
 	// vault takes a while to open (key derivation); a freeze signal sent
 	// meanwhile is buffered and applied as soon as the kill switch exists,
 	// instead of being swallowed.
+	hup := takeHUP() // SIGHUP is caught from here on; a HUP during start-up is replayed
+	defer signal.Stop(hup)
 	freezeSigs := takeFreezeSignals() // started in main when possible (CaptureFreezeSignalsEarly)
 	defer freezeSigs.Stop()
+	ls, err := setupLogging(cfg, env)
+	if err != nil {
+		return err
+	}
+	defer ls.Close()
+	logger, logf := ls.logger, logging.AsLogf(ls.logger)
+	stdout := env.stdout()
 
 	tlsOn := cfg.tls.Enabled()
 	insecureWarning, err := server.CheckBind(cfg.host, tlsOn, cfg.allowInsecure)
@@ -764,30 +795,30 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	// its key is world-readable) before anything else is touched.
 	var tlsSrv *transport.ServerTLS
 	if tlsOn {
-		if tlsSrv, err = server.NewTLS(cfg.tls, logger.Printf); err != nil {
+		if tlsSrv, err = server.NewTLS(cfg.tls, logf); err != nil {
 			return fmt.Errorf("TLS: %w", err)
 		}
 		if herr := tlsSrv.CoversHost(cfg.host); herr != nil {
-			logger.Printf("WARNING: the TLS certificate does not cover --host %s (%v): clients that connect "+
+			logf("WARNING: the TLS certificate does not cover --host %s (%v): clients that connect "+
 				"by that name will reject it; reissue it with that name in the SAN", handlers.LogSafe(cfg.host), handlers.LogSafe(herr.Error()))
 		}
 		if cfg.allowInsecure && !IsLoopbackHost(cfg.host) {
-			logger.Printf("NOTE: --allow-insecure-non-loopback has no effect: TLS is enabled")
+			logf("NOTE: --allow-insecure-non-loopback has no effect: TLS is enabled")
 		}
 	}
 
 	for _, bad := range cfg.rejected {
-		logger.Printf("WARNING: ignoring CORS origin %q (wildcards and \"null\" are not accepted)", handlers.LogSafe(bad))
+		logf("WARNING: ignoring CORS origin %q (wildcards and \"null\" are not accepted)", handlers.LogSafe(bad))
 	}
-	authn, authLine, err := loadAuth(cfg, logger)
+	authn, authLine, err := loadAuth(cfg, logf)
 	if err != nil {
 		return err
 	}
 	if insecureWarning != "" {
-		logger.Print("WARNING: " + insecureWarning)
+		logf("WARNING: %s", insecureWarning)
 	}
 	if cfg.allowPrivateNetwork {
-		logger.Printf("WARNING: --allow-private-network enables the built-in HTTP actions to call " +
+		logf("WARNING: --allow-private-network enables the built-in HTTP actions to call " +
 			"loopback / RFC1918 addresses. Any caller with a valid bearer token can use this to " +
 			"probe internal services (SSRF). Only enable on trusted networks.")
 	}
@@ -797,7 +828,7 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		return err
 	}
 	// Approval security events always reach the log; a webhook is optional.
-	var notifier approval.Notifier = approval.LogNotifier{Logf: logger.Printf}
+	var notifier approval.Notifier = approval.LogNotifier{Logger: logger.With(slog.String(logging.FieldComponent, "approval"))}
 	if cfg.securityWebhook != "" {
 		wh, err := hooks.NewEventWebhook(cfg.securityWebhook, cfg.securityWebhookRem)
 		if err != nil {
@@ -823,49 +854,50 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		FreezeFile:             cfg.freezeFile,
 		AllowWritableFreezeDir: cfg.allowWritableFreeze,
 		FreezePoll:             env.FreezePoll,
-		Logf:                   logger.Printf,
+		Logf:                   logf,
+		Logger:                 logger.With(slog.String(logging.FieldComponent, "actions")),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to open vault: %w", WithKeyringRemedy(err))
 	}
 	defer func() {
 		if cerr := stack.Close(); cerr != nil {
-			logger.Printf("closing vault: %v", handlers.LogSafe(cerr.Error()))
+			logf("closing vault: %v", handlers.LogSafe(cerr.Error()))
 		}
 	}()
 	if insecureWarning != "" {
 		// Leave a trace in the tamper-evident log, not only in the journal.
 		details := fmt.Sprintf("plain HTTP on non-loopback host %s port %s (--allow-insecure-non-loopback)", cfg.host, cfg.port)
 		if aerr := stack.Vault.Audit(ctx, "server_insecure_bind", sql.NullString{}, details, sql.NullString{}); aerr != nil {
-			logger.Printf("WARNING: could not audit the insecure bind: %v", handlers.LogSafe(aerr.Error()))
+			logf("WARNING: could not audit the insecure bind: %v", handlers.LogSafe(aerr.Error()))
 		}
 	}
 	if cfg.vault.Policy == "" {
-		logger.Printf("WARNING: no --policy given: every secret request is denied (default deny)")
+		logf("WARNING: no --policy given: every secret request is denied (default deny)")
 	}
-	logger.Printf("Destinations: mode=%s (HTTP actions may send a secret only to the hosts under \"destinations:\" in the policy file)", stack.DestinationMode)
+	logf("Destinations: mode=%s (HTTP actions may send a secret only to the hosts under \"destinations:\" in the policy file)", stack.DestinationMode)
 	for _, w := range stack.DestinationWarnings {
-		logger.Printf("WARNING: %s", handlers.LogSafe(w))
+		logf("WARNING: %s", handlers.LogSafe(w))
 	}
 	for _, w := range stack.PolicyWarnings {
-		logger.Printf("WARNING: %s", handlers.LogSafe(w))
+		logf("WARNING: %s", handlers.LogSafe(w))
 	}
 	// RGT-540: SIGUSR1 freezes, SIGUSR2 unfreezes (no-op without POSIX
 	// signals). The freeze file always wins over SIGUSR2. A signal freeze is
 	// in memory only: a restart lifts it (the file is the durable freeze).
 	freezeSigs.Attach(stack.Freeze) // replays a signal that arrived during start-up
-	logger.Printf("Hook: %s", stack.Hook.ID())
+	logf("Hook: %s", stack.Hook.ID())
 	if ff := stack.Freeze.FreezeFile(); ff != "" {
-		logger.Printf("Kill switch: create %s to freeze the vault (SIGUSR1/SIGUSR2 on Unix too); location checked: %s. "+
+		logf("Kill switch: create %s to freeze the vault (SIGUSR1/SIGUSR2 on Unix too); location checked: %s. "+
 			"The file is durable only if its directory survives restarts (not a systemd RuntimeDirectory=)",
 			handlers.LogSafe(ff), server.FreezeDirCheckScope())
 	} else {
-		logger.Printf("Kill switch: no --freeze-file; SIGUSR1 freezes and SIGUSR2 unfreezes (Unix only)")
+		logf("Kill switch: no --freeze-file; SIGUSR1 freezes and SIGUSR2 unfreezes (Unix only)")
 	}
 	if stack.TokenFormats == "" {
-		logger.Printf("No --harness-key-file or --harness-pubkey-file: /v1/capabilities/execute fails closed")
+		logf("No --harness-key-file or --harness-pubkey-file: /v1/capabilities/execute fails closed")
 	} else {
-		logger.Printf("Capability tokens: %s", handlers.LogSafe(stack.TokenFormats))
+		logf("Capability tokens: %s", handlers.LogSafe(stack.TokenFormats))
 	}
 
 	router, err := server.New(server.Config{
@@ -929,21 +961,24 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		MaxHeaderBytes:    16 << 10,
 	}
 
+	// `systemctl reload` and logrotate send SIGHUP: whatever is (not) configured,
+	// it must never take the default action and terminate the process.
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	var reopen func() error
+	if ls.file != nil {
+		reopen = ls.file.Reopen
+	}
+	stopSig := watchSIGHUP(watchCtx, hup, logf, tlsSrv, cfg.tls.ReloadInterval, reopen)
+	defer stopSig()
+
 	errCh := make(chan error, 1)
 	if tlsOn {
-		watchCtx, stopWatch := context.WithCancel(ctx)
-		defer stopWatch()
-		stopSig := watchSIGHUP(watchCtx, tlsSrv, cfg.tls.ReloadInterval)
-		defer stopSig()
 		go func() { errCh <- server.Serve(srv, ln, tlsSrv) }()
-		logger.Printf("Starting HTTPS server on %s", addr)
+		logf("Starting HTTPS server on %s", addr)
 	} else {
-		// `systemctl reload` sends SIGHUP: with nothing to reload it must
-		// not take the default action (terminate the process).
-		stopIgnore := ignoreSIGHUP(ctx, logger)
-		defer stopIgnore()
 		go func() { errCh <- srv.Serve(ln) }()
-		logger.Printf("Starting HTTP server on %s", addr)
+		logf("Starting HTTP server on %s", addr)
 	}
 	if env.Ready != nil {
 		env.Ready(addr)
@@ -960,7 +995,7 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			// Graceful drain timed out: force-close remaining connections.
-			logger.Printf("graceful shutdown incomplete (%v); closing connections", err)
+			logf("graceful shutdown incomplete (%v); closing connections", err)
 			_ = srv.Close()
 		}
 		return nil

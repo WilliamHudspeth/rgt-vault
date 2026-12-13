@@ -6,7 +6,6 @@ package mcp_test
 import (
 	"context"
 	"io"
-	"log"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -71,7 +70,7 @@ func TestSDKClient_HoneytokenIsIndistinguishableFromADenial(t *testing.T) {
 
 	logs := &lockedBuf{}
 	s := rgtmcp.NewServer(srv.URL, tok)
-	s.SetLogger(log.New(io.MultiWriter(logs), "", 0))
+	s.SetLogger(extTestLogger(io.MultiWriter(logs)))
 	cs, ctx := sdkSession(t, s)
 	incident := regexp.MustCompile(`incident [0-9a-f]+`)
 	// Through MCP, for both tools: a decoy in a namespace the agent may use

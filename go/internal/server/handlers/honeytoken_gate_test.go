@@ -165,7 +165,7 @@ func TestGateLogsAFailedLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.passGate() // parks and is approved as usual
-	if !strings.Contains(logs.String(), "honeytoken lookup before approval of revoke failed") {
+	if !strings.Contains(logs.String(), "honeytoken lookup before approval failed") || !strings.Contains(logs.String(), "event=revoke") {
 		t.Fatalf("the failed lookup was not logged: %q", logs.String())
 	}
 }

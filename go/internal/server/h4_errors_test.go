@@ -12,7 +12,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 )
 
@@ -35,8 +35,7 @@ var incidentIDRE = regexp.MustCompile(`^[0-9a-f]{16}$`)
 func captureLog(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(io.Discard) })
+	logtest.Install(t, &buf)
 	return &buf
 }
 
@@ -118,7 +117,7 @@ func TestEveryErrorResponseCarriesIncidentID(t *testing.T) {
 			continue
 		}
 		m := errorBody(t, c.name, rec)
-		if id := m["incident_id"]; !strings.Contains(logs.String(), "incident="+id) {
+		if id := m["incident_id"]; !strings.Contains(logs.String(), "incident_id="+id) {
 			t.Errorf("%s: incident id %s is not in the server log:\n%s", c.name, id, logs.String())
 		}
 	}
@@ -138,7 +137,7 @@ func TestRateLimitedAnswerCarriesIncidentID(t *testing.T) {
 		t.Fatalf("status %d, want 429", last.Code)
 	}
 	m := errorBody(t, "429", last)
-	if !strings.Contains(logs.String(), "incident="+m["incident_id"]) {
+	if !strings.Contains(logs.String(), "incident_id="+m["incident_id"]) {
 		t.Errorf("429 incident id not logged:\n%s", logs.String())
 	}
 }
@@ -166,7 +165,7 @@ func TestAuthUnavailableIs500WithIncidentAndNoPathLeak(t *testing.T) {
 	// ONE log line carries both the response's incident id and the cause.
 	found := false
 	for _, line := range strings.Split(logs.String(), "\n") {
-		if strings.Contains(line, "incident="+m["incident_id"]) && strings.Contains(line, "secret-location") {
+		if strings.Contains(line, "incident_id="+m["incident_id"]) && strings.Contains(line, "secret-location") {
 			found = true
 		}
 	}

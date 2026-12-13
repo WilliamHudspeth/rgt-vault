@@ -172,9 +172,7 @@ export RGT_VAULT_MASTER_KEY_FILE="$DEMO/master.key"
 export RGT_VAULT_TOKEN_STORE="$DEMO/tokens.json"
 export RGT_VAULT_TOKEN_FILE="$DEMO/operator.token"   # the operator pane; the agent pane: source "$DEMO/agent.env"
 # Type \`rgt-vault ...\` as usual: this function only adds --host (the demo port is random).
-# (TERM=dumb: bubbletea, linked into the binary, asks the terminal for its background colour when the
-# program starts and waits 5 s if the terminal never answers; the TUI keeps the real TERM.)
-rgt-vault() { if [ "\${1:-}" = tui ]; then command rgt-vault --host "$RGT_DEMO_HOST" "\$@"; else TERM=dumb command rgt-vault --host "$RGT_DEMO_HOST" "\$@"; fi; }
+rgt-vault() { command rgt-vault --host "$RGT_DEMO_HOST" "\$@"; }
 # Short forms for the stage. Each PRINTS the real command first, then runs it.
 use-github() {   # use-github [SECRET] [PURPOSE] [URL]  (agent pane)
   local secret=\${1:-GITHUB_TOKEN} purpose=\${2:-ci-check} url=\${3:-\$RGT_DEMO_API_URL/user} rc

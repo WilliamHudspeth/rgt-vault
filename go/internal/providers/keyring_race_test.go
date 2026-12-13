@@ -4,7 +4,7 @@ package providers_test
 // racing an open, restore-previous or migrate in another. Real processes
 // (the rotator is a child test binary, paused at a keyring write until the
 // parent signals) over the file-backed fake keyring; the per-vault lock
-// (keyring.lock beside keychain.json) is a real flock/LockFileEx.
+// (keyring-locks/ beside the registry) is a real flock/LockFileEx.
 
 import (
 	"bytes"
@@ -70,7 +70,9 @@ func TestKeyringRaceRotator(t *testing.T) {
 	}}
 	providers.InstallFakeKeyringFile(t, fake)
 	p := providers.NewKeyringProvider("", "")
-	p.RegistryPath = "-"
+	// The same registry directory as the parent test: the per-vault lock lives beside it, so the
+	// rotator and the parent must agree on it to exclude each other.
+	p.RegistryPath = filepath.Join(root, "config", providers.KeyringRegistryFile)
 	p.Warn = func(string) {}
 	v, err := openWith(filepath.Join(root, "v"), p)
 	if err != nil {

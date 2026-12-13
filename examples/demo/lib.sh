@@ -29,9 +29,7 @@ mask() {
 }
 
 # rv: run the product's CLI against the demo server.
-# (TERM=dumb: bubbletea, linked into the binary, asks the terminal for its background colour at start-up and
-# waits 5 s if the terminal never answers.)
-rv() { TERM=dumb command rgt-vault --host "$RGT_DEMO_HOST" "$@"; }
+rv() { command rgt-vault --host "$RGT_DEMO_HOST" "$@"; }
 # as WHO ARGS...: the same, with that identity's token file ($DEMO/WHO.token).
 as() { local who=$1; shift; RGT_VAULT_TOKEN_FILE="$DEMO/$who.token" rv "$@"; }
 as_operator() { as operator "$@"; }
@@ -231,7 +229,9 @@ stop_pidfile() {
   local f=$1 pid
   [ -s "$f" ] || return 0
   pid=$(cat "$f")
-  if kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/null | grep -qF "$DEMO/bin/"; then
+  local args
+  args=$(ps -p "$pid" -o args= 2>/dev/null || true)
+  if kill -0 "$pid" 2>/dev/null && [[ "$args" == *"$DEMO/bin/"* ]]; then
     kill "$pid" 2>/dev/null || true
     local i
     for i in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
@@ -243,7 +243,9 @@ server_stop() { stop_pidfile "$DEMO/serve.pid"; }
 
 # pending_id AGENT NAMESPACE/SECRET: the id of the open approval request, if any.
 pending_id() {
-  as_operator requests list 2>/dev/null | awk -F'\t' -v a="$1" -v s="$2" '$2 == a && $3 == s { print $1; exit }'
+  local list
+  list=$(as_operator requests list 2>/dev/null) || return 0   # captured first: no early-exit consumer on a live pipe (SIGPIPE under pipefail)
+  awk -F'\t' -v a="$1" -v s="$2" '$2 == a && $3 == s { print $1; exit }' <<<"$list"
 }
 
 # totp_code [SECONDS_AHEAD]: the 6-digit code for the enrolled secret (a person uses an

@@ -2,9 +2,13 @@ package approval
 
 import (
 	"context"
-	"log"
+	"log/slog"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 )
 
 // EventKind names a security event. The values double as the audit-log
@@ -79,23 +83,45 @@ type NotifierFunc func(ctx context.Context, e Event)
 // Notify implements Notifier.
 func (f NotifierFunc) Notify(ctx context.Context, e Event) { f(ctx, e) }
 
-// LogNotifier writes every event as one WARNING log line. All values are
-// quoted (strconv.Quote), so a request-derived field can never forge or
-// split a log line.
+// LogNotifier writes every event as one WARNING log record through the
+// hardened logger (internal/logging): credentials are scrubbed from every
+// field and control characters are encoded, so a request-derived field can
+// never forge or split a log line. The fields are cleaned here too, so even a
+// plain logger passed in cannot be made to leak or be forged.
 type LogNotifier struct {
-	// Logf defaults to log.Printf.
+	// Logger receives the record; nil means the process logger (slog.Default,
+	// which `rgt-vault serve` replaces with the hardened logger). It takes
+	// precedence over Logf.
+	Logger *slog.Logger
+	// Logf, used only when Logger is nil, receives one pre-formatted line (all
+	// values scrubbed and quoted with strconv.Quote). It is kept for callers and
+	// tests that supply their own sink.
 	Logf func(format string, args ...any)
 }
 
 // Notify implements Notifier.
-func (l LogNotifier) Notify(_ context.Context, e Event) {
-	logf := l.Logf
-	if logf == nil {
-		logf = log.Printf
+func (l LogNotifier) Notify(ctx context.Context, e Event) {
+	if l.Logger == nil && l.Logf != nil {
+		// Quoted first (a newline can never survive), then scrubbed.
+		q := func(s string) string { return logging.Scrub(strconv.Quote(logging.Truncate(s, maxEventField))) }
+		l.Logf("WARNING: security event %s request=%s agent=%s operator=%s detail=%s",
+			string(e.Kind), q(e.RequestID), q(e.Agent), q(e.Operator), q(publicKeys(e.Detail)))
+		return
 	}
-	logf("WARNING: security event %s request=%s agent=%s operator=%s detail=%s",
-		string(e.Kind), strconv.Quote(e.RequestID), strconv.Quote(e.Agent),
-		strconv.Quote(e.Operator), strconv.Quote(e.Detail))
+	// Bounded BEFORE scrubbing (scrubbing costs about a microsecond per byte).
+	c := func(s string) string { return logging.Scrub(logging.Truncate(s, maxEventField)) }
+	request, agent := c(e.RequestID), c(e.Agent)
+	operator, detail := c(e.Operator), c(publicKeys(e.Detail))
+	lg := l.Logger
+	if lg == nil {
+		lg = logging.For("approval")
+	}
+	lg.LogAttrs(ctx, slog.LevelWarn, "security event "+string(e.Kind),
+		slog.String(logging.FieldEvent, string(e.Kind)),
+		slog.String(logging.FieldRequestID, request),
+		slog.String(logging.FieldAgent, agent),
+		slog.String("operator", operator),
+		slog.String("detail", detail))
 }
 
 // Multi fans an event out to every notifier, in order.
@@ -108,4 +134,42 @@ func (m Multi) Notify(ctx context.Context, e Event) {
 			n.Notify(ctx, e)
 		}
 	}
+}
+
+// maxEventField bounds each event field before it is scrubbed.
+const maxEventField = 1024
+
+var (
+	reDetailToken  = regexp.MustCompile(`\btoken=(\S+)`)
+	reDetailSecret = regexp.MustCompile(`\bsecret=(\S+)`)
+	reTokenID      = regexp.MustCompile(`^(?:tok_)?[0-9a-f]{8,16}$|^-$`)
+	reSecretName   = regexp.MustCompile(`^[A-Za-z0-9_.:@-]+(?:/[A-Za-z0-9_.:@-]+)?$`)
+	reBare4344     = regexp.MustCompile(`^[A-Za-z0-9_-]{43}=?$`)
+)
+
+// publicKeys renames the two PUBLIC identifiers the server puts in an event's
+// detail, so that the Redactor (which treats `secret=` and `token=` as
+// credentials) keeps them: `token=<short id>` becomes `token_id=<id>` and
+// `secret=<ns/name>` becomes `secret_name=<ns/name>`. Only a value that has the
+// shape of an id or a name is renamed; a 43/44-character token-looking value,
+// a long name without a "/" (a random-looking value), or anything else, keeps the
+// credential key and is redacted.
+func publicKeys(detail string) string {
+	if !strings.Contains(detail, "token=") && !strings.Contains(detail, "secret=") {
+		return detail
+	}
+	detail = reDetailToken.ReplaceAllStringFunc(detail, func(m string) string {
+		v := strings.TrimPrefix(m, "token=")
+		if len(v) <= 20 && reTokenID.MatchString(v) {
+			return "token_id=" + v
+		}
+		return m
+	})
+	return reDetailSecret.ReplaceAllStringFunc(detail, func(m string) string {
+		v := strings.TrimPrefix(m, "secret=")
+		if len(v) <= 128 && reSecretName.MatchString(v) && !reBare4344.MatchString(v) && (len(v) < 32 || strings.Contains(v, "/")) {
+			return "secret_name=" + v
+		}
+		return m
+	})
 }

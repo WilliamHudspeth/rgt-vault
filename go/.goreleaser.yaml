@@ -2,9 +2,8 @@ version: 2
 
 project_name: rgt-vault-go
 
-before:
-  hooks:
-    - go mod tidy
+# No `before: go mod tidy` hook: a release must build exactly the tagged commit. The release
+# workflow's gate job fails the run when `go mod tidy` would change go.mod or go.sum.
 
 builds:
   - id: rgt-vault
@@ -13,7 +12,12 @@ builds:
     env:
       - CGO_ENABLED=0
     flags:
+      - -trimpath
       - -buildmode=pie
+    # Reproducible: the binary's file time and the embedded build date come from the commit, not
+    # the wall clock (the archives are checked by building twice and comparing, see
+    # docs/development/releasing.md). The SBOMs are not reproducible: they carry a timestamp and a UUID.
+    mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - linux
       - darwin
@@ -25,7 +29,7 @@ builds:
       - -s -w
       - -X github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo.version={{.Version}}
       - -X github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo.commit={{.Commit}}
-      - -X github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo.date={{.Date}}
+      - -X github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo.date={{.CommitDate}}
       - -X github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo.dirty={{.IsGitDirty}}
 
 archives:
@@ -36,9 +40,22 @@ archives:
       {{- else if eq .Arch "386" }}i386
       {{- else }}{{ .Arch }}{{ end }}
     formats: [tar.gz]
+    # Every file in the archive has the commit's time and root ownership; the licence travels with the binary (go/LICENSE is a copy of the root LICENSE; the release gate checks they are equal).
+    builds_info:
+      owner: root
+      group: root
+      mtime: "{{ .CommitDate }}"
+    files:
+      - src: LICENSE
+        dst: LICENSE
+        info:
+          owner: root
+          group: root
+          mode: 0644
+          mtime: "{{ .CommitDate }}"
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
 checksum:
   name_template: "checksums.txt"
@@ -63,17 +80,44 @@ changelog:
     - title: Others
       order: 999
 
-release:
-  draft: true
-  # `auto` marks a release as a pre-release only when the tag has a suffix (v0.4.0-rc1).
-  # A plain v0.4.0 tag during the security preview must be marked pre-release by hand in
-  # the draft (or set this to `true`) before it is published.
-  prerelease: auto
-  footer: |
-    Security preview: not yet recommended for production secret storage. What is and is not guaranteed:
-    https://github.com/WilliamHudspeth/rgt-vault#what-is-and-is-not-guaranteed
+# `goreleaser release --snapshot` (the install check, scripts/install-check.sh) names the build
+# after the tag in GORELEASER_CURRENT_TAG with no -SNAPSHOT suffix, so `rgt-vault version`
+# prints the same number the installation page documents. A snapshot is never uploaded.
+snapshot:
+  version_template: "{{ .Version }}"
 
-    Verify a download against `checksums.txt` (SHA-256) before you run it.
+release:
+  # A draft: the workflow uploads the artifacts, a person reads them and publishes
+  # (docs/development/releasing.md). Nothing is public until then.
+  draft: true
+  # Re-running the workflow for the same tag replaces the earlier draft instead of failing.
+  replace_existing_draft: true
+  # Every release is a pre-release while the product is in "security preview"
+  # (decided 2026-11-28 for v0.4.0): `releases/latest` must keep returning 404 so nobody lands
+  # on this build by accident, and the install docs pin a tag. When the security preview ends,
+  # set this to `auto` (pre-release only for a tag with a suffix such as v0.5.0-rc1) in
+  # the same change that drops the "security preview" wording from `header`.
+  prerelease: true
+  name_template: "{{ .Tag }}"
+  header: |
+    **Security preview.** rgt-vault is not yet recommended for production secret storage. What is and is not
+    guaranteed: https://github.com/WilliamHudspeth/rgt-vault#what-is-and-is-not-guaranteed
+
+    **There is no v0.3.0 release.** The only earlier Go release was an unpublished draft from 2026-06-24 built from
+    an in-memory stub server that lost every secret on restart. It was deleted and never shipped; the `v0.3.0` git
+    tag is left in the history and is not a supported release. The first published Go release is v0.4.0.
+
+    **The Python implementation is end-of-life** (2026-11-26): it is frozen and gets no further releases or fixes.
+    See the [migration guide](https://github.com/WilliamHudspeth/rgt-vault/blob/{{ .Tag }}/docs/guides/migration-python-to-go.md).
+  footer: |
+    ## Verify your download
+
+    `checksums.txt` has the SHA-256 of every file (archives and SBOMs); each archive also has an SPDX JSON SBOM next to it
+    (`*.sbom.json`). Verify before you run (commands in
+    [installation.md](https://github.com/WilliamHudspeth/rgt-vault/blob/{{ .Tag }}/docs/getting-started/installation.md)).
+
+    Not in this release (RGT-163): signed checksums or artifacts, SBOM attestations, Homebrew, winget, apt.
+    `go install github.com/WilliamHudspeth/rgt-vault/go/cmd/rgt-vault@{{ .Tag }}` is the other supported path.
 
 # signs:
 #   # Requires COSIGN signing keys

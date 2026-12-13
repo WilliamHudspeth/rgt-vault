@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -91,10 +92,10 @@ func TestServeLegacyWarns(t *testing.T) {
 			args = append(args, "--legacy-allow-privileged-routes")
 		}
 		addr, tokenPath, out, logs, stop := startServer(t, args, map[string]string{})
-		if !strings.Contains(logs.String(), LegacyWarning) || !strings.Contains(out.String(), "LEGACY shared bearer token") {
+		if !strings.Contains(logs.String(), quoted(LegacyWarning)) || !strings.Contains(out.String(), "LEGACY shared bearer token") {
 			t.Errorf("no legacy warning:\nlogs %s\nout %s", logs.String(), out.String())
 		}
-		if privileged != strings.Contains(logs.String(), LegacyPrivilegedWarning) {
+		if privileged != strings.Contains(logs.String(), quoted(LegacyPrivilegedWarning)) {
 			t.Errorf("privileged=%v: logs %s", privileged, logs.String())
 		}
 		raw, _ := os.ReadFile(tokenPath)
@@ -129,4 +130,10 @@ func TestServeLegacyWarns(t *testing.T) {
 	if _, err := parse(flagsOf(func(f *Flags) { f.LegacyPrivileged = true }), env(nil)); err == nil {
 		t.Error("--legacy-allow-privileged-routes without --legacy-shared-token accepted")
 	}
+}
+
+// quoted is s as the text log format writes it inside msg="...".
+func quoted(s string) string {
+	q := strconv.Quote(s)
+	return q[1 : len(q)-1]
 }

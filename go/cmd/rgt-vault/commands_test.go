@@ -357,7 +357,7 @@ func TestMCPSubcommandUsesInjectedStreams(t *testing.T) {
 	if code != 0 || !strings.Contains(out2.String(), "boom: backend failed (HTTP 500)") || strings.Contains(out2.String(), "INTERNAL-DETAIL") {
 		t.Fatalf("exit %d stdout %q", code, out2.String())
 	}
-	if !strings.Contains(errOut.String(), "INTERNAL-DETAIL") || !strings.Contains(errOut.String(), "rgt-vault mcp: ") {
+	if !strings.Contains(errOut.String(), "INTERNAL-DETAIL") || !strings.Contains(errOut.String(), "component=mcp") {
 		t.Errorf("backend detail not logged to injected stderr: %q", errOut.String())
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/gateway"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/transport"
 )
 
@@ -60,6 +62,13 @@ func main() {
 		tokenFile        = flag.String("operator-token-file", defaultTokenPath(), "operator bearer token for the /__cutover admin API (created 0600 if missing)")
 	)
 	flag.Parse()
+
+	// Every log line of the gateway (including the remaining log.Printf/Fatal
+	// calls and the library's) goes through the hardened logger: credentials
+	// scrubbed, control characters encoded (RGT-512).
+	if l, err := logging.New(logging.WithStderr(), logging.WithFormat(logging.FormatText)); err == nil {
+		slog.SetDefault(l)
+	}
 
 	tlsOpts := gateway.TLSOptions{CertFile: *tlsCert, KeyFile: *tlsKey, ClientCAFile: *tlsClientCA,
 		ClientAuth: *tlsClientAuth, ReloadInterval: *tlsReload}
