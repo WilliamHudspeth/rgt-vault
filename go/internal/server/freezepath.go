@@ -64,7 +64,16 @@ func resolveFreezeFile(raw string) (resolved string, problems []string, err erro
 	if err := secfile.CheckProtectedDir(rdir); err != nil {
 		problems = append(problems, freezeDirText(err))
 	}
-	return filepath.Join(rdir, filepath.Base(abs)), problems, nil
+	if runtime.GOOS == "windows" && filepath.Dir(rdir) == rdir {
+		// A drive root hands every file made in it the ACL entries the root
+		// gives its children (stock C:\ gives Authenticated Users Modify).
+		problems = append(problems, fmt.Sprintf("%s is a drive root: use a folder of its own", rdir))
+	}
+	final := filepath.Join(rdir, filepath.Base(abs))
+	if err := secfile.CheckProtectedFile(final); err != nil { // Windows: an existing freeze file's own ACL
+		problems = append(problems, freezeDirText(err))
+	}
+	return final, problems, nil
 }
 
 // resolveDirHops resolves dir component by component, following each

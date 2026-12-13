@@ -3,7 +3,10 @@
 package secfile
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"runtime"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -27,16 +30,65 @@ import (
 //
 // The owner cannot be changed here. A file owned by anyone else is an error
 // (as secfile refuses it): the owner can always rewrite the DACL.
-func TightenFile(path string) error { return tighten(path, false) }
+func TightenFile(path string) error { return tighten(path, false, false, false) }
 
 // TightenDir is [TightenFile] for a directory, with the entries marked
 // (OI)(CI) so that files made in it later (SQLite creates -wal and -shm
 // lazily, log rotation creates new files) inherit the same owner-only access.
 // The caller decides which directories are the vault's own: it must not be
-// used on a directory shared with other programs.
-func TightenDir(dir string) error { return tighten(dir, true) }
+// used on a directory shared with other programs. Files and folders already
+// in it are not updated.
+func TightenDir(dir string) error { return tighten(dir, true, false, false) }
 
-func tighten(path string, dir bool) error {
+// RepairACL replaces the DACL of path (a file; a directory gets inheritable
+// entries) with exactly the protected owner-only one, dropping every entry
+// that was there, explicit or inherited, even when it names only accounts
+// [TightenFile] would keep. With forSystemService the entries are SYSTEM and
+// BUILTIN\Administrators, whoever runs the command: the layout for a file
+// that a service running as SYSTEM reads and the administrator who made it
+// must still reach (RGT-551). The owner is not changed: a file owned by an
+// account other than you, SYSTEM or Administrators is an error after the ACL
+// is replaced, as for [TightenFile].
+func RepairACL(path string, forSystemService bool) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	return tighten(path, fi.IsDir(), true, forSystemService)
+}
+
+// openForACL opens path for reading and changing its DACL, without following
+// a reparse point and without asking for data access, so that it also works
+// on a file that another process has open. A reparse point is refused: the
+// ACL is then set on the handle that was checked, not on whatever a path
+// lookup would find later.
+func openForACL(path string) (windows.Handle, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	h, err := windows.CreateFile(name, windows.READ_CONTROL|windows.WRITE_DAC,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return 0, fmt.Errorf("restricting the ACL of %s: %w (if it is owned by another account, an elevated prompt can take ownership: takeown /a /f \"%s\")", path, err, path)
+		}
+		return 0, fmt.Errorf("restricting the ACL of %s: %w", path, err)
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return 0, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return 0, insecure("%s is a reparse point (symlink or junction): refusing to change the ACL of what it points to", path)
+	}
+	return h, nil
+}
+
+func tighten(path string, dir, force, forSystemService bool) error {
 	me, err := currentUserSID()
 	if err != nil {
 		return fmt.Errorf("current user SID: %w", err)
@@ -49,11 +101,20 @@ func tighten(path string, dir bool) error {
 	if err != nil {
 		return err
 	}
-	trusted, owner, err := daclIsTrusted(path, dir, me, system, admins)
-	if err == nil && trusted {
+	h, err := openForACL(path)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	layoutMe := me
+	if forSystemService {
+		layoutMe = system // the layout of a file that SYSTEM reads: SYSTEM and Administrators
+	}
+	trusted, owner, err := daclIsTrusted(h, dir, layoutMe, system, admins)
+	if err == nil && trusted && !force {
 		return nil
 	}
-	sd, err := windows.SecurityDescriptorFromString(desiredSDDL(me, system, admins, dir))
+	sd, err := windows.SecurityDescriptorFromString(desiredSDDL(layoutMe, system, admins, dir))
 	if err != nil {
 		return fmt.Errorf("build DACL: %w", err)
 	}
@@ -61,12 +122,15 @@ func tighten(path string, dir bool) error {
 	if err != nil {
 		return fmt.Errorf("build DACL: %w", err)
 	}
-	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+	err = windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+	runtime.KeepAlive(sd)
+	if err != nil {
 		return fmt.Errorf("restricting the ACL of %s: %w", path, err)
 	}
 	if owner != nil && !sidIn(owner, []*windows.SID{me, system, admins}) {
-		return fmt.Errorf("%s is owned by %s, not by you, SYSTEM or Administrators: take ownership (takeown /f \"%s\")", path, owner, path)
+		return fmt.Errorf("%s is owned by %s, not by you, SYSTEM or Administrators; its owner can always change the ACL back. "+
+			"From an elevated prompt take ownership (takeown /a /f \"%s\", which makes Administrators the owner; without /a it is you, which a service running as SYSTEM does not accept) and run this again", path, accountName(owner), path)
 	}
 	return nil
 }
@@ -85,10 +149,10 @@ func desiredSDDL(me, system, admins *windows.SID, dir bool) string {
 	return sddl + "(A;" + flags + ";FA;;;" + me.String() + ")"
 }
 
-// daclIsTrusted reads path's security descriptor and applies [aclTrusted].
+// daclIsTrusted reads the security descriptor of the open handle and applies [aclTrusted].
 // It also returns the owner, for the caller's error message.
-func daclIsTrusted(path string, dir bool, me, system, admins *windows.SID) (bool, *windows.SID, error) {
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+func daclIsTrusted(h windows.Handle, dir bool, me, system, admins *windows.SID) (bool, *windows.SID, error) {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return false, nil, err

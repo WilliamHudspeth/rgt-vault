@@ -50,6 +50,11 @@ func TestFreezeDirACLWindows(t *testing.T) {
 		"users delete child":       "(A;;0x40;;;BU)",
 		"users change permissions": "(A;;0x40000;;;BU)",
 		"guest full":               "(A;OICI;FA;;;LG)",
+		// the freeze file made in the folder inherits these (review MED-2)
+		"inherit-only modify for users": "(A;OIIO;0x1301bf;;;BU)",
+		"inherit-only delete":           "(A;OIIO;0x10000;;;AU)",
+		// a conditional allow grants like an allow (review LOW-1)
+		"conditional allow for everyone": "(XA;OICI;FA;;;WD;(Member_of {SID(WD)}))",
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := privateDir(t)
@@ -75,7 +80,7 @@ func TestFreezeDirACLWindows(t *testing.T) {
 	}
 }
 
-// Read access, an inherit-only entry for children, deny entries and
+// Read access, an inherit-only entry for subfolders only, deny entries and
 // CREATOR OWNER do not make a directory writable.
 func TestFreezeDirACLWindowsReadersAccepted(t *testing.T) {
 	me := "(A;OICI;FA;;;" + meSID(t) + ")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
@@ -83,7 +88,7 @@ func TestFreezeDirACLWindowsReadersAccepted(t *testing.T) {
 		"owner, SYSTEM, Administrators": "",
 		"users read and execute":        "(A;OICI;FRFX;;;BU)",
 		"everyone read":                 "(A;OICI;FR;;;WD)",
-		"inherit-only modify for users": "(A;OICIIO;0x1301bf;;;BU)",
+		"inherit-only for subfolders":   "(A;CIIO;0x1301bf;;;BU)",
 		"creator owner (inherit-only)":  "(A;OICIIO;FA;;;CO)",
 		"users may create subfolders":   "(A;;0x4;;;BU)",
 	} {
@@ -108,5 +113,35 @@ func TestFreezeDirACLWindowsOwnerOnlyAccepted(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// RGT-553 review MED-2: a drive root is refused as the freeze folder (stock
+// C:\ gives Authenticated Users Modify on what is made in it), and so is an
+// existing freeze file whose own ACL lets another account delete it.
+func TestFreezeDriveRootAndExistingFileWindows(t *testing.T) {
+	root := os.Getenv("SystemDrive") + `\`
+	_, problems, err := resolveFreezeFile(filepath.Join(root, "rgt-freeze-test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(problems, ";"), "drive root") {
+		t.Errorf("a drive root was accepted as the freeze folder: %v", problems)
+	}
+
+	dir := privateDir(t)
+	setDirDACL(t, dir, "D:P(A;OICI;FA;;;"+meSID(t)+")(A;OICI;FA;;;SY)")
+	file := filepath.Join(dir, "frozen")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setDirDACL(t, file, "D:P(A;;FA;;;"+meSID(t)+")(A;;FA;;;SY)")
+	if _, problems, err := resolveFreezeFile(file); err != nil || len(problems) != 0 {
+		t.Fatalf("owner-only freeze file: %v %v", problems, err)
+	}
+	setDirDACL(t, file, "D:P(A;;FA;;;"+meSID(t)+")(A;;FA;;;SY)(A;;0x10000;;;BU)")
+	_, problems, err = resolveFreezeFile(file)
+	if err != nil || !strings.Contains(strings.Join(problems, ";"), "freeze file") {
+		t.Errorf("a freeze file that Users may delete was accepted: %v %v", problems, err)
 	}
 }

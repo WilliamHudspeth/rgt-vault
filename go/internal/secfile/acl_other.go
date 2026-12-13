@@ -39,3 +39,16 @@ func CreateEmpty(path string) error {
 	}
 	return f.Close()
 }
+
+// RepairACL sets mode 0600 on a file (0700 on a directory). The service flag
+// only matters on Windows.
+func RepairACL(path string, _ bool) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() {
+		return TightenDir(path)
+	}
+	return TightenFile(path)
+}

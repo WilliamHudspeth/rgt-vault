@@ -505,7 +505,9 @@ rgt-vault status                                       # with an operator token:
   refuses to start (`--allow-writable-freeze-dir` overrides with a warning). On Windows the directory and every
   ancestor must be owned by you, SYSTEM, Administrators or TrustedInstaller and must not be a reparse point, and
   the directory's ACL must not let any other account add files, delete files, delete or rename it, or change its
-  ACL (an account that only reads, such as `Users:(RX)`, is fine).
+  ACL (an account that only reads, such as `Users:(RX)`, is fine). An inherit-only entry that the freeze file made later
+  would inherit (for example `Users:(OI)(IO)(M)`) and a drive root are refused, and so is an existing freeze file whose own ACL
+  lets another account delete it.
 - The offline commands (`get --offline`, `export`, `import`, `honeytoken`) ignore the freeze: they need the master
   secret and no server. In a gateway cutover the Python backend is not frozen.
 - `GET /healthz` shows the freeze file's path to every audit-scope token.

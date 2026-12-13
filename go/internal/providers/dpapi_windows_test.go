@@ -116,3 +116,51 @@ func TestDPAPIRealRefusesLooseBlobACL(t *testing.T) {
 		}
 	}
 }
+
+// The platform provider passes RGT_VAULT_INSECURE_KEY_ACL=1 on to the blob
+// read, and without it refuses a loose blob (review LOW-3, mutant W7).
+func TestPlatformProviderInsecureACLEscape(t *testing.T) {
+	secret := seq32()
+	path := filepath.Join(t.TempDir(), "sealed.bin")
+	if err := SealDPAPI(secret, path, nil); err != nil {
+		t.Fatal(err)
+	}
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + u.User.Sid.String() + ")(A;;FA;;;SY)(A;;FR;;;BU)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, _ := sd.DACL()
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(escape string) func(string) (string, bool) {
+		return func(k string) (string, bool) {
+			switch k {
+			case EnvDPAPIBlob:
+				return path, true
+			case EnvInsecureKeyACL:
+				return escape, escape != ""
+			}
+			return "", false
+		}
+	}
+	p, err := platformProviderFor("windows", lookup(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.GetMasterSecret(); !errors.Is(err, secfile.ErrInsecure) {
+		t.Fatalf("without the escape: %v", err)
+	}
+	p, err = platformProviderFor("windows", lookup("1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := p.GetMasterSecret(); err != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("with the escape: %x %v", got, err)
+	}
+}

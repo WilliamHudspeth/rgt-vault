@@ -275,7 +275,9 @@ ACL for the creating user and SYSTEM, nothing inherited. At start `serve` repair
 operator token; `vault.db`, its `-wal` and `-shm` files and the log file get the same protected ACL whenever they
 are opened (RGT-550); nothing repairs the harness key or the TOTP secret later. The DPAPI provider reads
 `sealed.bin` through `secfile` (RGT-551) and **refuses a blob whose ACL names any other account**, which can
-refuse an existing install (see [windows-service.md](windows-service.md#what-serve-does-with-the-files);
+refuse an existing install, including one made with the guide's earlier steps (a blob sealed from an elevated prompt
+names its sealer, which the `SYSTEM` task refuses): repair it with `rgt-vault provider repair-acl --system-service FILE`
+(see [windows-service.md](windows-service.md#what-serve-does-with-the-files);
 `RGT_VAULT_INSECURE_KEY_ACL=1` accepts it for diagnosis). The `secfile` reader
 (key files) refuses a file whose ACL names anyone other than the current user, SYSTEM or Administrators. The
 Windows tests that assert this ran on windows-latest in CI and on the lab VM on 2026-11-30.

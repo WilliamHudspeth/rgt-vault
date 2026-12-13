@@ -121,7 +121,10 @@ func isTrusted(sid *windows.SID, trusted []*windows.SID) bool {
 	return false
 }
 
-const aclFix = "restrict it to you and SYSTEM: icacls \"%s\" /inheritance:r /grant:r \"%%USERNAME%%:F\" /grant:r SYSTEM:F"
+// aclFix is the repair named in a refusal. icacls cannot do it in one step:
+// `/inheritance:r /grant:r` removes only the INHERITED entries and keeps an
+// explicit one for another account, so the command that does it is ours.
+const aclFix = "replace its ACL with the owner-only one: rgt-vault provider repair-acl \"%s\" (add --system-service if a service running as SYSTEM reads it)"
 
 // checkSecurity applies the owner and DACL rules to sd.
 func checkSecurity(path string, sd *windows.SECURITY_DESCRIPTOR) error {
@@ -134,7 +137,7 @@ func checkSecurity(path string, sd *windows.SECURITY_DESCRIPTOR) error {
 		return insecure("%s: cannot read its owner", path)
 	}
 	if !isTrusted(owner, trusted) {
-		return insecure("%s is owned by %s, not by you, SYSTEM or Administrators: take ownership (takeown /f \"%s\")",
+		return insecure("%s is owned by %s, not by you, SYSTEM or Administrators: take ownership (takeown /a /f \"%s\")",
 			path, owner.String(), path)
 	}
 	dacl, _, err := sd.DACL()

@@ -3,7 +3,10 @@
 package secfile
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -28,6 +31,10 @@ const (
 	// creating files or folders inside it (C:\ProgramData lets Users do so)
 	// does not matter
 	ancestorWriteMask = rightDeleteChild | rightDelete | rightWriteDAC | rightWriteOwner | rightGenericAll
+	// who can delete the freeze file, or take it over: what an entry that
+	// files in the directory inherit (object-inherit, also when it is
+	// inherit-only) gives on the file made later
+	fileRemoveMask = rightDelete | rightWriteDAC | rightWriteOwner | rightGenericAll
 )
 
 // CheckProtectedDir checks that dir (a freeze-file directory, say) cannot be
@@ -40,11 +47,15 @@ const (
 //   - no allow entry that applies to the directory, for any other account,
 //     may grant (dir) adding files, deleting the files in it, deleting it,
 //     changing its ACL or owner, or (ancestors) deleting, renaming it,
-//     changing its ACL or owner. An entry that only applies to children made
-//     later (inherit-only) is skipped: the children carry their own ACLs.
+//     changing its ACL or owner;
+//   - for dir itself, no allow entry that files made in it inherit
+//     (object-inherit, also inherit-only) may let another account delete a
+//     file, change its ACL or owner: the freeze file made later carries it;
+//   - conditional allow entries count as allow entries (the condition is not
+//     evaluated).
 //
-// The ACL of the freeze file itself is not looked at (it may not exist yet).
-// Deny entries are ignored: they cannot be relied on.
+// Deny entries are ignored: they cannot be relied on. The freeze file itself
+// is checked by [CheckProtectedFile].
 func CheckProtectedDir(dir string) error {
 	if err := CheckDir(dir); err != nil {
 		return err
@@ -61,8 +72,8 @@ func CheckProtectedDir(dir string) error {
 	if err != nil {
 		return insecure("directory %s: %v", resolved, err)
 	}
-	for d, mask := resolved, uint32(dirWriteMask); ; mask = ancestorWriteMask {
-		if err := checkDirACL(d, mask, d == resolved, trusted); err != nil {
+	for d, mask, fileMask := resolved, uint32(dirWriteMask), uint32(fileRemoveMask); ; mask, fileMask = ancestorWriteMask, 0 {
+		if err := checkDirACL(d, mask, fileMask, d == resolved, trusted); err != nil {
 			return err
 		}
 		parent := filepath.Dir(d)
@@ -93,66 +104,116 @@ func protectedDirTrusted() ([]*windows.SID, error) {
 	return trusted, nil
 }
 
-func checkDirACL(dir string, mask uint32, leaf bool, trusted []*windows.SID) error {
+func checkDirACL(dir string, mask, fileMask uint32, leaf bool, trusted []*windows.SID) error {
 	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return insecure("directory %s: cannot read its ACL (%v)", dir, err)
 	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		owner = nil
+	}
+	dacl, _, err := sd.DACL()
+	return evalDirACL("directory", dir, owner, dacl != nil, err, sd.String(), mask, fileMask, leaf, trusted)
+}
+
+// evalDirACL applies the owner and DACL rules to what checkDirACL read.
+func evalDirACL(kind, dir string, owner *windows.SID, hasDACL bool, daclErr error, sddl string, mask, fileMask uint32, leaf bool, trusted []*windows.SID) error {
 	fix := ""
 	if leaf {
 		fix = fmt.Sprintf(": restrict it, for example icacls \"%s\" /inheritance:r /grant:r \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\"", dir)
 	}
-	owner, _, err := sd.Owner()
-	if err != nil || owner == nil {
-		return insecure("directory %s: cannot read its owner", dir)
+	if owner == nil {
+		return insecure("%s %s: cannot read its owner", kind, dir)
 	}
 	if !isTrusted(owner, trusted) {
-		return insecure("directory %s is owned by %s, who can always change its ACL and so delete the freeze file%s", dir, accountName(owner), fix)
+		return insecure("%s %s is owned by %s, who can always change its ACL and so delete the freeze file%s", kind, dir, accountName(owner), fix)
 	}
-	dacl, _, err := sd.DACL()
+	if daclErr != nil {
+		return insecure("%s %s has no readable DACL%s", kind, dir, fix)
+	}
+	if !hasDACL {
+		return insecure("%s %s has a NULL DACL (everyone has full access)%s", kind, dir, fix)
+	}
+	aces, err := daclACEs(sddl)
 	if err != nil {
-		return insecure("directory %s has no readable DACL%s", dir, fix)
-	}
-	if dacl == nil {
-		return insecure("directory %s has a NULL DACL (everyone has full access)%s", dir, fix)
-	}
-	aces, err := daclACEs(sd.String())
-	if err != nil {
-		return insecure("directory %s: cannot parse its DACL (%v)", dir, err)
+		return insecure("%s %s: cannot parse its DACL (%v)", kind, dir, err)
 	}
 	for _, ace := range aces {
-		who, err := writerACE(ace, mask, trusted)
+		who, err := writerACE(ace, mask, fileMask, trusted)
 		if err != nil {
-			return insecure("directory %s: %v", dir, err)
+			return insecure("%s %s: %v", kind, dir, err)
 		}
 		if who != "" {
-			return insecure("directory %s lets %s write to it (delete files, add files, or change its ACL)%s", dir, who, fix)
+			return insecure("%s %s lets %s write to it (delete files, add files, or change its ACL)%s", kind, dir, who, fix)
 		}
 	}
 	return nil
 }
 
-// writerACE returns the account an ACE gives write access that matters under
-// mask to, or "" if the ACE grants none (a deny entry, an inherit-only entry
-// that does not apply to the directory or its files, a trusted account, or
-// rights outside mask).
-func writerACE(ace string, mask uint32, trusted []*windows.SID) (string, error) {
+// CheckProtectedFile checks an existing freeze file (RGT-553): its owner must
+// be you, SYSTEM, Administrators or TrustedInstaller, and no allow entry may
+// let another account delete it or change its ACL or owner. A missing file
+// is fine.
+func CheckProtectedFile(path string) error {
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return insecure("%s: %v", path, err)
+	}
+	trusted, err := protectedDirTrusted()
+	if err != nil {
+		return insecure("%s: %v", path, err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return insecure("%s: cannot read its ACL (%v)", path, err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		owner = nil
+	}
+	dacl, _, err := sd.DACL()
+	return evalDirACL("freeze file", path, owner, dacl != nil, err, sd.String(), fileRemoveMask, 0, false, trusted)
+}
+
+// writerACE returns the account an ACE gives access that matters to, or ""
+// if the ACE grants none. mask is what matters for the directory itself and
+// fileMask what matters for the files made in it (0: ignore them). Deny and
+// audit entries are skipped; allow entries, conditional ones included, and
+// any type this code does not know are examined (an unknown type is an
+// error). An inherit-only entry does not apply to the directory itself
+// but, when files inherit it (OI), it applies to the files.
+func writerACE(ace string, mask, fileMask uint32, trusted []*windows.SID) (string, error) {
 	f := strings.Split(ace, ";")
 	if len(f) < 6 {
 		return "", fmt.Errorf("unparseable ACE %q", ace)
 	}
-	if f[0] != "A" {
-		return "", nil // deny, audit, alarm entries
+	switch f[0] {
+	case "A", "XA", "ZA", "OA":
+	case "D", "OD", "XD", "AU", "AL", "OU", "OL", "ML", "SP", "XU", "RA", "TL", "SI", "PA", "PS":
+		return "", nil // deny, audit, alarm, label, policy entries
+	default:
+		return "", fmt.Errorf("unsupported ACE type %q in %q", f[0], ace)
 	}
-	if strings.Contains(f[1], "IO") {
+	var applies uint32
+	if !strings.Contains(f[1], "IO") {
+		applies |= mask
+	}
+	if strings.Contains(f[1], "OI") {
+		applies |= fileMask
+	}
+	if applies == 0 {
 		return "", nil
 	}
 	rights, err := sddlRights(f[2])
 	if err != nil {
 		return "", fmt.Errorf("ACE %q: %v", ace, err)
 	}
-	if rights&mask == 0 {
+	if rights&applies == 0 {
 		return "", nil
 	}
 	sid, err := windows.StringToSid(f[5])

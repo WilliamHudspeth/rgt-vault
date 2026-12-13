@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -218,4 +219,134 @@ func TestCreateEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
+}
+
+// RGT-551 review HIGH-1: when the process runs as SYSTEM (the scheduled
+// task) the account that sealed the blob is "another account" and is
+// refused; SYSTEM and Administrators are fine.
+func TestTrustSetWhenRunningAsSystem(t *testing.T) {
+	system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := currentUserSID
+	currentUserSID = func() (*windows.SID, error) { return system.Copy() }
+	defer func() { currentUserSID = old }()
+	trusted, err := trustedSIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tester := "A;;FA;;;S-1-5-21-1-2-3-1001"
+	if err := checkACE(tester, trusted); err == nil {
+		t.Error("an ACE for the sealing user was accepted under SYSTEM")
+	}
+	for _, ok := range []string{"A;;FA;;;SY", "A;;FA;;;BA"} {
+		if err := checkACE(ok, trusted); err != nil {
+			t.Errorf("%s refused: %v", ok, err)
+		}
+	}
+	// And the layout the repair writes under SYSTEM is exactly that.
+	admins, _ := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if got, want := desiredSDDL(system, system, admins, false), "D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)"; got != want {
+		t.Errorf("%s, want %s", got, want)
+	}
+}
+
+func aclSIDs(t *testing.T, path string) []string {
+	t.Helper()
+	aces, ok := sddlACEs(dacl(t, path))
+	if !ok {
+		t.Fatal("cannot parse the DACL of " + path)
+	}
+	var out []string
+	for _, a := range aces {
+		f := strings.Split(a, ";")
+		sid, err := windows.StringToSid(f[5])
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, sid.String())
+	}
+	return out
+}
+
+// RGT-551 review MED-1: `icacls /inheritance:r` leaves the explicit entry
+// for the sealing user; RepairACL replaces the whole DACL.
+func TestRepairACLDropsExplicitEntries(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "sealed.bin")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	me := meSID(t)
+	// the state after seal (tester + SYSTEM, protected) plus a hand-added Users entry
+	setDACL(t, p, "D:P(A;;FA;;;"+me+")(A;;FA;;;SY)(A;;FR;;;BU)")
+	if err := RepairACL(p, false); err != nil {
+		t.Fatal(err)
+	}
+	winacltest.AssertOwnerOnly(t, p)
+
+	// ...for a SYSTEM service: SYSTEM and Administrators, and NOT the user.
+	setDACL(t, p, "D:P(A;;FA;;;"+me+")(A;;FA;;;SY)")
+	if err := RepairACL(p, true); err != nil {
+		t.Fatal(err)
+	}
+	got := aclSIDs(t, p)
+	if len(got) != 2 || got[0] != "S-1-5-18" || got[1] != "S-1-5-32-544" {
+		t.Fatalf("SYSTEM-service layout: %v", got)
+	}
+	// the repaired file reads for a SYSTEM reader (trust set under SYSTEM)
+	system, _ := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	old := currentUserSID
+	currentUserSID = func() (*windows.SID, error) { return system.Copy() }
+	defer func() { currentUserSID = old }()
+	trusted, _ := trustedSIDs()
+	aces, _ := sddlACEs(dacl(t, p))
+	for _, a := range aces {
+		if err := checkACE(a, trusted); err != nil {
+			t.Errorf("SYSTEM refuses %s: %v", a, err)
+		}
+	}
+}
+
+func TestRepairACLOnDirectory(t *testing.T) {
+	d := filepath.Join(t.TempDir(), "d")
+	if err := os.Mkdir(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	winacltest.Loosen(t, d)
+	if err := RepairACL(d, false); err != nil {
+		t.Fatal(err)
+	}
+	winacltest.AssertOwnerOnlyDir(t, d)
+}
+
+// The ACL is set on the handle that was checked: a symlink or junction is
+// refused instead of its target being re-ACLed (review hardening note).
+func TestTightenRefusesReparsePoint(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	winacltest.Loosen(t, target)
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("cannot create a symlink here: %v", err)
+	}
+	for _, fn := range []func() error{
+		func() error { return TightenFile(link) },
+		func() error { return RepairACL(link, false) },
+	} {
+		if err := fn(); err == nil || !errors.Is(err, ErrInsecure) {
+			t.Errorf("a symlink was followed: %v", err)
+		}
+	}
+	// the target keeps its loose ACL: nothing was changed through the link
+	found := false
+	for _, sid := range aclSIDs(t, target) {
+		found = found || sid == "S-1-1-0" // Everyone is still there
+	}
+	if !found {
+		t.Errorf("the target's ACL was rewritten through the link: %v", aclSIDs(t, target))
+	}
 }
