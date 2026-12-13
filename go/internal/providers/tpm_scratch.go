@@ -153,6 +153,11 @@ func createScratchIn(parent, prefix string) (*tpmScratch, error) {
 			a, e1 := lock.Stat()
 			b, e2 := os.Stat(lockPath)
 			if e1 == nil && e2 == nil && os.SameFile(a, b) {
+				if !scratchLocksSupported {
+					// Nothing to hold, and Windows cannot delete an open file.
+					_ = lock.Close()
+					lock = nil
+				}
 				return &tpmScratch{Dir: dir, lock: lock}, nil
 			}
 		}
