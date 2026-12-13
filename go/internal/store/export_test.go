@@ -408,16 +408,21 @@ func TestOpenErrors(t *testing.T) {
 	if p, err := DefaultDBPath(); err != nil || !strings.HasSuffix(p, filepath.Join(".secure-vault", "vault.db")) {
 		t.Errorf("DefaultDBPath = %q %v", p, err)
 	}
-	// A failing migration (table already exists in an unexpected shape)
-	// surfaces as an error.
+	// A failing migration (a table it needs is gone) surfaces as an error
+	// naming the file, and is rolled back. (A column that already exists is no
+	// longer a failure: RGT-563 repairs that; see migrate_test.go.)
 	weird := filepath.Join(t.TempDir(), "weird.db")
 	s := openT(t, weird)
 	if _, err := s.db.Exec("DELETE FROM schema_migrations WHERE version = 3"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.db.Exec("DROP TABLE secrets"); err != nil {
+		t.Fatal(err)
+	}
 	_ = s.Close()
-	if _, err := Open(ctx, weird); err == nil || !strings.Contains(err.Error(), "0003_metadata.sql") {
-		t.Errorf("re-applying 0003 should fail (duplicate column), got %v", err)
+	if _, err := Open(ctx, weird); err == nil || !strings.Contains(err.Error(), "0003_metadata.sql") ||
+		!strings.Contains(err.Error(), "rolled back") {
+		t.Errorf("0003 without a secrets table should fail and say it rolled back, got %v", err)
 	}
 }
 

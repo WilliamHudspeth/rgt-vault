@@ -13,6 +13,7 @@ Welcome to the RGT Vault documentation. This hub points to the resources for und
 * **Concepts**
   * [Capabilities](concepts/capabilities.md)
   * [Security Model](concepts/security-model.md)
+  * [Schema migrations and recovery](concepts/schema-migrations.md)
   * [Trust Boundary](concepts/trust-boundary.md)
   * [Threat Model](security/threat-model.md)
 
