@@ -119,10 +119,12 @@ func writeTimingTable(t *testing.T, rows []timingRow) {
 		fmt.Fprintf(&b, "| %s | %s | %d | %.1f%%%s | %s | %s |\n", r.route, r.ns, r.pairs, 100*r.acc, retry, r.decoy, r.plain)
 	}
 	t.Log("\n" + b.String())
-	if path := os.Getenv("GITHUB_STEP_SUMMARY"); path != "" {
-		if f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644); err == nil {
-			_, _ = f.WriteString(b.String() + "\n")
-			_ = f.Close()
+	for _, env := range []string{"GITHUB_STEP_SUMMARY", "RGT_TIMING_REPORT"} {
+		if path := os.Getenv(env); path != "" {
+			if f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644); err == nil {
+				_, _ = f.WriteString(b.String() + "\n")
+				_ = f.Close()
+			}
 		}
 	}
 }
