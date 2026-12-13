@@ -152,7 +152,7 @@ func sealMacOS(ctx context.Context, run Runner, secret []byte, service, account 
 	// the dialog is gone (RGT-507, reproduced on a hosted macos-latest runner).
 	line := fmt.Sprintf("%s -s %s -a %s -w %s", cmd,
 		shellQuote(service), shellQuote(account), shellQuote(string(secret)))
-	for _, k := range keychainArg() {
+	if k := macOSKeychainFile; k != "" {
 		line += " " + shellQuote(k)
 	}
 	line += "\n"
