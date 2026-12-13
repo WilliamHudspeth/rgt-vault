@@ -200,8 +200,10 @@ var defaultSensitiveSubstrings = []string{
 
 // Inline value scrubbers for free-form strings, log messages, map keys, and error text.
 var (
-	// PEM private key blocks (single-line or multi-line).
-	rePEMPrivateKey = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*`)
+	// PEM private key blocks (single-line or multi-line, OpenPGP "PRIVATE KEY BLOCK"
+	// included). A BEGIN without its END (the block was cut before it reached the
+	// logger) is redacted to the end of the string.
+	rePEMPrivateKey = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*`)
 	// Authorization, Cookie, Set-Cookie, and X-Api-Key header lines (entire header value to EOL).
 	reAuthHeader = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization|cookie|set-cookie|x-api-key)\s*:\s*([^\r\n]+)`)
 	// Bearer and Basic auth schemes, including Unicode whitespace (NBSP U+00A0, etc.).

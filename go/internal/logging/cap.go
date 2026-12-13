@@ -99,20 +99,40 @@ func looksRandom43(s string) bool {
 	return upper && lower && digit && shannonEntropyASCII(s, &freq) >= 4.6
 }
 
-// rePEMEnd is a COMPLETE PEM END line. A cut inside it ("-----END RSA") does not
-// count: the Redactor's PEM pattern needs the whole line, so a body followed by
-// half an END line would be logged.
-var rePEMEnd = regexp.MustCompile(`-----END [A-Z0-9 ]*-----`)
+// rePEMBegin finds PEM BEGIN lines in any letter case (the Redactor's PEM pattern
+// is case-insensitive too).
+var rePEMBegin = regexp.MustCompile(`(?i)-----BEGIN `)
 
-// dropUnfinishedPEM moves cut back to the BEGIN line of any PEM block in s[:cut]
-// that has no complete END line before cut, so that no key body is left
-// without the lines the Redactor recognises it by.
+// pemBlockComplete reports whether t, which starts at "-----BEGIN ", holds the
+// COMPLETE END line of the same label ("-----END <label>-----", any case). A cut
+// inside the END line does not count: the Redactor needs the whole line, so a
+// body followed by half an END line would be logged. A BEGIN line that is itself
+// cut has no label and is never complete.
+func pemBlockComplete(t string) bool {
+	rest := t[len("-----BEGIN "):]
+	j := strings.Index(rest, "-----")
+	if j < 0 {
+		return false
+	}
+	end := "-----end " + strings.ToLower(rest[:j]) + "-----"
+	return strings.Contains(strings.ToLower(rest[j:]), end)
+}
+
+// dropUnfinishedPEM moves cut back to the first BEGIN line of any PEM block in
+// s[:cut] that has no complete END line (same label) before cut, so that no key
+// body is left without the lines the Redactor recognises it by.
 func dropUnfinishedPEM(s string, cut int) int {
 	for {
-		i := strings.LastIndex(s[:cut], "-----BEGIN ")
-		if i < 0 || rePEMEnd.MatchString(s[i:cut]) {
+		locs := rePEMBegin.FindAllStringIndex(s[:cut], -1)
+		moved := false
+		for k := len(locs) - 1; k >= 0; k-- {
+			if i := locs[k][0]; !pemBlockComplete(s[i:cut]) {
+				cut, moved = i, true
+				break
+			}
+		}
+		if !moved {
 			return cut
 		}
-		cut = i
 	}
 }

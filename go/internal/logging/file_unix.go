@@ -12,14 +12,17 @@ import (
 
 func openLogFileOS(path string) (*os.File, error) {
 	dir := filepath.Dir(path)
-	// Only a directory this call creates is forced to 0700. A pre-existing
-	// directory (/var/log, a home directory, a shared /tmp) is never chmodded:
-	// its mode is the operator's decision, and a root-run daemon must not be
-	// able to lock a system directory down by pointing the log path into it.
-	_, statErr := os.Lstat(dir)
-	created := errors.Is(statErr, os.ErrNotExist)
+	// A missing directory is created 0700 (MkdirAll's mode: no umask can make it
+	// looser). It is never chmodded afterwards: chmod follows symlinks, and by path
+	// that is exactly the race a root daemon must not run (somebody who can write
+	// the parent plants a symlink and the daemon locks down, or opens up, its
+	// target). A pre-existing directory (/var/log, a home directory) keeps the
+	// operator's mode; checkLogDir below refuses one that is group/world-writable.
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("logging: create log directory: %w", err)
+	}
+	if testHookAfterMkdir != nil {
+		testHookAfterMkdir(dir)
 	}
 	dirInfo, err := os.Lstat(dir)
 	if err != nil {
@@ -31,12 +34,6 @@ func openLogFileOS(path string) (*os.File, error) {
 	if !dirInfo.IsDir() {
 		return nil, errors.New("logging: log parent path is not a directory")
 	}
-	if created && dirInfo.Mode().Perm() != 0o700 {
-		// umask cannot loosen 0700, but be explicit for the final directory.
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return nil, fmt.Errorf("logging: restrict new log directory to 0700: %w", err)
-		}
-	}
 
 	// Nobody else may be able to pre-create, swap or read the file or replace the
 	// directory (checkLogDir; the rules are in its comment). The check is made on
@@ -45,6 +42,8 @@ func openLogFileOS(path string) (*os.File, error) {
 	// and mode rules when asked through the handle; the file is created and opened
 	// relative to that handle. A directory swapped in after the check is refused,
 	// and one swapped in later cannot redirect the open. Re-run on every Reopen.
+	// (A symlink as the log FILE is refused by the Lstat below: os.Root follows
+	// symlinks that stay inside the root, so O_NOFOLLOW is not what stops it.)
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, fmt.Errorf("logging: %w", err)
@@ -113,9 +112,12 @@ func checkFileOwner(info os.FileInfo, path string, euid int) error {
 	return nil
 }
 
-// testHookAfterDirCheck, when set (tests), runs between the directory check and
-// the open: the window an attacker would use to swap the directory.
-var testHookAfterDirCheck func(resolved string)
+// Test hooks: the windows an attacker would use to swap the directory, after
+// the directory was created and between the check and the open.
+var (
+	testHookAfterMkdir    func(dir string)
+	testHookAfterDirCheck func(resolved string)
+)
 
 // checkDirHandle fstat's the opened directory: it must be the checked one (device
 // and inode) and still be owned by euid or root and not group/world-writable.

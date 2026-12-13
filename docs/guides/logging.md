@@ -56,8 +56,9 @@ With `--log-file`:
   in `adm`, `plugdev`, `docker`, and on macOS `staff`). Its members can rename `/var/log/rgt-vault` away or put
   another directory in its place: logging then stops at the next reopen (the stranger's directory is refused), but
   they cannot read the log, which stays 0600 in a 0750 directory owned by the daemon. If that matters, point
-  `--log-file` into a directory below one only root can write, or ship logs off-host. On macOS and the BSDs ACLs are
-  not checked.
+  `--log-file` into a directory below one only root can write, or ship logs off-host. On macOS, the BSDs and NFSv4 file systems ACLs
+  are **not checked at all** (their ACLs do not show in the mode bits and the check reads the Linux xattr only), so
+  there keep the log directory out of any shared parent.
 - A refused directory gets an error naming it: for the log directory itself, `chmod go-w DIR` (or `chown` it to the
   daemon user, or let systemd make it with `LogsDirectory=`); a refused parent is never "fixed" by changing a system
   directory. Your own `~/logs` with a umask of 002 (mode 0775) is refused: `chmod 750 ~/logs`.

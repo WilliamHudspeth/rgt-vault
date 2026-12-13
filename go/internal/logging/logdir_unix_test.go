@@ -317,3 +317,52 @@ func TestRenameRaceNeverOpensInAnUncheckedDirectory(t *testing.T) {
 		t.Errorf("%d of %d opens succeeded across a swap", opened, swaps)
 	}
 }
+
+// A root daemon must never chmod through a symlink an attacker planted while the
+// log directory was being created (RGT-512 review): there is no chmod by path
+// any more. The swap happens right after MkdirAll; the target keeps its mode.
+func TestNoChmodThroughASymlinkPlantedAfterMkdir(t *testing.T) {
+	base := safeTempDir(t)
+	victim := filepath.Join(base, "victim")
+	if err := os.Mkdir(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(victim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "newlogs") // does not exist: created by the open
+	testHookAfterMkdir = func(d string) {
+		_ = os.Remove(d)
+		_ = os.Symlink(victim, d)
+	}
+	defer func() { testHookAfterMkdir = nil }()
+	if fw, err := OpenFileWriter(filepath.Join(dir, "rgt.log")); err == nil {
+		fw.Close()
+		t.Fatal("opened a log file through a planted symlink")
+	}
+	fi, err := os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Errorf("the symlink target was chmodded to %04o", fi.Mode().Perm())
+	}
+}
+
+// A missing log directory is created 0700 whatever the umask.
+func TestNewLogDirectoryIsCreated0700(t *testing.T) {
+	old := syscall.Umask(0)
+	defer syscall.Umask(old)
+	base := safeTempDir(t)
+	dir := filepath.Join(base, "a", "b")
+	fw, err := OpenFileWriter(filepath.Join(dir, "rgt.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fw.Close()
+	for _, d := range []string{dir, filepath.Dir(dir)} {
+		if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Errorf("%s: %v %v, want 0700", d, fi.Mode().Perm(), err)
+		}
+	}
+}

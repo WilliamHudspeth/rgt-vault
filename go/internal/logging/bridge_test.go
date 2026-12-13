@@ -371,3 +371,53 @@ func TestEmbeddedPaddedTokensAreRemoved(t *testing.T) {
 		t.Errorf("secret name redacted: %q", got)
 	}
 }
+
+// PEM keys in every spelling the Redactor knows, cut anywhere: BEGIN in any case,
+// an OpenPGP "PRIVATE KEY BLOCK", an END that never arrives, an END of another
+// label. Truncate and safeTruncationPrefix must themselves leave no body line
+// behind unless the END line of the SAME label made it into the kept part (the
+// Redactor, which also covers these, is the second line of defence), and what
+// the Redactor sees must not show the body (review: MED-2 follow-ups).
+func TestPEMVariantsLeaveNoBodyAtAnyCut(t *testing.T) {
+	line := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+	mk := func(begin, end string) string {
+		return "x " + begin + "\n" + line + "\n" + line[:20] + "\n" + end + " y"
+	}
+	cases := []struct{ name, in, endLine string }{
+		{"rsa", mk("-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"), "-----end rsa private key-----"},
+		{"lower case", mk("-----begin private key-----", "-----end private key-----"), "-----end private key-----"},
+		{"mixed case", mk("-----Begin Private Key-----", "-----eNd PrIvAtE kEy-----"), "-----end private key-----"},
+		{"pgp", mk("-----BEGIN PGP PRIVATE KEY BLOCK-----", "-----END PGP PRIVATE KEY BLOCK-----"), "-----end pgp private key block-----"},
+		{"encrypted", mk("-----BEGIN ENCRYPTED PRIVATE KEY-----", "-----END ENCRYPTED PRIVATE KEY-----"), "-----end encrypted private key-----"},
+		{"no END", "x -----BEGIN PRIVATE KEY-----\n" + line + "\n" + line, ""},
+		{"mismatched END", mk("-----BEGIN PRIVATE KEY-----", "-----END CERTIFICATE-----"), ""},
+	}
+	leaks := func(got, endLine string) bool {
+		return strings.Contains(got, "MIIEvQ") && (endLine == "" || !strings.Contains(strings.ToLower(got), endLine))
+	}
+	for _, c := range cases {
+		got := scrubInlineCredentials(c.in)
+		if strings.Contains(got, "MIIEvQ") {
+			t.Errorf("%s: the Redactor leaves the body: %q", c.name, got)
+		}
+		if c.endLine != "" && !strings.HasSuffix(got, " y") {
+			t.Errorf("%s: a complete key must be redacted on its own, text after it kept: %q", c.name, got)
+		}
+		for max := 1; max < len(c.in); max++ {
+			if got := Truncate(c.in, max); leaks(got, c.endLine) {
+				t.Fatalf("%s: Truncate(max=%d) leaves a body without its END line: %q", c.name, max, got)
+			}
+			if got := Scrub(Truncate(c.in, max)); strings.Contains(got, "MIIEvQ") {
+				t.Fatalf("%s: Scrub(Truncate(max=%d)) leaves the body: %q", c.name, max, got)
+			}
+			if got := safeTruncationPrefix(c.in, max); leaks(got, c.endLine) {
+				t.Fatalf("%s: safeTruncationPrefix(limit=%d) leaves a body without its END line: %q", c.name, max, got)
+			}
+		}
+	}
+	// A complete key followed by text: the text is kept.
+	full := cases[0].in
+	if got := Scrub(Truncate(full, len(full)+10)); strings.Contains(got, "MIIEvQ") || !strings.HasSuffix(got, " y") {
+		t.Errorf("complete key: %q", got)
+	}
+}
