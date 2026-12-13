@@ -167,6 +167,7 @@ func TestKeyringRaceOpenDuringRotationKeepsPrev(t *testing.T) {
 // the lock) and changes nothing; the rotation then completes and the vault
 // opens with the new secret.
 func TestKeyringRaceRestoreDuringRotationFailsFast(t *testing.T) {
+	t.Cleanup(vault.SetRecoverBudgets(300*time.Millisecond, 300*time.Millisecond))
 	providers.SetKeyringLockTimeouts(t, 300*time.Millisecond, 100*time.Millisecond)
 	e := newKREnv(t)
 	d, id := e.newVault("v", "value")
@@ -203,6 +204,7 @@ func TestKeyringRaceRestoreDuringRotationFailsFast(t *testing.T) {
 // rotation has finished, the current secret opens the vault, nothing is
 // restored.
 func TestKeyringRaceRestoreRechecksUnderLock(t *testing.T) {
+	t.Cleanup(vault.SetRecoverBudgets(300*time.Millisecond, 300*time.Millisecond))
 	providers.SetKeyringLockTimeouts(t, 20*time.Second, 100*time.Millisecond)
 	e := newKREnv(t)
 	d, id := e.newVault("v", "value")

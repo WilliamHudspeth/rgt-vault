@@ -153,15 +153,16 @@ type Vault struct {
 	dekMaxBytes       int64
 
 	// Test seams for the rotation atomicity tests. nil in production.
-	testRewriteRow         func(n int) error // called before each row is rewritten
-	testBeforeSwap         func() error      // called after commit, before the rename
-	testAfterCommit        func()
-	testMasterPreCommit    func() error // RotateMaster: after the provider switched, before the commit
-	testAfterNewWritten    func() error // RotateMaster: keychain.json.new written, provider not yet switched
-	testAfterRename        func()       // after installPending renamed .new over keychain.json
-	testAfterDiscard       func()       // after a rotation removed a leftover .new
-	testBeforeDEKTx        func()       // RotateDEK: before its transaction begins
-	testBeforeOwnNewRemove func()       // RotateMaster's abort: just before it removes its own .new
+	testRewriteRow          func(n int) error // called before each row is rewritten
+	testBeforeSwap          func() error      // called after commit, before the rename
+	testAfterCommit         func()
+	testMasterPreCommit     func() error // RotateMaster: after the provider switched, before the commit
+	testAfterNewWritten     func() error // RotateMaster: keychain.json.new written, provider not yet switched
+	testAfterRename         func()       // after installPending renamed .new over keychain.json
+	testAfterDiscard        func()       // after a rotation removed a leftover .new
+	testBeforeDEKTx         func()       // RotateDEK: before its transaction begins
+	testBeforeOwnNewRemove  func()       // RotateMaster's abort: just before it removes its own .new
+	testBetweenEpochAndLoad func()       // reloadKeys: after it read the epoch, before it loads keychain.json
 }
 
 // testRecoverBeforeInstall runs in recoverRotation just before the rename of
@@ -357,11 +358,7 @@ func (v *Vault) load(ctx context.Context) error {
 		}
 	}
 	if !fresh {
-		dek, err = km.Load(master, v.vaultID, v.keyEpoch)
-		if err != nil && (errors.Is(err, keychain.ErrRollback) || errors.Is(err, keychain.ErrUnwrapFailed) ||
-			errors.Is(err, fs.ErrNotExist)) {
-			km, dek, err = v.recoverRotation(ctx, master, err)
-		}
+		km, dek, err = v.openKeychain(ctx, master, openRecoverBudget)
 	}
 	if err != nil {
 		if errors.Is(err, keychain.ErrUnwrapFailed) {
@@ -406,6 +403,40 @@ func (v *Vault) explainUnwrap(orig error) error {
 		"right key for this vault?): %w", v.vaultID, src, orig)
 }
 
+// Budgets for waiting on a rotation that is still running in another process
+// (ErrRotationInProgress): Open waits for it, a reload (which holds v.mu) only
+// briefly.
+var (
+	openRecoverBudget   = 15 * time.Second
+	reloadRecoverBudget = 3 * time.Second
+)
+
+// openKeychain loads keychain.json at v.keyEpoch, completing an interrupted
+// rotation if needed, and, while another process holds the database write lock
+// of a rotation in flight (ErrRotationInProgress), retries with a short backoff
+// for up to budget, re-reading the key epoch each time.
+func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Duration) (*keychain.Manager, []byte, error) {
+	deadline := time.Now().Add(budget)
+	for pause := 50 * time.Millisecond; ; {
+		km := keychain.New(v.keychainPath)
+		dek, err := km.Load(master, v.vaultID, v.keyEpoch)
+		if err != nil && (errors.Is(err, keychain.ErrRollback) || errors.Is(err, keychain.ErrUnwrapFailed) ||
+			errors.Is(err, fs.ErrNotExist)) {
+			km, dek, err = v.recoverRotation(ctx, master, err, budget)
+		}
+		if err == nil || !errors.Is(err, ErrRotationInProgress) || time.Now().After(deadline) {
+			return km, dek, err
+		}
+		time.Sleep(pause)
+		if pause < 500*time.Millisecond {
+			pause *= 2
+		}
+		if e, eerr := v.store.KeyEpoch(ctx); eerr == nil {
+			v.keyEpoch = e
+		}
+	}
+}
+
 // recoverRotation completes a rotation that was interrupted around the
 // replacement of keychain.json by keychain.json.new:
 //
@@ -418,7 +449,7 @@ func (v *Vault) explainUnwrap(orig error) error {
 // Anything else returns the original error. A .new file is trusted only if
 // it unwraps under the provider's current master for this vault id, which
 // only the holder of that master can produce.
-func (v *Vault) recoverRotation(ctx context.Context, master []byte, orig error) (*keychain.Manager, []byte, error) {
+func (v *Vault) recoverRotation(ctx context.Context, master []byte, orig error, wait time.Duration) (*keychain.Manager, []byte, error) {
 	newPath := v.keychainPath + ".new"
 	if _, err := os.Stat(newPath); err != nil {
 		return nil, nil, orig
@@ -455,7 +486,7 @@ func (v *Vault) recoverRotation(ctx context.Context, master []byte, orig error) 
 	if testRecoverBeforeInstall != nil {
 		testRecoverBeforeInstall()
 	}
-	km, dek, err := v.installPending(master, epoch)
+	km, dek, err := v.installPendingWait(master, epoch, wait)
 	if err != nil {
 		return nil, nil, fmt.Errorf("vault: complete interrupted rotation: %w", err)
 	}
@@ -631,17 +662,15 @@ func (v *Vault) reloadKeys(ctx context.Context) error {
 			return reloadFailed(err)
 		}
 		v.keyEpoch = dbEpoch
+		if v.testBetweenEpochAndLoad != nil {
+			v.testBetweenEpochAndLoad()
+		}
 		keychain.Wipe(master)
 		if master, err = v.provider.GetMasterSecret(); err != nil {
 			v.keyEpoch = oldEpoch
 			return reloadFailed(err)
 		}
-		km = keychain.New(v.keychainPath)
-		dek, err = km.Load(master, v.vaultID, dbEpoch)
-		if err != nil && (errors.Is(err, keychain.ErrRollback) || errors.Is(err, keychain.ErrUnwrapFailed) ||
-			errors.Is(err, fs.ErrNotExist)) {
-			km, dek, err = v.recoverRotation(ctx, master, err)
-		}
+		km, dek, err = v.openKeychain(ctx, master, reloadRecoverBudget)
 		if err == nil {
 			break
 		}
@@ -821,4 +850,13 @@ func pNamespace(v string) param {
 func pAgent(v string) param { return param{kind: paramAgent, value: v, max: validation.MaxAgentLen} }
 func pPurpose(v string, optional bool) param {
 	return param{kind: paramPurpose, value: v, max: MaxPurposeChars, optional: optional}
+}
+
+// SetRecoverBudgets changes how long Open and a key reload wait for a rotation
+// that is still running in another process, and returns a function that puts
+// the old values back. For tests of other packages.
+func SetRecoverBudgets(open, reload time.Duration) (restore func()) {
+	o, r := openRecoverBudget, reloadRecoverBudget
+	openRecoverBudget, reloadRecoverBudget = open, reload
+	return func() { openRecoverBudget, reloadRecoverBudget = o, r }
 }

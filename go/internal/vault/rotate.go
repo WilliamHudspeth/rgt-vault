@@ -67,26 +67,52 @@ func syncDir(dir string) {
 // rotation over keychain.json, which would leave keychain.json at an epoch the
 // database never reached and the real wrap destroyed.
 func (v *Vault) installPending(master []byte, epoch int64) (*keychain.Manager, []byte, error) {
+	return v.installPendingWait(master, epoch, installLockBudget)
+}
+
+// errInstallEpochMoved: the database is already past the epoch being installed,
+// because another process completed this rotation and rotated again. Nothing is
+// wrong with the rotation; this handle's keys are merely stale.
+var errInstallEpochMoved = errors.New("the key epoch moved on")
+
+// isBusy reports a SQLite "database is locked" failure.
+func isBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
+}
+
+// installPendingWait is installPending that waits at most wait for the lock.
+func (v *Vault) installPendingWait(master []byte, epoch int64, wait time.Duration) (*keychain.Manager, []byte, error) {
 	newPath := v.keychainPath + ".new"
 	ctx := context.Background()
 	// Each attempt waits at most the 5 s busy timeout; a rotation that already
-	// committed keeps trying for installLockBudget before it gives up (and
-	// Open completes it later): the lock is held by another rotation's
-	// transaction, which ends.
+	// committed keeps trying (on a BUSY lock only, with a short pause) for wait
+	// before it gives up (and Open completes it later): the lock is held by
+	// another rotation's transaction, which ends. Any other error is final.
 	var tx *sql.Tx
 	var err error
-	for deadline := time.Now().Add(installLockBudget); ; {
+	for deadline, pause := time.Now().Add(wait), 20*time.Millisecond; ; {
 		if tx, err = v.aux.BeginTx(ctx, nil); err == nil {
 			break
 		}
-		if time.Now().After(deadline) {
+		if !isBusy(err) || time.Now().After(deadline) {
 			return nil, nil, busyErr(fmt.Errorf("install new keychain: take the database write lock: %w", err))
+		}
+		time.Sleep(pause)
+		if pause < 250*time.Millisecond {
+			pause *= 2
 		}
 	}
 	defer func() { _ = tx.Rollback() }()
 	cur, err := readEpoch(ctx, tx)
 	if err != nil {
 		return nil, nil, err
+	}
+	if cur > epoch {
+		return nil, nil, fmt.Errorf("install new keychain: the database is at key epoch %d, past %d: %w", cur, epoch, errInstallEpochMoved)
 	}
 	if cur != epoch {
 		return nil, nil, fmt.Errorf("install new keychain: the database is at key epoch %d, not %d: another rotation committed; re-open the vault", cur, epoch)
@@ -314,6 +340,12 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 		}
 	}
 	km, dek, err := v.installPending(newMaster, newEpoch)
+	if errors.Is(err, errInstallEpochMoved) {
+		// Another process completed this rotation and rotated again: nothing is
+		// wrong, this handle's keys are just stale. Reload them on the next call.
+		v.stale.Store(true)
+		return v.logAudit(ctx, "ROTATE", store.Name("MASTER_KEY"), "Master key rotated successfully")
+	}
 	if err != nil {
 		return v.failAfterCommit(err)
 	}
@@ -466,6 +498,10 @@ func (v *Vault) rotateDEK(ctx context.Context, onlyIfOver bool) error {
 		}
 	}
 	km, dek, err := v.installPending(master, newEpoch)
+	if errors.Is(err, errInstallEpochMoved) {
+		v.stale.Store(true) // see RotateMaster
+		return v.logAudit(ctx, "ROTATE", store.Name("DEK"), "Data Encryption Key rotated successfully")
+	}
 	if err != nil {
 		return v.failAfterCommit(err)
 	}
@@ -621,41 +657,24 @@ func (v *Vault) inRotationTx(ctx context.Context, fn func(tx *sql.Tx, newEpoch i
 	}
 	if cerr := tx.Commit(); cerr != nil {
 		// Did it commit anyway? Ask the database (the transaction is over
-		// either way, so this read cannot see uncommitted state). Only a
-		// confirmed rollback runs onAbort.
+		// either way, so this read cannot see uncommitted state).
 		got, err := readEpoch(bg, v.aux)
 		switch {
 		case err == nil && got == newEpoch:
 			return newEpoch, nil
 		case err == nil && got == epoch:
-			if onAbort != nil {
-				// The transaction is over, so its write lock is gone: take it
-				// again and only act if nobody committed meanwhile, so the
-				// cleanup cannot remove the .new of a rotation that took the
-				// lock in between.
-				v.underWriteLockAt(bg, epoch, onAbort)
-			}
+			// Rolled back. Nothing is cleaned up here: the transaction's write
+			// lock is gone, and an unchanged epoch does not mean the .new on
+			// disk is still this call's (another rotation may have discarded it,
+			// staged its own and switched the provider since). A leftover .new is
+			// harmless: Open ignores one whose key decrypts nothing, and the next
+			// rotation discards it once keychain.json is proven (RGT-562).
 			return 0, fmt.Errorf("vault: rotation: commit: %w", cerr)
 		default:
 			return 0, &commitUnknownError{fmt.Errorf("vault: rotation: commit outcome unknown: %w", cerr)}
 		}
 	}
 	return newEpoch, nil
-}
-
-// underWriteLockAt runs fn with the database write lock held, only if the
-// database is still at epoch. If the lock cannot be taken or the epoch moved,
-// fn is skipped (what fn would clean up is harmless left behind).
-func (v *Vault) underWriteLockAt(ctx context.Context, epoch int64, fn func()) {
-	tx, err := v.aux.BeginTx(ctx, nil)
-	if err != nil {
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-	if got, err := readEpoch(ctx, tx); err != nil || got != epoch {
-		return
-	}
-	fn()
 }
 
 // commitUnknownError: the rotation commit failed and its outcome could not

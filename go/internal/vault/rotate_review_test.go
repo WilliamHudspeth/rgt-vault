@@ -604,6 +604,7 @@ func TestRecoveryBusyIsRotationInProgress(t *testing.T) {
 	old := recoverLockWait
 	recoverLockWait = 300 * time.Millisecond
 	defer func() { recoverLockWait = old }()
+	defer SetRecoverBudgets(300*time.Millisecond, 300*time.Millisecond)()
 	k := realProviders()[0]
 	dir := t.TempDir()
 	v0 := mustOpenReal(t, dir, k)
@@ -641,5 +642,162 @@ func TestRecoveryBusyIsRotationInProgress(t *testing.T) {
 	_, err = openReal(t, dir, k)
 	if !errors.Is(err, ErrRotationInProgress) || !strings.Contains(err.Error(), "another process is rotating keys") {
 		t.Fatalf("open while a rotation holds the write lock: %v", err)
+	}
+}
+
+// Open waits (with a backoff) for a rotation that is still running in another
+// process, instead of failing after one short wait: a rotation holds the write
+// lock for well under a second.
+func TestOpenWaitsForARotationInFlight(t *testing.T) {
+	old := recoverLockWait
+	recoverLockWait = 200 * time.Millisecond
+	defer func() { recoverLockWait = old }()
+	k := realProviders()[0]
+	dir := t.TempDir()
+	v0 := mustOpenReal(t, dir, k)
+	set(t, v0, "ns", "s", "x")
+	_ = v0.Close()
+	b := mustOpenReal(t, dir, k)
+	b.testMasterPreCommit = func() error { return errors.New("B killed before its commit") }
+	_ = b.RotateMaster(context.Background()) // provider switched, .new staged, epoch not committed
+	_ = b.Close()
+	holder, err := openAux(filepath.Join(dir, "vault.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Close() }()
+	tx, err := holder.BeginTx(context.Background(), nil) // a rotation "in flight"
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { time.Sleep(1200 * time.Millisecond); _ = tx.Rollback() }()
+	start := time.Now()
+	v, err := openReal(t, dir, k)
+	if err != nil {
+		t.Fatalf("Open must wait for the rotation in flight: %v", err)
+	}
+	defer func() { _ = v.Close() }()
+	if time.Since(start) < time.Second {
+		t.Fatalf("Open did not wait for the lock (%v)", time.Since(start))
+	}
+	if got, err := get(t, v, "ns", "s", 0); err != nil || got != "x" {
+		t.Fatalf("%q %v", got, err)
+	}
+}
+
+// A committed rotation whose .new another process already installed, and which
+// then rotated again, is not a failure: the handle is only stale.
+func TestInstallAfterAnotherProcessRotatedAgain(t *testing.T) {
+	for _, op := range []rotateOp{opDEK, opMaster} {
+		t.Run(op.name, func(t *testing.T) {
+			k := realProviders()[0]
+			dir := t.TempDir()
+			a := mustOpenReal(t, dir, k)
+			defer func() { _ = a.Close() }()
+			set(t, a, "ns", "s", "value")
+			paused, resume, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			a.testBeforeSwap = func() error { close(paused); <-resume; return nil }
+			go func() { done <- op.run(a) }()
+			<-paused                                                  // A committed and is paused before its rename
+			c := mustOpenReal(t, dir, k)                              // completes A's rotation
+			if err := c.RotateDEK(context.Background()); err != nil { // and rotates again
+				t.Fatal(err)
+			}
+			_ = c.Close()
+			close(resume)
+			if err := <-done; err != nil {
+				t.Fatalf("A's rotation had committed and was completed by another process: %v", err)
+			}
+			if got, err := get(t, a, "ns", "s", 0); err != nil || got != "value" {
+				t.Fatalf("A is broken after a rotation that went fine: %q %v", got, err)
+			}
+		})
+	}
+}
+
+// reloadKeys re-reads while the key epoch keeps moving under it (a rotation
+// that commits between its read of the epoch and its read of keychain.json).
+func TestReloadKeysRetriesWhileTheEpochMoves(t *testing.T) {
+	k := realProviders()[0]
+	dir := t.TempDir()
+	a := mustOpenReal(t, dir, k)
+	defer func() { _ = a.Close() }()
+	set(t, a, "ns", "s", "value")
+	b := mustOpenReal(t, dir, k)
+	if err := b.RotateDEK(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// A reads epoch 2; before it loads keychain.json B rotates again (epoch 3).
+	once := false
+	a.testBetweenEpochAndLoad = func() {
+		if !once {
+			once = true
+			if err := b.RotateDEK(context.Background()); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	a.stale.Store(true)
+	if got, err := get(t, a, "ns", "s", 0); err != nil || got != "value" {
+		t.Fatalf("a reload racing a rotation must succeed: %q %v", got, err)
+	}
+	_ = b.Close()
+	if a.KeyEpoch() != 3 {
+		t.Fatalf("epoch %d, want 3", a.KeyEpoch())
+	}
+}
+
+// pendingUnwraps: a .new at the right epoch that belongs to another vault, or
+// is not a keychain, is never installed.
+func TestPendingUnwrapsRejectsForeignAndGarbage(t *testing.T) {
+	k := realProviders()[0]
+	dir := t.TempDir()
+	v := mustOpenReal(t, dir, k)
+	defer func() { _ = v.Close() }()
+	master, _ := v.provider.GetMasterSecret()
+	newPath := v.keychainPath + ".new"
+	if !func() bool {
+		if err := v.km.RewrapNew(newPath, master, v.vaultID, v.keyEpoch, testParams); err != nil {
+			t.Fatal(err)
+		}
+		return v.pendingUnwraps(newPath, master, v.keyEpoch)
+	}() {
+		t.Fatal("a .new of this vault, master and epoch must unwrap")
+	}
+	_ = os.Remove(newPath)
+	if err := v.km.RewrapNew(newPath, master, "another-vault-id", v.keyEpoch, testParams); err != nil {
+		t.Fatal(err)
+	}
+	if v.pendingUnwraps(newPath, master, v.keyEpoch) {
+		t.Fatal("a .new wrapped for another vault id must not unwrap")
+	}
+	_ = os.Remove(newPath)
+	if err := os.WriteFile(newPath, []byte(`{"key_epoch": 1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v.pendingUnwraps(newPath, master, v.keyEpoch) {
+		t.Fatal("a file that only claims the epoch must not unwrap")
+	}
+	if v.pendingUnwraps(newPath+".missing", master, v.keyEpoch) {
+		t.Fatal("a missing file must not unwrap")
+	}
+}
+
+// installPending retries only on a busy lock: any other error returns at once.
+func TestInstallPendingDoesNotSpinOnOtherErrors(t *testing.T) {
+	k := realProviders()[0]
+	dir := t.TempDir()
+	v := mustOpenReal(t, dir, k)
+	master, _ := v.provider.GetMasterSecret()
+	_ = v.aux.Close() // BeginTx now fails with "database is closed", not busy
+	start := time.Now()
+	if _, _, err := v.installPendingWait(master, v.keyEpoch, 20*time.Second); err == nil {
+		t.Fatal("must fail")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("installPending kept retrying a non-busy error for %v", time.Since(start))
+	}
+	if isBusy(errors.New("database is closed")) || !isBusy(errors.New("database is locked (5) (SQLITE_BUSY)")) {
+		t.Fatal("isBusy")
 	}
 }
