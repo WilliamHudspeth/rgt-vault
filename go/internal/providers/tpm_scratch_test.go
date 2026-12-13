@@ -358,6 +358,10 @@ func TestTPMScratchVictimVersusSweeper(t *testing.T) {
 	oldGrace := scratchLockGrace
 	scratchLockGrace = 0 // the worst case for the victim
 	t.Cleanup(func() { scratchLockGrace = oldGrace })
+	// With no grace a sweeper can, rarely, win the instant between a new lock
+	// file and its flock, many times running; the victim then falls back (with a
+	// warning) to the blob directory. Correctness is what is asserted below.
+	tpmWarn = func(string) {}
 	_, priv, pub := sealedFixture(t)
 	want := bytes.Repeat([]byte{0x5a}, 32)
 	f := newFakeTPM(want)

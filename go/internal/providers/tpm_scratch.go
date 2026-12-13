@@ -133,7 +133,7 @@ func newTPMScratch(blobDir string) (*tpmScratch, error) {
 // that the lock file it holds is no longer the one at its path, and starts over.
 func createScratchIn(parent, prefix string) (*tpmScratch, error) {
 	var last error
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 20; attempt++ {
 		dir, err := os.MkdirTemp(parent, prefix)
 		if err != nil {
 			return nil, err
