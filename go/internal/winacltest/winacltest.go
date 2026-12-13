@@ -86,3 +86,88 @@ func Loosen(t testing.TB, path string) {
 		t.Fatal(err)
 	}
 }
+
+// aclEntries returns the ACE bodies of the DACL of path and whether the
+// DACL is protected.
+func aclEntries(t testing.TB, path string) (aces []string, protected bool, sddl string) {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	sddl = sd.String()
+	i := strings.Index(sddl, "D:")
+	if i < 0 {
+		t.Fatalf("%s: no DACL: %s", path, sddl)
+	}
+	dacl := sddl[i+2:]
+	if j := strings.Index(dacl, "S:"); j >= 0 {
+		dacl = dacl[:j]
+	}
+	head, aceText, _ := strings.Cut(dacl, "(")
+	for _, ace := range strings.Split("("+aceText, ")(") {
+		if ace = strings.Trim(ace, "()"); ace != "" {
+			aces = append(aces, ace)
+		}
+	}
+	return aces, strings.Contains(head, "P"), sddl
+}
+
+// onlyTrusted fails the test for any ACE that is not an allow entry for the
+// current user or SYSTEM, and returns the number of entries.
+func onlyTrusted(t testing.TB, path string, aces []string, sddl string) {
+	t.Helper()
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ace := range aces {
+		f := strings.Split(ace, ";")
+		if len(f) < 6 || f[0] != "A" {
+			t.Errorf("%s: unexpected ACE %q in %s", path, ace, sddl)
+			continue
+		}
+		sid, err := windows.StringToSid(f[5])
+		if err != nil || (!sid.Equals(u.User.Sid) && !sid.Equals(system)) {
+			t.Errorf("%s: ACE for %q (not the owner or SYSTEM) in %s", path, f[5], sddl)
+		}
+	}
+	if len(aces) != 2 {
+		t.Errorf("%s: want exactly 2 entries (owner, SYSTEM), got %d: %s", path, len(aces), sddl)
+	}
+}
+
+// AssertOwnerOnlyDir asserts that a directory has the protected owner+SYSTEM
+// DACL whose entries are inheritable by files and subdirectories (OI)(CI).
+func AssertOwnerOnlyDir(t testing.TB, path string) {
+	t.Helper()
+	aces, protected, sddl := aclEntries(t, path)
+	if !protected {
+		t.Errorf("%s: DACL is not protected: %s", path, sddl)
+	}
+	onlyTrusted(t, path, aces, sddl)
+	for _, ace := range aces {
+		f := strings.Split(ace, ";")
+		if len(f) >= 2 && (!strings.Contains(f[1], "OI") || !strings.Contains(f[1], "CI") || strings.Contains(f[1], "ID")) {
+			t.Errorf("%s: entry %q is not an explicit (OI)(CI) entry: %s", path, ace, sddl)
+		}
+	}
+}
+
+// AssertInheritedOwnerOnly asserts that a file made inside a directory
+// protected with AssertOwnerOnlyDir's DACL inherited exactly the owner and
+// SYSTEM entries, and nothing else (no Users, no Everyone).
+func AssertInheritedOwnerOnly(t testing.TB, path string) {
+	t.Helper()
+	aces, _, sddl := aclEntries(t, path)
+	onlyTrusted(t, path, aces, sddl)
+	for _, ace := range aces {
+		if f := strings.Split(ace, ";"); len(f) >= 2 && !strings.Contains(f[1], "ID") {
+			t.Errorf("%s: entry %q is not inherited: %s", path, ace, sddl)
+		}
+	}
+}

@@ -380,7 +380,7 @@ func initVault(ctx context.Context, res servecmd.Resolved) ([]string, error) {
 	// Serialise concurrent inits of the same vault (review M1): without the
 	// lock, a failing init could remove the vault another init has just
 	// created. The lock file is never removed (removing a lock file is racy).
-	if err := os.MkdirAll(filepath.Dir(res.DB), 0o700); err != nil {
+	if err := secfile.MkdirAllPrivate(filepath.Dir(res.DB)); err != nil {
 		return nil, fmt.Errorf("vault directory: %w", err)
 	}
 	unlock, err := secfile.Lock(res.DB + ".init.lock")

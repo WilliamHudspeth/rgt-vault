@@ -54,8 +54,14 @@ Checks at start-up:
   owned by the server's user or root and not writable by group or others (a root-owned sticky ancestor such as
   `/tmp` is accepted). Otherwise `serve` refuses to start, because whoever can write there can delete or redirect
   the file and lift the freeze. `--allow-writable-freeze-dir` accepts it with a warning.
-* **Windows:** only the existence check and a refusal of reparse points (symlinks, junctions) apply; the directory's
-  ACL is **not** checked. Restrict it yourself so that only you, SYSTEM and Administrators can write to it.
+* **Windows (RGT-553):** the resolved directory and every ancestor must not be a reparse point (symlink,
+  junction) and must be owned by the server's user, SYSTEM, Administrators or TrustedInstaller; the directory's ACL
+  must not let any other account add files, delete files, delete or rename the directory, or change its ACL or
+  owner, and no ancestor's ACL may let another account delete, rename or re-permission it (read access is fine).
+  An entry that only applies to what is made in the directory later (inherit-only, object-inherit) counts when it
+  grants delete, change-permissions or ownership, because the freeze file made later inherits it; a conditional
+  allow entry counts as an allow entry; a drive root is refused; an existing freeze file's own ACL is checked; a `subst` or mapped drive is resolved to its real directory first (the server watches that path).
+  Otherwise `serve` refuses to start; `--allow-writable-freeze-dir` accepts it with a warning. Make the directory with `icacls <dir> /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"`.
 
 An agent running as the same Unix user as `serve` can still send `SIGUSR2` (which never lifts the file's freeze) or
 delete the file: run agents as a different user.

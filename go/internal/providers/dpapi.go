@@ -28,25 +28,51 @@ var (
 type DPAPIProvider struct {
 	BlobPath string
 	Entropy  []byte
+	// opts are the secfile read checks (InsecureACL is the diagnosis escape).
+	opts secfile.Options
 }
 
+// maxDPAPIBlobFile bounds the blob file: base64 of a DPAPI blob around a
+// 32-byte secret is under a kilobyte.
+const maxDPAPIBlobFile = 16 << 10
+
 // NewDPAPIProvider returns a provider for the blob at blobPath. Like Python,
-// the file must already exist.
+// the file must already exist. The blob is read through secfile (RGT-551):
+// the machine-scope seal lets any local account that can read the file
+// unseal it, so a blob whose ACL names another account is refused.
 func NewDPAPIProvider(blobPath string, entropy []byte) (*DPAPIProvider, error) {
+	return NewDPAPIProviderWithOptions(blobPath, entropy, secfile.Options{})
+}
+
+// NewDPAPIProviderWithOptions is [NewDPAPIProvider] with the secfile
+// options: Warn receives the warning that replaces an ACL refusal when
+// InsecureACL is set (RGT_VAULT_INSECURE_KEY_ACL=1; diagnosis only).
+func NewDPAPIProviderWithOptions(blobPath string, entropy []byte, opts secfile.Options) (*DPAPIProvider, error) {
 	if err := statRegular(blobPath, "DPAPI blob"); err != nil {
 		return nil, err
 	}
-	return &DPAPIProvider{BlobPath: blobPath, Entropy: entropy}, nil
+	opts.MaxSize = maxDPAPIBlobFile
+	return &DPAPIProvider{BlobPath: blobPath, Entropy: entropy, opts: opts}, nil
 }
 
-// GetMasterSecret reads the blob file, base64-decodes it and calls
+// GetMasterSecret reads the blob file (refusing one whose owner or ACL lets
+// other accounts read or replace it), base64-decodes it and calls
 // CryptUnprotectData(flags=4).
 func (p *DPAPIProvider) GetMasterSecret() ([]byte, error) {
-	text, err := os.ReadFile(p.BlobPath)
+	opts := p.opts
+	if opts.MaxSize == 0 {
+		opts.MaxSize = maxDPAPIBlobFile
+	}
+	text, err := secfile.OpenSecret(p.BlobPath, opts)
 	if err != nil {
+		if errors.Is(err, secfile.ErrInsecure) {
+			return nil, fmt.Errorf("%w: DPAPI blob refused: %w (it is sealed with the machine scope, so any account that can read it can unseal it; "+
+				"%s=1 accepts it for diagnosis only)", ErrMasterSecretUnavailable, err, EnvInsecureKeyACL)
+		}
 		return nil, fmt.Errorf("%w: read DPAPI blob: %w", ErrMasterSecretUnavailable, err)
 	}
 	blob, err := decodeStdBase64(string(text))
+	Wipe(text)
 	if err != nil {
 		return nil, fmt.Errorf("%w: DPAPI blob file is not valid base64", ErrMasterSecretUnavailable)
 	}
@@ -86,7 +112,9 @@ func SealDPAPI(masterSecret []byte, outputPath string, entropy []byte) error {
 		return err
 	}
 	dir := filepath.Dir(outputPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	// A directory made here is owner-only (Windows: a protected DACL); an
+	// existing one is left as it is.
+	if err := secfile.MkdirAllPrivate(dir); err != nil {
 		return fmt.Errorf("create DPAPI blob directory: %w", err)
 	}
 	data := []byte(base64.StdEncoding.EncodeToString(blob))
