@@ -38,7 +38,9 @@ if [ -z "${RGT_DEMO_GUARDS_RUNNING:-}" ] && ! "$HERE/guards-test.sh"; then
   exit 1
 fi
 export DEMO
-mkdir -p "$DEMO"; chmod 700 "$DEMO"
+mkdir -p "$DEMO"
+guard_demo_dir   # again, now that it exists
+chmod 700 "$DEMO"
 START=$(date +%s)
 export RGT_DEMO_T0=$START   # step headers show the seconds since the start
 

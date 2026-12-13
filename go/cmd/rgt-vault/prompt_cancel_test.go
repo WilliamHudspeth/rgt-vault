@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -44,6 +45,40 @@ func TestReadLineVisibleCancelled(t *testing.T) {
 		t.Fatal("the prompt ignored the cancelled context")
 	}
 }
+
+// An answer that arrives together with the cancellation is not an answer: Ctrl-C never approves.
+// The context here reports its cancellation (Err) but its Done channel never fires, so the
+// select can only take the finished read: the re-check after it is what is tested.
+func TestReadLineCancellationBeatsAnAnswer(t *testing.T) {
+	ctx := &lateCancelCtx{Context: context.Background()}
+	answer := strings.NewReader("y\n")
+	in := readerFunc(func(p []byte) (int, error) {
+		ctx.cancelled.Store(true) // Ctrl-C lands while the read completes with "y"
+		return answer.Read(p)
+	})
+	var out bytes.Buffer
+	line, err := readLineVisible(ctx, in, &out, "? ")
+	if !errors.Is(err, errPromptCancelled) || line != "" {
+		t.Fatalf("got %q, %v: a cancelled prompt returned an answer", line, err)
+	}
+}
+
+type lateCancelCtx struct {
+	context.Context
+	cancelled atomic.Bool
+}
+
+func (c *lateCancelCtx) Done() <-chan struct{} { return nil }
+func (c *lateCancelCtx) Err() error {
+	if c.cancelled.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 // An answer that is already there still wins over a live context.
 func TestReadLineVisibleUncancelled(t *testing.T) {

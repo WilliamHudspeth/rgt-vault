@@ -30,8 +30,9 @@ REAL_HOME=${HOME:?HOME is not set}
 DEMO=${DEMO:-$REAL_HOME/rgt-demo}
 guard_demo_dir   # before anything is created, chmod'ed or deleted; DEMO is now its physical path
 mkdir -p "$DEMO"
+guard_demo_dir   # again, now that it exists: the physical path is what mkdir made
 chmod 700 "$DEMO"
-if [ -f "$DEMO/.kit" ]; then
+if kit_marker_ok "$DEMO"; then
   # A directory this kit staged earlier: stop it first, then stage over it from scratch
   # (so "./teardown.sh && ./stage.sh" always works). Only the kit's own marker allows this.
   if [ -s "$DEMO/serve.pid" ] || [ -s "$DEMO/upstream.pid" ]; then
@@ -39,7 +40,7 @@ if [ -f "$DEMO/.kit" ]; then
   fi
   find "$DEMO" -mindepth 1 -maxdepth 1 ! -name .kit ! -name .stamp ! -name transcript.log -exec rm -rf {} +
 fi
-: > "$DEMO/.kit"
+printf '%s %s\n' "$KIT_MAGIC" "$DEMO" > "$DEMO/.kit"
 # From here on this script owns what it starts: a failure must not leave the server or the mock running.
 stage_failed() {
   trap - EXIT
@@ -49,6 +50,8 @@ stage_failed() {
 }
 stage_exit() { local rc=$?; [ "$rc" -eq 0 ] || stage_failed; }
 trap stage_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 mkdir -p "$DEMO"/{bin,home,vault,upstream}
 chmod 700 "$DEMO"/{bin,home,vault,upstream}

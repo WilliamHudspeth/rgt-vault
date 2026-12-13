@@ -305,7 +305,7 @@ func TestCancelStopsAWaitingCall(t *testing.T) {
 		start := time.Now()
 		code := runContext(ctx, append([]string{"--host", srv.URL, "--token", "t"}, args...), strings.NewReader(""), &out, &errb)
 		if el := time.Since(start); code != 130 || el > 3*time.Second ||
-			!strings.Contains(errb.String(), "cancelled; the request may still be pending approval") {
+			!strings.Contains(errb.String(), "cancelled; the request may already have been decided") {
 			t.Errorf("%v: exit %d after %v, stderr %q", args, code, el, errb.String())
 		}
 	}

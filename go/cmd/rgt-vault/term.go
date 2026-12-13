@@ -29,10 +29,15 @@ type terminalIO struct {
 var errPromptCancelled = &exitError{code: 130, msg: "cancelled; nothing was changed"}
 
 // readCancellable runs read in a goroutine and returns errPromptCancelled as
-// soon as ctx is done. The goroutine stays blocked in its read until the
-// process exits (the caller is about to return the exit code 130), so read
-// must not leave terminal state behind that only its return would undo: the
-// caller restores it itself.
+// soon as ctx is done. The goroutine stays blocked in its read, and may take
+// one more keystroke from the input, until the process exits: that is safe only
+// because every caller returns errPromptCancelled up to main, which exits 130
+// at once. A caller that carried on after a cancellation would have to drain or
+// close the reader first. read must not leave terminal state behind that only
+// its return would undo: the caller restores it itself.
+//
+// Cancellation wins: an answer that arrives together with the cancellation is
+// dropped (a "y" is not an approval once Ctrl-C was pressed).
 func readCancellable(ctx context.Context, read func() (string, error)) (string, error) {
 	if ctx == nil {
 		return read()
@@ -51,6 +56,9 @@ func readCancellable(ctx context.Context, read func() (string, error)) (string, 
 	}()
 	select {
 	case r := <-ch:
+		if ctx.Err() != nil {
+			return "", errPromptCancelled
+		}
 		return r.line, r.err
 	case <-ctx.Done():
 		return "", errPromptCancelled
