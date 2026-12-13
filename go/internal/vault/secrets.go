@@ -367,6 +367,12 @@ func (v *Vault) unseal(ctx context.Context, req LeaseRequest) ([]byte, error) {
 
 // fetch reads the newest ACTIVE version (version 0) or a given version.
 func (v *Vault) fetch(ctx context.Context, ns, name string, version int64) ([]byte, int64, error) {
+	// Same context kind as the decoy path's write (recordTrip uses
+	// WithoutCancel): a cancellable context makes database/sql start a
+	// goroutine per transaction and per query to watch it, work that only the
+	// plain-name path would do, and a tell on a loaded or virtualised machine
+	// (RGT-555 review: 96% over CI). The read is short; it is not abandoned.
+	ctx = context.WithoutCancel(ctx)
 	var (
 		ct  []byte
 		dv  int64
@@ -546,6 +552,6 @@ func (v *Vault) RevokeSecret(ctx context.Context, namespace, name, agent string)
 			// HONEYTOKEN_TRIGGERED row stands in for the revoke's own row.
 			return nil
 		}
-		return v.store.RevokeSecret(ctx, namespace, name, v.policyHash)
+		return v.store.RevokeSecret(context.WithoutCancel(ctx), namespace, name, v.policyHash) // same context kind as a decoy's write
 	})
 }

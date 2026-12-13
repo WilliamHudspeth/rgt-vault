@@ -53,12 +53,13 @@ func bestGuessAccuracy(a, b []time.Duration) float64 {
 		all = append(all, s{d, false})
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].d < all[j].d })
-	// Threshold between sorted samples: below = "a", above = "b" (or the
-	// reverse; take the better direction).
+	// A threshold lies between two DISTINCT values: samples with equal
+	// durations (a coarse clock) are never split, whatever order the sort left
+	// them in.
 	below := 0 // a-samples below the threshold
 	bAbove := len(b)
 	best := 0.0
-	for i := 0; i <= len(all); i++ {
+	score := func() {
 		acc := (float64(below)/float64(len(a)) + float64(bAbove)/float64(len(b))) / 2
 		if acc < 0.5 {
 			acc = 1 - acc
@@ -66,15 +67,29 @@ func bestGuessAccuracy(a, b []time.Duration) float64 {
 		if acc > best {
 			best = acc
 		}
-		if i < len(all) {
-			if all[i].a {
+	}
+	score()
+	for i := 0; i < len(all); {
+		j := i
+		for j < len(all) && all[j].d == all[i].d {
+			if all[j].a {
 				below++
 			} else {
 				bAbove--
 			}
+			j++
 		}
+		score()
+		i = j
 	}
 	return best
+}
+
+// spread describes one side of a measurement for a failure message.
+func spread(d []time.Duration) string {
+	c := append([]time.Duration(nil), d...)
+	sort.Slice(c, func(i, j int) bool { return c[i] < c[j] })
+	return fmt.Sprintf("p10 %v med %v p90 %v", c[len(c)/10], c[len(c)/2], c[len(c)*9/10])
 }
 
 func median(d []time.Duration) time.Duration {
@@ -183,7 +198,7 @@ func TestHoneytokenTimingOverHTTPPerAgentToken(t *testing.T) {
 			return do("POST", "/v1/secrets", map[string]any{"name": name, "value": "x", "namespace": ns, "purpose": "p"})
 		}},
 	}
-	measure := func(call func(ns, name string) int, ns string, n int) float64 {
+	measure := func(call func(ns, name string) int, ns string, n int) (float64, string) {
 		var dd, pp []time.Duration
 		for i := 0; i < 100; i++ { // warm-up
 			call(ns, "decoy")
@@ -201,7 +216,7 @@ func TestHoneytokenTimingOverHTTPPerAgentToken(t *testing.T) {
 				}
 			}
 		}
-		return bestGuessAccuracy(dd, pp)
+		return bestGuessAccuracy(dd, pp), "decoy [" + spread(dd) + "] plain [" + spread(pp) + "]"
 	}
 	only := os.Getenv("RGT_TIMING_ROUTES") // e.g. "revoke,fingerprint"
 	for _, rt := range routes {
@@ -212,13 +227,13 @@ func TestHoneytokenTimingOverHTTPPerAgentToken(t *testing.T) {
 			if rt.name == "set" && c.ns == "open" {
 				continue // by design: a set cannot pretend (refused vs stored)
 			}
-			acc := measure(rt.call, c.ns, n)
+			acc, st := measure(rt.call, c.ns, n)
 			if acc >= timingLimit { // noise on a busy machine: once more, with more samples
-				acc = measure(rt.call, c.ns, 2*n)
+				acc, st = measure(rt.call, c.ns, 2*n)
 			}
-			t.Logf("HTTP per-agent %-11s %-7s best single-shot guess %.1f%%", rt.name, c.label, 100*acc)
+			t.Logf("HTTP per-agent %-11s %-7s best single-shot guess %.1f%%  %s", rt.name, c.label, 100*acc, st)
 			if acc >= timingLimit {
-				t.Errorf("%s in the %s namespace: a decoy is told from a plain name by its timing, %.1f%% of single guesses", rt.name, c.label, 100*acc)
+				t.Errorf("%s in the %s namespace: a decoy is told from a plain name by its timing, %.1f%% of single guesses (%s)", rt.name, c.label, 100*acc, st)
 			}
 		}
 	}
