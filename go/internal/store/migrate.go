@@ -138,18 +138,28 @@ func (s *Store) applyOne(ctx context.Context, conn *sql.Conn, m migration) (err 
 	}
 
 	// PRAGMA foreign_keys is a no-op inside a transaction: switch it off first.
+	//
+	// The pragma is per connection and the connection goes back to the pool,
+	// so it must be ON again, verified, before that happens. That is only safe
+	// once the transaction is over: PRAGMA foreign_keys inside a transaction is
+	// a silent no-op, and database/sql rolls a transaction back from its own
+	// goroutine when the context is cancelled, so our PRAGMA ON can run BEFORE
+	// that rollback has finished and be ignored, leaving the connection with
+	// foreign keys off (seen in CI, RGT-563). Hence: restore only when WE saw
+	// the transaction end (Commit or Rollback returned nil); in every other
+	// case (cancelled, ErrTxDone, failed commit, an interrupted PRAGMA OFF) the
+	// state of the connection is unknown and it is discarded instead.
+	txSettled := false
+	defer func() {
+		if txSettled && restoreForeignKeys(conn) == nil {
+			return
+		}
+		// Never hand a connection with foreign keys off back to the pool.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	}()
 	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
 		return migErr(fmt.Errorf("foreign_keys off: %w", err))
 	}
-	defer func() {
-		if _, rerr := conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys=ON"); rerr != nil {
-			// Never hand a connection with foreign keys off back to the pool.
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-			if err == nil {
-				err = fmt.Errorf("store: restore foreign_keys after migration %s: %w", m.name, rerr)
-			}
-		}
-	}()
 
 	tx, err := conn.BeginTx(ctx, nil) // BEGIN IMMEDIATE (DSN _txlock=immediate)
 	if err != nil {
@@ -158,7 +168,10 @@ func (s *Store) applyOne(ctx context.Context, conn *sql.Conn, m migration) (err 
 	committed := false
 	defer func() {
 		if !committed {
-			_ = tx.Rollback()
+			// nil: the driver rolled back synchronously. ErrTxDone: database/sql
+			// already ended it from its context goroutine, possibly still
+			// mid-rollback: not settled.
+			txSettled = tx.Rollback() == nil
 		}
 	}()
 
@@ -226,8 +239,32 @@ func (s *Store) applyOne(ctx context.Context, conn *sql.Conn, m migration) (err 
 		return migErr(fmt.Errorf("commit: %w", err))
 	}
 	committed = true
+	txSettled = true
 	for _, n := range notes {
 		s.repaired = append(s.repaired, m.name+": "+n)
+	}
+	return nil
+}
+
+// pragmaConn is what restoreForeignKeys needs (a *sql.Conn; a *sql.Tx in tests).
+type pragmaConn interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// restoreForeignKeys puts PRAGMA foreign_keys back ON on conn with a context
+// that cannot be cancelled, and checks that it reads 1.
+func restoreForeignKeys(conn pragmaConn) error {
+	ctx := context.Background()
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
+		return err
+	}
+	var fk int
+	if err := conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk); err != nil {
+		return err
+	}
+	if fk != 1 {
+		return fmt.Errorf("foreign_keys reads %d after PRAGMA foreign_keys=ON", fk)
 	}
 	return nil
 }
