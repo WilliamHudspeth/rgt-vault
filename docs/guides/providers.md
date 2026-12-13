@@ -287,6 +287,29 @@ If `$CREDENTIALS_DIRECTORY` is set (rgt-vault runs inside a unit with credential
 `--master-key-file` to use a key file explicitly. The credential's ownership and mode under systemd 255 are
 described under the checks above.
 
+## The `platform` provider on Linux: the TPM
+
+`platform` on Linux unseals the master secret from `VAULT_TPM_PRIV` / `VAULT_TPM_PUB` (default
+`/etc/vault/sealed/master_secret.{priv,pub}`) with `tpm2-tools`. `tpm2_unseal` can only deliver the secret as a
+file, so for the length of the call the plaintext exists in a scratch directory (RGT-518):
+
+* The directory is a fresh `rgt-tpm-<pid>-<random>` (0700, files created `O_EXCL` 0600) under `$XDG_RUNTIME_DIR`,
+  else `/dev/shm`. Both must be a **tmpfs** (checked with `statfs`), not writable by other users unless sticky,
+  and ours: the plaintext never reaches a journaling, copy-on-write or flash-backed file system, where
+  overwrite-then-unlink does not guarantee the blocks are gone. `rgt-vault provider seal tpm` puts the secret it
+  seals there too.
+* The files are overwritten with zeros and the directory removed on every path out of the call, including an error
+  and a panic. A `kill -9` cannot run that: the next unseal or seal removes a scratch directory of a process that
+  is gone, or older than 15 minutes (never a live process's, and only ones owned by the same user).
+* **No tmpfs available** (no `$XDG_RUNTIME_DIR`, no `/dev/shm`, or neither is a tmpfs or private enough; any
+  non-Linux system): the provider falls back to a directory next to the sealed blobs, as before, and prints one
+  `WARNING: no tmpfs scratch directory (...)` line per process to stderr naming the reason. Set
+  `VAULT_TPM_REQUIRE_TMPFS=1` to refuse instead: unseal and seal then fail with an error before any tool runs.
+  Set it on a hardened unit, so a changed mount or a missing `/dev/shm` in a container cannot silently weaken this.
+* The sealed blobs are encrypted and stay where they are. `rotate` still writes the new blobs into a
+  `.rgt-rotate-*` directory next to the old ones (they must be on the same file system for the atomic rename) and
+  uses the `<priv>.rgt-installing` / `<priv>.rgt-installed` roll-back/roll-forward protocol of RGT-562 unchanged.
+
 ## Platform support
 
 What has actually been run, and where. "Verified" names the date and host of a real run, with the commit's own

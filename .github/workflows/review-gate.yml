@@ -407,6 +407,28 @@ jobs:
           echo "== M: stdin from a file instead of a pipe (default keychain, -T)"
           printf 'add-generic-password -s rgt-diag-m -a acct -w secretvalue -T /usr/bin/security\n' > "$RUNNER_TEMP/cmd.txt"
           to 20 security -i < "$RUNNER_TEMP/cmd.txt"
+          echo "######## UPDATE (-U on an existing item) ########"
+          snap() { echo "-- processes:"; ps -axo pid,etime,stat,command | grep -i "secur\|keychain\|SecAgent" | grep -v grep | head -20; }
+          # N1: temp keychain, no -T: add, then -U again (via -i, as the Go code does)
+          printf 'add-generic-password -s rgt-up-1 -a acct -w first %s\n' "$KC" | to 20 security -i
+          printf 'add-generic-password -U -s rgt-up-1 -a acct -w second %s\n' "$KC" | to 20 security -i; snap
+          to 20 security find-generic-password -s rgt-up-1 -a acct -w "$KC"
+          # N2: temp keychain, -T on both
+          printf 'add-generic-password -s rgt-up-2 -a acct -w first -T /usr/bin/security %s\n' "$KC" | to 20 security -i
+          printf 'add-generic-password -U -s rgt-up-2 -a acct -w second -T /usr/bin/security %s\n' "$KC" | to 20 security -i; snap
+          # N3: login keychain (default), -T on both: what the Go test does
+          printf 'add-generic-password -s rgt-up-3 -a acct -w first -T /usr/bin/security\n' | to 20 security -i
+          printf 'add-generic-password -U -s rgt-up-3 -a acct -w second -T /usr/bin/security\n' | to 20 security -i; snap
+          # N4: direct (no -i) update, temp keychain
+          to 20 security add-generic-password -s rgt-up-4 -a acct -w first "$KC" </dev/null
+          to 20 security add-generic-password -U -s rgt-up-4 -a acct -w second "$KC" </dev/null; snap
+          # N5: delete, then add (an update without -U)
+          to 20 security add-generic-password -s rgt-up-5 -a acct -w first -T /usr/bin/security "$KC" </dev/null
+          to 20 security delete-generic-password -s rgt-up-5 -a acct "$KC" </dev/null
+          to 20 security add-generic-password -s rgt-up-5 -a acct -w second -T /usr/bin/security "$KC" </dev/null
+          to 20 security find-generic-password -s rgt-up-5 -a acct -w "$KC" </dev/null
+          # N6: -U on a NEW item in the login keychain, with -T (the TestLiveKeyring first call)
+          printf 'add-generic-password -U -s rgt-up-6 -a acct -w first -T /usr/bin/security\n' | to 20 security -i; snap
           security delete-keychain "$KC" || true
       - name: Live keychain tests as they are today
         continue-on-error: true

@@ -28,7 +28,11 @@ func TestPlatformScratchBaseOK(t *testing.T) {
 	} else {
 		t.Log("no tmpfs /dev/shm here")
 	}
-	disk := t.TempDir()
+	disk := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(disk, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(disk, 0o700) // ours and private: only the file system type can refuse it
 	if !isTmpfs(t, disk) {
 		if err := platformScratchBaseOK(disk); err == nil {
 			t.Errorf("disk directory %s accepted as scratch base", disk)

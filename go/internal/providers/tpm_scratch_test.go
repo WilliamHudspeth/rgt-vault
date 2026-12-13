@@ -229,6 +229,7 @@ func TestTPMScratchStaleSweep(t *testing.T) {
 	oldNoPid := mk(scratchPrefix+"123456789", 2*scratchStaleAge) // no pid in the name: age rule
 	oldOtherPid := mk(scratchPrefix+"1-abc", 2*scratchStaleAge)  // pid 1 is alive, but the directory is ancient
 	freshOwn := mk(scratchPrefix+strconv.Itoa(os.Getpid())+"-live", 0)
+	ancientOwn := mk(scratchPrefix+strconv.Itoa(os.Getpid())+"-slow", 2*scratchStaleAge) // our own process: never swept
 	freshNoPid := mk(scratchPrefix+"987654321", 0)
 	foreign := mk("unrelated-dir", 2*scratchStaleAge)
 	link := filepath.Join(base, scratchPrefix+"1-link")
@@ -258,7 +259,7 @@ func TestTPMScratchStaleSweep(t *testing.T) {
 			t.Errorf("stale scratch %s survived: %v", filepath.Base(d), err)
 		}
 	}
-	for _, d := range []string{freshOwn, freshNoPid, foreign} {
+	for _, d := range []string{freshOwn, ancientOwn, freshNoPid, foreign} {
 		if _, err := os.Stat(filepath.Join(d, "unseal.out")); err != nil {
 			t.Errorf("%s must not be touched: %v", filepath.Base(d), err)
 		}
