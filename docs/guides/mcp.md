@@ -49,6 +49,9 @@ Without `--token`, the token is read from `RGT_VAULT_TOKEN_FILE` or `~/.config/r
 | `list_secrets`  | `namespace` (string)                  | List all secret names in a namespace       |
 | `lease_secret`  | `namespace` (string), `name` (string) | Retrieve and return the plaintext secret   |
 | `revoke_secret` | `namespace` (string), `name` (string) | Soft-delete a secret from the namespace    |
+| `execute_secret` | `namespace`, `name`, `action` (strings); optional `purpose` (string), `params` (object) | Run a bounded action (for example an HTTP call) with the secret; returns the result, never the plaintext |
+| `execute_capability` | `capability` (string); optional `agent_id`, `capability_token`, `version`, `payload` | Run a registered capability with a v2 capability token; returns its result, never a secret value |
+| `list_capabilities` | optional `agent` (string)    | List the capabilities an agent may execute (names, versions, parameter names) |
 
 ## Security note
 

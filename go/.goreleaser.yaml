@@ -65,9 +65,15 @@ changelog:
 
 release:
   draft: true
+  # `auto` marks a release as a pre-release only when the tag has a suffix (v0.4.0-rc1).
+  # A plain v0.4.0 tag during the security preview must be marked pre-release by hand in
+  # the draft (or set this to `true`) before it is published.
   prerelease: auto
   footer: |
-    Note: The Python line (rgt-vault 0.2.x) remains supported for 6 months.
+    Security preview: not yet recommended for production secret storage. What is and is not guaranteed:
+    https://github.com/WilliamHudspeth/rgt-vault#what-is-and-is-not-guaranteed
+
+    Verify a download against `checksums.txt` (SHA-256) before you run it.
 
 # signs:
 #   # Requires COSIGN signing keys
