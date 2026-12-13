@@ -471,6 +471,8 @@ logging and auditing them. It is temporary, and a secret that has an entry is al
 | v3, Ed25519 (recommended) | `--harness-pubkey-file PUB` (repeatable; env `RGT_VAULT_HARNESS_PUBKEY_FILE`, a path list) | the private key | public keys only: it **cannot mint** |
 | v2, HMAC-SHA256 | `--harness-key-file KEY` (env `RGT_VAULT_HARNESS_KEY_FILE`) | the shared key | the same shared key: anyone who can read it can mint |
 
+Every token is single use: the server remembers its id until the token expires, at most 1024 live ids per agent (4096 in all). The quota is therefore calls per token lifetime: with 60 s tokens an agent can make about 17 calls a second, with 1 h tokens about 0.3 a second. A busier agent gets `replay quota exceeded` (not a replay: the token is not used up and may be retried once entries expire); raise the quota with `--capability-replay-agent-quota N` (env `RGT_VAULT_CAPABILITY_REPLAY_AGENT_QUOTA`, 1 to 4096) or mint shorter-lived tokens. A `CAPABILITY_REPLAY_PRESSURE` security event reports a quota hit.
+
 ```bash
 rgt-vault captoken keygen --out-private ~/.config/rgt-harness/harness.key --out-public harness.pub
 rgt-vault serve --policy policy.yaml --harness-pubkey-file harness.pub

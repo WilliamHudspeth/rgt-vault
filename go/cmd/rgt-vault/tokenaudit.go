@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -46,8 +47,14 @@ func notifyWebhook(ctx context.Context, stderr io.Writer, kind approval.EventKin
 	if raw == "" {
 		return
 	}
-	wh, err := hooks.NewEventWebhook(raw, os.Getenv(envSecurityWebhookAllow) == "1",
-		hooks.WithEventAllowInsecureHTTP(os.Getenv(envSecurityWebhookInsecure) == "1"))
+	allowRemote, aerr := hooks.EnvBool(envSecurityWebhookAllow, os.Getenv(envSecurityWebhookAllow))
+	allowInsecure, ierr := hooks.EnvBool(envSecurityWebhookInsecure, os.Getenv(envSecurityWebhookInsecure))
+	if err := errors.Join(aerr, ierr); err != nil {
+		// A typo must not silently mean "off": say so, and send nothing.
+		fmt.Fprintf(stderr, "WARNING: %s: %v\n", envSecurityWebhook, err)
+		return
+	}
+	wh, err := hooks.NewEventWebhook(raw, allowRemote, hooks.WithEventAllowInsecureHTTP(allowInsecure))
 	if err != nil {
 		fmt.Fprintf(stderr, "WARNING: %s: %v; use an https:// URL, or http:// to localhost, or set %s=1 (unencrypted)\n",
 			envSecurityWebhook, err, envSecurityWebhookInsecure)

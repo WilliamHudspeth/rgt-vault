@@ -63,10 +63,16 @@ type params struct {
 	window    int
 	issuer    string
 	stateFile string
+	// lockTimeout bounds the wait for the state lock; now is the clock the
+	// cold-start guard reads (tests).
+	lockTimeout time.Duration
+	now         func() time.Time
+	enrolledAt  time.Time
 }
 
 func defaults() params {
-	return params{digits: DefaultDigits, period: DefaultPeriod, algorithm: DefaultAlgorithm, window: DefaultWindow, issuer: DefaultIssuer}
+	return params{digits: DefaultDigits, period: DefaultPeriod, algorithm: DefaultAlgorithm, window: DefaultWindow, issuer: DefaultIssuer,
+		lockTimeout: DefaultStateLockTimeout, now: time.Now}
 }
 
 // Option customises Generate, Verify, NewReplayGuardedVerifier or
@@ -89,6 +95,39 @@ func WithWindow(steps int) Option { return func(p *params) { p.window = steps } 
 // WithIssuer sets the issuer label used by ProvisioningURI (default "rgt-vault").
 func WithIssuer(issuer string) Option { return func(p *params) { p.issuer = issuer } }
 
+// DefaultStateLockTimeout is how long a verifier waits for the state lock
+// before it refuses the code (WithStateLockTimeout).
+const DefaultStateLockTimeout = 5 * time.Second
+
+// WithStateLockTimeout sets how long VerifyResult waits for the state file's
+// lock held by another process before it refuses the code as unavailable
+// (default DefaultStateLockTimeout; values <= 0 keep the default). Raise it on
+// a slow or network filesystem.
+func WithStateLockTimeout(d time.Duration) Option {
+	return func(p *params) {
+		if d > 0 {
+			p.lockTimeout = d
+		}
+	}
+}
+
+// WithClock sets the clock the verifier reads when it starts without a state
+// file (the cold-start guard). Tests use it; Verify and VerifyResult always
+// read the real time.
+func WithClock(now func() time.Time) Option {
+	return func(p *params) {
+		if now != nil {
+			p.now = now
+		}
+	}
+}
+
+// WithEnrolledAt tells the verifier when the secret was created (the secret
+// file's modification time). It only matters for the cold-start guard of a
+// missing state file: no code can have been used for a secret younger than the
+// verification window, so such a secret starts without the wait.
+func WithEnrolledAt(t time.Time) Option { return func(p *params) { p.enrolledAt = t } }
+
 // WithStateFile makes a ReplayGuardedVerifier remember the last accepted time
 // step across restarts and across processes (RGT-510, RFC 6238 section 5.2):
 // the step is written (temp file, fsync, rename, directory fsync, mode 0600)
@@ -98,12 +137,19 @@ func WithIssuer(issuer string) Option { return func(p *params) { p.issuer = issu
 // file also carries a fingerprint of the secret: state of a replaced secret is
 // ignored.
 //
+// A state file that is MISSING when the verifier starts (first start, or it
+// was deleted) cannot tell which codes were used, so the verifier refuses
+// every code of the current time step and the window around it (about 90 s)
+// and logs a warning (unless WithEnrolledAt says the secret is younger than the
+// window); the cold-start step is then persisted, so later restarts are not
+// affected.
+//
 // The state is one counter, not a list of used codes: every code of a step at
 // or below it is a replay, which covers the whole verification window and its
 // skew, so there is nothing to expire and nothing that can grow. If the state
 // is unreadable (corrupt, a symlink, readable by group or others, over 256
 // bytes), cannot be written, or the lock cannot be taken, codes are refused
-// (fail closed). A counter ahead of the clock (the clock was set back, or the
+// as ResultUnavailable (fail closed, and not a bad attempt). A counter ahead of the clock (the clock was set back, or the
 // file was edited) refuses codes until time catches up.
 func WithStateFile(path string) Option { return func(p *params) { p.stateFile = path } }
 
@@ -284,6 +330,11 @@ const (
 	// ResultReplay: the code matches a step in the window that was already
 	// consumed (or is older than the last accepted step): a reuse.
 	ResultReplay
+	// ResultUnavailable: the code looks genuine but the replay state could
+	// not be read, written or locked, so it was refused (fail closed). It is
+	// the server's problem, not a wrong code: callers must not count it as a
+	// bad attempt.
+	ResultUnavailable
 )
 
 // String returns "ok", "invalid" or "replay".
@@ -293,6 +344,8 @@ func (r Result) String() string {
 		return "ok"
 	case ResultReplay:
 		return "replay"
+	case ResultUnavailable:
+		return "unavailable"
 	}
 	return "invalid"
 }
@@ -336,84 +389,104 @@ func (v *ReplayGuardedVerifier) keyFingerprint() string {
 	return hex.EncodeToString(sum[:4])
 }
 
-// stateLockTimeout bounds the wait for the state lock; a holder that never
-// lets go refuses codes instead of hanging the approval request.
-var stateLockTimeout = 5 * time.Second
-
 // maxStateBytes bounds the state file: "v1 <8 hex> <int64>\n" is under 40.
 const maxStateBytes = 256
 
 func (v *ReplayGuardedVerifier) lockPath() string { return v.p.stateFile + ".lock" }
 
+// Errors about the state file carry no "totp:" prefix: the log redactor reads
+// "word: word" as a credential key and mangles the line.
+
 // lockState takes the cross-process lock of the state file.
 func (v *ReplayGuardedVerifier) lockState() (func(), error) {
-	unlock, err := secfile.TryLock(v.lockPath(), stateLockTimeout)
+	unlock, err := secfile.TryLock(v.lockPath(), v.p.lockTimeout)
 	if err != nil {
-		return nil, fmt.Errorf("totp: lock state file: %w", err)
+		return nil, fmt.Errorf("lock the TOTP state file: %w", err)
 	}
 	return unlock, nil
 }
 
-// readState returns the persisted counter for this secret: -1 if there is no
-// state file or it belongs to another secret. It refuses a state file that is
-// not a plain private file, because a planted state file could lock every
-// code out or (through a link) be written elsewhere.
-func (v *ReplayGuardedVerifier) readState() (int64, error) {
+// readState returns the persisted counter for this secret and whether the
+// state file existed: (-1, false) for no file, (-1, true) for a file of
+// another secret. It refuses a state file that is not a plain private file,
+// because a planted state file could lock every code out or (through a link)
+// be written elsewhere.
+func (v *ReplayGuardedVerifier) readState() (counter int64, found bool, err error) {
 	path := v.p.stateFile
 	li, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return -1, nil
+		return -1, false, nil
 	}
 	if err != nil {
-		return -1, fmt.Errorf("totp: read state file: %w", err)
+		return -1, false, fmt.Errorf("read the TOTP state file: %w", err)
 	}
 	if !li.Mode().IsRegular() {
-		return -1, fmt.Errorf("totp: state file %s is not a regular file (a symlink or directory?); remove it", path)
+		return -1, false, fmt.Errorf("TOTP state file %s is not a regular file (a symlink or directory?); remove it", path)
 	}
 	if runtime.GOOS != "windows" && li.Mode().Perm()&0o077 != 0 {
-		return -1, fmt.Errorf("totp: state file %s has mode %04o: it must not be accessible by group or others (chmod 600)", path, li.Mode().Perm())
+		return -1, false, fmt.Errorf("TOTP state file %s has mode %04o: it must not be accessible by group or others (chmod 600)", path, li.Mode().Perm())
+	}
+	// Windows: nobody but you, SYSTEM and the administrators may change or
+	// delete it or its ACL (a no-op elsewhere; the mode check above is the
+	// Unix equivalent).
+	if err := secfile.CheckProtectedFile(path); err != nil {
+		return -1, false, fmt.Errorf("TOTP state file: %w", err)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return -1, fmt.Errorf("totp: read state file: %w", err)
+		return -1, false, fmt.Errorf("read the TOTP state file: %w", err)
 	}
 	defer f.Close()
 	if fi, err := f.Stat(); err != nil || !os.SameFile(li, fi) {
-		return -1, fmt.Errorf("totp: state file %s changed while it was being read", path)
+		return -1, false, fmt.Errorf("TOTP state file %s changed while it was being read", path)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
 	if err != nil {
-		return -1, fmt.Errorf("totp: read state file: %w", err)
+		return -1, false, fmt.Errorf("read the TOTP state file: %w", err)
 	}
+	corrupt := fmt.Errorf("TOTP state file %s is corrupt or unreadable and every code is refused until it is fixed; "+
+		"re-enrol with `rgt-vault enroll-2fa` rather than deleting it (after a deletion the server refuses every code "+
+		"for about 90 seconds after its next start)", path)
 	if len(b) > maxStateBytes {
-		return -1, fmt.Errorf("totp: state file %s is too large", path)
+		return -1, false, corrupt
 	}
 	fields := strings.Fields(string(b))
 	if len(fields) != 3 || fields[0] != "v1" {
-		return -1, fmt.Errorf("totp: state file %s is corrupt (delete it only if you know no code was used in the last minute)", path)
+		return -1, false, corrupt
 	}
 	n, perr := strconv.ParseInt(fields[2], 10, 64)
 	if perr != nil || n < -1 {
-		return -1, fmt.Errorf("totp: state file %s is corrupt", path)
+		return -1, false, corrupt
 	}
 	if fields[1] != v.keyFingerprint() {
-		return -1, nil
+		return -1, true, nil
 	}
-	return n, nil
+	return n, true, nil
 }
 
 // loadState reads the persisted step (if any), removes temp files a killed
 // process left behind and proves the state file is writable by writing it
-// back, all under the state lock.
+// back, all under the state lock. A MISSING file is a cold start: which codes
+// were used is unknown, so the current step and the window around it are
+// treated as used (about 90 s of refused codes) and a warning says so.
 func (v *ReplayGuardedVerifier) loadState() error {
 	unlock, err := v.lockState()
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	n, err := v.readState()
+	n, found, err := v.readState()
 	if err != nil {
 		return err
+	}
+	now := v.p.now()
+	young := !v.p.enrolledAt.IsZero() &&
+		now.Sub(v.p.enrolledAt) < time.Duration((v.p.window+1)*v.p.period)*time.Second
+	if !found && !young {
+		n = stepAt(now, v.p.period) + int64(v.p.window)
+		logging.For("totp").Warn("no TOTP state file: refusing every code of the current time step and its window "+
+			"(about 90 seconds), because the codes used before are unknown",
+			slog.String("state", filepath.Base(v.p.stateFile)))
 	}
 	v.removeStaleTemps()
 	if err := v.persist(n); err != nil {
@@ -448,12 +521,12 @@ func (v *ReplayGuardedVerifier) persist(counter int64) error {
 	}
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
-		return fmt.Errorf("totp: write state file: %w", err)
+		return fmt.Errorf("write the TOTP state file: %w", err)
 	}
 	name := filepath.Join(dir, "."+base+".tmp-"+hex.EncodeToString(rnd[:]))
 	tmp, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return fmt.Errorf("totp: write state file: %w", err)
+		return fmt.Errorf("write the TOTP state file: %w", err)
 	}
 	_, werr := fmt.Fprintf(tmp, "v1 %s %d\n", v.keyFingerprint(), counter)
 	if werr == nil {
@@ -462,13 +535,18 @@ func (v *ReplayGuardedVerifier) persist(counter int64) error {
 	if cerr := tmp.Close(); werr == nil {
 		werr = cerr
 	}
+	if werr == nil {
+		// Windows: an owner+SYSTEM ACL instead of the directory's inherited
+		// one (mode 0600 again on Unix).
+		werr = secfile.TightenFile(name)
+	}
 	if werr != nil {
 		_ = os.Remove(name)
-		return fmt.Errorf("totp: write state file: %w", werr)
+		return fmt.Errorf("write the TOTP state file: %w", werr)
 	}
 	if err := os.Rename(name, v.p.stateFile); err != nil {
 		_ = os.Remove(name)
-		return fmt.Errorf("totp: write state file: %w", err)
+		return fmt.Errorf("write the TOTP state file: %w", err)
 	}
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync() // best effort; not supported on every OS
@@ -531,7 +609,7 @@ func (v *ReplayGuardedVerifier) VerifyResultAt(code string, t time.Time) Result 
 			return v.failClosed(err)
 		}
 		defer unlock()
-		disk, err := v.readState()
+		disk, _, err := v.readState()
 		if err != nil {
 			return v.failClosed(err)
 		}
@@ -559,8 +637,8 @@ func (v *ReplayGuardedVerifier) VerifyResultAt(code string, t time.Time) Result 
 }
 
 func (v *ReplayGuardedVerifier) failClosed(err error) Result {
-	logging.For("totp").Error("refusing the TOTP code (fail closed)", slog.String("error", err.Error()))
-	return ResultInvalid
+	logging.For("totp").Error("refusing the TOTP code (fail closed): the replay state cannot be used", slog.String("error", err.Error()))
+	return ResultUnavailable
 }
 
 // pyQuote mirrors urllib.parse.quote(s) with its default safe="/":

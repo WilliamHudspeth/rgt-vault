@@ -103,7 +103,7 @@ func (h *Handlers) reportApprovalFailure(w http.ResponseWriter, r *http.Request,
 		// Repeats of the noisy kinds from one token are coalesced into one
 		// row + one notification per window with a count; the kinds that
 		// matter (lockout, auto-deny) are naturally rare and never coalesced.
-		if kind == approval.EventThrottled || kind == approval.EventSeparation {
+		if kind == approval.EventThrottled || kind == approval.EventSeparation || kind == approval.EventVerifierUnavailable {
 			emit, n := h.events.allow(p.TokenID + "|" + string(kind))
 			if !emit {
 				return
@@ -132,6 +132,8 @@ func (h *Handlers) reportApprovalFailure(w http.ResponseWriter, r *http.Request,
 	case errors.As(err, &te):
 		w.Header().Set("Retry-After", strconv.Itoa(int(te.RetryAfter.Seconds())+1))
 		row(approval.EventThrottled, " reason=operator locked out")
+	case errors.Is(err, approval.ErrVerifierUnavailable):
+		row(approval.EventVerifierUnavailable, " reason=TOTP verifier state unusable; code not counted")
 	case errors.Is(err, approval.ErrSeparationOfDuties):
 		row(approval.EventSeparation, " reason=requester cannot approve its own request")
 	case errors.Is(err, approval.ErrInvalidTOTP):

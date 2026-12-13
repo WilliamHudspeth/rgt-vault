@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
@@ -48,12 +49,23 @@ func TestCapabilityReplayCacheQuotaAndAlert(t *testing.T) {
 			accepted++
 		}
 	}
-	if accepted != captoken.DefaultReplayAgentQuota || !errors.Is(last, captoken.ErrReplay) {
+	if accepted != captoken.DefaultReplayAgentQuota || !errors.Is(last, captoken.ErrReplayQuota) || errors.Is(last, captoken.ErrReplay) {
 		t.Fatalf("flooder accepted %d (want %d), last = %v", accepted, captoken.DefaultReplayAgentQuota, last)
 	}
 	tok, _ := g.Sign("alice", "cap.x", 1, nil, 600)
 	if _, err := g.Verify(tok); err != nil {
 		t.Fatalf("alice refused while another agent flooded: %v", err)
+	}
+	// Delivery is asynchronous: wait for the event.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -76,4 +88,70 @@ func TestCapabilityReplayCacheQuotaAndAlert(t *testing.T) {
 	}
 	// A nil notifier is allowed (the log line is the alarm).
 	replayAlerter(nil)(captoken.ReplayEvent{Kind: captoken.ReplayCacheHigh, Agent: "x", Live: 1, Max: 2})
+}
+
+// RGT-510 review (LOW-1): a notifier that never returns does not stall token
+// verification, and the goroutines it holds are bounded. Mutation check: a
+// synchronous observer hangs the first Verify that raises an alarm.
+func TestReplayAlerterNeverBlocksTheCaller(t *testing.T) {
+	release := make(chan struct{})
+	var started sync.WaitGroup
+	started.Add(1)
+	var once sync.Once
+	n := approval.NotifierFunc(func(context.Context, approval.Event) {
+		once.Do(started.Done)
+		<-release
+	})
+	defer close(release)
+	obs := replayAlerter(n)
+	returned := make(chan struct{})
+	go func() {
+		for i := 0; i < 50; i++ { // far more events than may be in flight
+			obs(captoken.ReplayEvent{Kind: captoken.ReplayCacheFull, Agent: "a", Live: 1, Max: 1})
+		}
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the observer blocked on a slow notifier")
+	}
+	started.Wait() // the first event did reach the notifier
+}
+
+// MED-1: the quota is an operator setting, wired through StackOptions. Mutation
+// check: not passing ReplayAgentQuota on fails the second block.
+func TestCapabilityReplayAgentQuotaIsConfigurable(t *testing.T) {
+	dir := t.TempDir()
+	hk := writeFile(t, filepath.Join(dir, "harness.key"), strings.Repeat("ab", 32)+"\n")
+	v, _, err := capabilityVerifier(StackOptions{HarnessKeyFile: hk, ReplayAgentQuota: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := v.(*captoken.ReplayGuard)
+	ok := 0
+	var last error
+	for i := 0; i < 20; i++ {
+		tok, _ := g.Sign("busy", "cap.x", 1, map[string]any{"i": i}, 600)
+		if _, err := g.Verify(tok); err == nil {
+			ok++
+		} else {
+			last = err
+		}
+	}
+	if ok != 7 || !errors.Is(last, captoken.ErrReplayQuota) {
+		t.Fatalf("accepted %d with a quota of 7, last = %v", ok, last)
+	}
+	// The default admits a busy honest agent: 900 calls inside one 60 s lifetime.
+	v, _, err = capabilityVerifier(StackOptions{HarnessKeyFile: hk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g = v.(*captoken.ReplayGuard)
+	for i := 0; i < 900; i++ {
+		tok, _ := g.Sign("busy", "cap.x", 1, map[string]any{"i": i}, 60)
+		if _, err := g.Verify(tok); err != nil {
+			t.Fatalf("call %d of an honest busy agent: %v", i, err)
+		}
+	}
 }

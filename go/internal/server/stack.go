@@ -105,6 +105,11 @@ type StackOptions struct {
 	// token goes to exactly one verifier by its version ("v": 2 -> HMAC,
 	// 3 -> Ed25519, anything else refused; captoken.VersionDispatcher).
 	HarnessPubKeyFiles []string
+	// ReplayAgentQuota is how many live single-use capability tokens one agent
+	// may hold in the replay cache (RGT-510); 0 means
+	// captoken.DefaultReplayAgentQuota. A token stays in the cache until it
+	// expires, so the sustainable call rate is quota / token lifetime.
+	ReplayAgentQuota int
 
 	// AllowPrivateNetwork lets the built-in HTTP actions reach loopback and
 	// private addresses (python --allow-private-network; SSRF risk).
@@ -346,7 +351,11 @@ func capabilityVerifier(o StackOptions) (captoken.TokenVerifier, string, error) 
 	// token id until the token expires (batch H2, RGT-338).
 	// RGT-510: one agent cannot fill the cache (per-agent quota), and the
 	// operator is told when an agent hits its quota or the cache passes 75 %.
-	return captoken.NewReplayGuard(inner, captoken.WithReplayObserver(replayAlerter(o.Notifier))), desc, nil
+	gopts := []captoken.ReplayGuardOption{captoken.WithReplayObserver(replayAlerter(o.Notifier))}
+	if o.ReplayAgentQuota > 0 {
+		gopts = append(gopts, captoken.WithReplayAgentQuota(o.ReplayAgentQuota))
+	}
+	return captoken.NewReplayGuard(inner, gopts...), desc, nil
 }
 
 // OpenStack opens the vault described by o, with the built-in actions and
@@ -395,7 +404,13 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 			// and a reuse is reported (audited and notified) as a replay.
 			// The last accepted step is kept in a file next to the secret,
 			// so a restart does not reopen the replay window (RGT-510).
-			v, err := totp.NewReplayGuardedVerifier(string(secret), totp.WithStateFile(secretPath+".state"))
+			topts := []totp.Option{totp.WithStateFile(secretPath + ".state")}
+			if fi, serr := os.Stat(secretPath); serr == nil {
+				// A secret younger than the window cannot have had a code used
+				// (cold-start guard of a missing state file, RGT-510).
+				topts = append(topts, totp.WithEnrolledAt(fi.ModTime()))
+			}
+			v, err := totp.NewReplayGuardedVerifier(string(secret), topts...)
 			if err != nil {
 				return nil, fmt.Errorf("TOTP secret: %w", err)
 			}
@@ -405,6 +420,8 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 					return approval.CodeOK
 				case totp.ResultReplay:
 					return approval.CodeReplay
+				case totp.ResultUnavailable:
+					return approval.CodeUnavailable
 				}
 				return approval.CodeInvalid
 			}))

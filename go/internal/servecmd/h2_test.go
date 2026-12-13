@@ -149,3 +149,53 @@ func TestSecurityWebhookFlagIsDeprecated(t *testing.T) {
 		t.Fatalf("flag = %+v", f)
 	}
 }
+
+// RGT-509 review (Kilo): the override env var takes the usual boolean
+// spellings, and a typo stops start-up instead of reading as "off".
+func TestSecurityWebhookInsecureEnvSpellings(t *testing.T) {
+	home := map[string]string{"HOME": t.TempDir()}
+	for _, v := range []string{"1", "true", "TRUE", "yes", "on"} {
+		e := map[string]string{"HOME": home["HOME"], "RGT_VAULT_SECURITY_WEBHOOK_URL": "http://hooks.example.com/x",
+			"RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP": v}
+		cfg, err := parse(flagsOf(nil), env(e))
+		if err != nil || !cfg.securityWebhookInsecure {
+			t.Errorf("%q: %+v %v", v, cfg, err)
+		}
+	}
+	e := map[string]string{"HOME": home["HOME"], "RGT_VAULT_SECURITY_WEBHOOK_URL": "https://hooks.example.com/x",
+		"RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP": "ture"}
+	if _, err := parse(flagsOf(nil), env(e)); err == nil || !strings.Contains(err.Error(), "RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP") {
+		t.Fatalf("a typo was accepted or not named: %v", err)
+	}
+}
+
+// MED-1 of the PR #107 review: the replay quota is an operator setting.
+func TestCapabilityReplayAgentQuotaSetting(t *testing.T) {
+	home := map[string]string{"HOME": t.TempDir()}
+	cfg, err := parse(flagsOf(nil), env(home))
+	if err != nil || cfg.replayAgentQuota != 0 {
+		t.Fatalf("default: %+v %v", cfg, err)
+	}
+	if cfg, err = parse(flagsOf(func(f *Flags) { f.CapabilityReplayAgentQuota = 2000 }), env(home)); err != nil || cfg.replayAgentQuota != 2000 {
+		t.Fatalf("flag: %+v %v", cfg, err)
+	}
+	e := map[string]string{"HOME": home["HOME"], "RGT_VAULT_CAPABILITY_REPLAY_AGENT_QUOTA": "3000"}
+	if cfg, err = parse(flagsOf(nil), env(e)); err != nil || cfg.replayAgentQuota != 3000 {
+		t.Fatalf("env: %+v %v", cfg, err)
+	}
+	if cfg, err = parse(flagsOf(func(f *Flags) { f.CapabilityReplayAgentQuota = 5 }), env(e)); err != nil || cfg.replayAgentQuota != 5 {
+		t.Fatalf("the flag wins over the env var: %+v %v", cfg, err)
+	}
+	for _, bad := range []int{-1, 4097, 1 << 20} {
+		if _, err := parse(flagsOf(func(f *Flags) { f.CapabilityReplayAgentQuota = bad }), env(home)); err == nil || !strings.Contains(err.Error(), "--capability-replay-agent-quota") {
+			t.Errorf("%d accepted or unnamed: %v", bad, err)
+		}
+	}
+	e["RGT_VAULT_CAPABILITY_REPLAY_AGENT_QUOTA"] = "lots"
+	if _, err := parse(flagsOf(nil), env(e)); err == nil {
+		t.Fatal("a non-number env var was accepted")
+	}
+	if NewCommand(Env{}, nil).Flags().Lookup("capability-replay-agent-quota") == nil {
+		t.Fatal("the flag is not registered")
+	}
+}

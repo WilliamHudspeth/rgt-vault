@@ -162,7 +162,11 @@ func (c *cli) onlyPending(verb string, stderr io.Writer) (pendingRequest, error)
 	// RGT-510: who really made it (token id and identity from the server's
 	// authentication, not the name the request states).
 	if r.RequesterTokenID != "" {
-		fmt.Fprintf(stderr, "  requested by: token %s (agent %s)\n", safeText(r.RequesterTokenID, maxNameCol), safeText(r.RequesterAgent, maxNameCol))
+		agent := "unknown" // legacy shared-token mode: the server has no agent for it
+		if r.RequesterAgent != "" {
+			agent = safeText(r.RequesterAgent, maxNameCol)
+		}
+		fmt.Fprintf(stderr, "  requested by: token %s (agent: %s)\n", safeText(r.RequesterTokenID, maxNameCol), agent)
 	}
 	fmt.Fprintf(stderr, "  secret:       %s/%s\n  action:       %s\n",
 		safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol), safeText(r.Action, maxNameCol))

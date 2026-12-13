@@ -1,9 +1,15 @@
 package server
 
 import (
+	"fmt"
 	"math"
+	"os"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 )
 
 // RGT-510: the operator's list shows who really asked (token id and agent from
@@ -76,5 +82,52 @@ func TestApproverContextAndBinding(t *testing.T) {
 	}
 	if res := <-done; res.code != 200 {
 		t.Fatalf("approved use: %d %v", res.code, res.body)
+	}
+}
+
+// RGT-510 review (LOW-2): when the TOTP verifier's state is unusable, an
+// operator's CORRECT code is refused as "unavailable" (503), is not counted as
+// a bad attempt (no auto-deny, no lockout, no bad-code event), and raises its
+// own security event. Mutation check: mapping the state failure to an invalid
+// code fails this test.
+func TestVerifierStateFailureIsNotABadCode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX modes")
+	}
+	var secretPath string
+	e := newH2Env(t, func(so *StackOptions) { secretPath = so.TOTPSecretFile })
+	e.seed("prod", "guarded", "SENTINEL", true)
+	done := e.useAsync("prod", "guarded")
+	id := e.pending(1)[0]["request_id"].(string)
+	// Make the replay state untrusted after the server started.
+	if err := os.Chmod(secretPath+".state", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 15; i++ { // more than the request cap (5) and the operator cap (10)
+		code, body, _ := e.approve(e.opA, id, e.goodCode())
+		if code != 503 || body["error"] != "ApprovalVerifierUnavailable" && !strings.Contains(fmt.Sprint(body), "ApprovalVerifierUnavailable") {
+			t.Fatalf("attempt %d: %d %v", i, code, body)
+		}
+	}
+	if n := e.notes.count(approval.EventVerifierUnavailable); n < 1 {
+		t.Fatalf("no %s event: %v", approval.EventVerifierUnavailable, e.notes.kinds())
+	}
+	for _, k := range []approval.EventKind{approval.EventBadCode, approval.EventAutoDenied, approval.EventLockout, approval.EventThrottled} {
+		if e.notes.count(k) != 0 {
+			t.Fatalf("an unusable verifier raised %s", k)
+		}
+	}
+	if len(e.pending(1)) != 1 {
+		t.Fatal("the request did not stay pending")
+	}
+	// Repair the state: the same operator approves at once (not locked out).
+	if err := os.Chmod(secretPath+".state", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, m, _ := e.approve(e.opA, id, e.goodCode()); c != 200 {
+		t.Fatalf("approve after the repair: %d %v", c, m)
+	}
+	if res := <-done; res.code != 200 {
+		t.Fatalf("use: %d %v", res.code, res.body)
 	}
 }

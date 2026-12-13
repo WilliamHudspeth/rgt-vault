@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"fmt"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +19,7 @@ func TestTwoFactorReplayQuotaFlooderCannotEvictOthers(t *testing.T) {
 	now := time.Unix(1_900_000_000, 0)
 	far := now.Unix() + 3600
 	h, err := NewTwoFactorHook(testKey, WithClock(func() time.Time { return now }),
-		WithReplayCacheSize(20), WithReplayAgentQuota(6))
+		WithReplayCacheSize(16), WithReplayAgentQuota(6))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,13 +52,24 @@ func TestTwoFactorReplayQuotaFlooderCannotEvictOthers(t *testing.T) {
 		t.Fatalf("bob: %+v", r)
 	}
 	// When the cache is full anyway (many agents), the heaviest agent pays.
+	// 3 (alice) + 6 (flooder) + 1 (bob) = 10 entries; the next 9 reach 19 > 16,
+	// so the cache must evict, and it must evict the flooder's.
+	flooderBefore := h.perAgent["flooder"]
 	for _, a := range []string{"c1", "c2", "c3"} {
 		for i := 0; i < 3; i++ {
-			h.accept(a, fmt.Sprintf("%s-%d", a, i), far, "ok")
+			if r := h.accept(a, fmt.Sprintf("%s-%d", a, i), far, "ok"); r.Decision != vault.HookAllow {
+				t.Fatalf("%s-%d: %+v", a, i, r)
+			}
 		}
 	}
-	if len(h.seen) > 20 {
+	if len(h.seen) > 16 {
 		t.Fatalf("cache over its bound: %d", len(h.seen))
+	}
+	if h.perAgent["flooder"] >= flooderBefore {
+		t.Fatalf("the cache filled up without evicting the heaviest agent's ids: flooder %d -> %d (%v)", flooderBefore, h.perAgent["flooder"], h.perAgent)
+	}
+	if h.perAgent["alice"] != 3 || h.perAgent["bob"] != 1 {
+		t.Fatalf("a light agent lost ids: %v", h.perAgent)
 	}
 	if _, ok := h.seen["alice-0"]; !ok {
 		t.Fatalf("a light agent's id was evicted while a heavier agent held more: %v", h.perAgent)
@@ -90,5 +102,37 @@ func TestTwoFactorReplayQuotaFreesOnExpiryAndClamps(t *testing.T) {
 	}
 	if len(h.seen) != 1 || h.perAgent["a"] != 1 {
 		t.Fatalf("seen=%v perAgent=%v", h.seen, h.perAgent)
+	}
+}
+
+// RGT-510 review (Kilo): a quota hit in the hook's cache is reported through
+// the observer, rate-limited, without the token. Mutation check: not calling
+// the observer fails this test.
+func TestTwoFactorReplayQuotaHitIsObserved(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	var evs []captoken.ReplayEvent
+	h, err := NewTwoFactorHook(testKey, WithClock(func() time.Time { return now }),
+		WithReplayAgentQuota(2), WithReplayObserver(func(e captoken.ReplayEvent) { evs = append(evs, e) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	far := now.Unix() + 3600
+	for i := 0; i < 50; i++ {
+		h.accept("flooder", fmt.Sprintf("secret-token-id-%d", i), far, "ok")
+	}
+	if len(evs) != 1 {
+		t.Fatalf("%d events for 48 refusals, want 1 (rate-limited): %+v", len(evs), evs)
+	}
+	e := evs[0]
+	if e.Kind != captoken.ReplayAgentQuota || e.Agent != "flooder" || e.AgentQuota != 2 || e.AgentLive != 2 {
+		t.Fatalf("event = %+v", e)
+	}
+	if strings.Contains(fmt.Sprint(e), "secret-token-id") {
+		t.Fatal("the event carries a token id")
+	}
+	now = now.Add(61 * time.Second)
+	h.accept("flooder", "again", far, "ok")
+	if len(evs) != 2 {
+		t.Fatalf("no event a minute later: %d", len(evs))
 	}
 }

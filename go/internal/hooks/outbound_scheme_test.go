@@ -143,3 +143,44 @@ func TestRefusedWebhookURLNeverDials(t *testing.T) {
 	default:
 	}
 }
+
+// A plain-http URL admitted only because its host NAME is loopback must dial
+// loopback only, even with allow_remote (a name that resolves elsewhere would
+// get the bearer token in clear text). Mutation check: returning allowRemote
+// unchanged fails the first case.
+func TestRemoteAllowedPlainHTTPStaysOnLoopback(t *testing.T) {
+	for _, c := range []struct {
+		url                   string
+		allowRemote, insecure bool
+		want                  bool
+	}{
+		{"http://localhost:8080/x", true, false, false},
+		{"HTTP://localhost/x", true, false, false},
+		{"http://hooks.example.com/x", true, true, true}, // the explicit override
+		{"https://hooks.example.com/x", true, false, true},
+		{"https://hooks.example.com/x", false, false, false},
+		{"http://localhost/x", false, true, false},
+	} {
+		if got := remoteAllowed(c.url, c.allowRemote, c.insecure); got != c.want {
+			t.Errorf("remoteAllowed(%q, remote=%v, insecure=%v) = %v, want %v", c.url, c.allowRemote, c.insecure, got, c.want)
+		}
+	}
+}
+
+func TestEnvBool(t *testing.T) {
+	for _, v := range []string{"1", "true", "TRUE", " yes ", "On", "t", "y"} {
+		if b, err := EnvBool("X", v); err != nil || !b {
+			t.Errorf("%q = %v %v", v, b, err)
+		}
+	}
+	for _, v := range []string{"", "0", "false", "No", "off", "f"} {
+		if b, err := EnvBool("X", v); err != nil || b {
+			t.Errorf("%q = %v %v", v, b, err)
+		}
+	}
+	for _, v := range []string{"ture", "2", "enabled", "yes please"} {
+		if _, err := EnvBool("RGT_X", v); err == nil || !strings.Contains(err.Error(), "RGT_X") {
+			t.Errorf("%q accepted or unnamed: %v", v, err)
+		}
+	}
+}

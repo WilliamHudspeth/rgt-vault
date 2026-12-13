@@ -9,22 +9,16 @@ import (
 const DefaultReplayCacheSize = 4096
 
 // DefaultReplayAgentQuota bounds how many live token ids ONE agent may hold
-// in the cache (RGT-510): 1/16 of the default cache, so it takes at least
-// sixteen agent ids to fill it. Single-use tokens that expire in minutes, one
-// per call, stay far below it for any honest agent.
-const DefaultReplayAgentQuota = 256
+// in the cache (RGT-510). An id stays until its token expires, so the quota
+// is a number of calls per token lifetime: 1024 allows about 17 calls a
+// second with the usual 60 s tokens (and about 0.3 a second with 1 h tokens).
+// A busier agent needs a bigger quota (serve --capability-replay-agent-quota)
+// or shorter tokens; a quota above the cache size has no effect.
+const DefaultReplayAgentQuota = 1024
 
 // replayHighWater is the occupancy (percent of the cache) at which the
 // observer is told the cache is getting full.
 const replayHighWater = 75
-
-// replayAlertEvery rate-limits observer events of one kind (and agent): a
-// flooder cannot turn the alarm into a flood of its own.
-const replayAlertEvery = 60 * time.Second
-
-// maxAlertKeys bounds the rate-limit table itself; agents beyond it share one
-// bucket.
-const maxAlertKeys = 1024
 
 // ReplayEventKind says what a ReplayObserver is told.
 type ReplayEventKind int
@@ -65,7 +59,9 @@ type ReplayEvent struct {
 }
 
 // ReplayObserver receives ReplayEvents. It is called without the cache lock
-// held, at most once per kind and agent per minute, and must not block.
+// held, rate-limited by ReplayAlerts (one event per kind and agent per minute,
+// a few per kind per minute in all), and must not block the request: hand the
+// event to something asynchronous.
 type ReplayObserver func(ReplayEvent)
 
 // ReplayGuard wraps a TokenVerifier so every v2 capability token is
@@ -83,14 +79,14 @@ type ReplayObserver func(ReplayEvent)
 //     dead id. An expired token is refused by the inner verifier before it
 //     reaches the cache, so forgetting it cannot enable a replay.
 //   - the cache is bounded. When it is full of live ids a NEW token is
-//     refused (ErrReplay, "replay cache full") rather than evicting a live
+//     refused (ErrReplayQuota, not a replay) rather than evicting a live
 //     id, because eviction would re-open exactly the replay this guards.
 //     Only holders of the signing key can fill it, with tokens that expire
 //     on their own.
 //   - each agent id may hold at most a quota of live ids (RGT-510,
 //     DefaultReplayAgentQuota): an agent that mints tokens for itself in a
-//     loop fills its own quota and is refused (fail closed, "replay quota
-//     for this agent reached"), while every other agent keeps working. The
+//     loop fills its own quota and is refused (fail closed, ErrReplayQuota),
+//     while every other agent keeps working. The
 //     quota is per agent id as the token states it: a holder of the shared
 //     v2 HMAC key can mint tokens under any agent id, so against that holder
 //     the quota only raises the cost (it needs a new id per quota); v3
@@ -123,10 +119,11 @@ type ReplayGuard struct {
 	quota    int
 	observer ReplayObserver
 
+	alerts *ReplayAlerts
+
 	mu      sync.Mutex
 	seen    map[string]replayEntry
-	perAgnt map[string]int   // agent id -> live entries
-	alerted map[string]int64 // rate-limit key -> unix seconds of the last event
+	perAgnt map[string]int // agent id -> live entries
 }
 
 type replayEntry struct {
@@ -187,10 +184,11 @@ func NewReplayGuard(inner TokenVerifier, opts ...ReplayGuardOption) *ReplayGuard
 		return nil
 	}
 	g := &ReplayGuard{inner: inner, max: DefaultReplayCacheSize, quota: DefaultReplayAgentQuota, now: time.Now,
-		seen: map[string]replayEntry{}, perAgnt: map[string]int{}, alerted: map[string]int64{}}
+		seen: map[string]replayEntry{}, perAgnt: map[string]int{}}
 	for _, o := range opts {
 		o(g)
 	}
+	g.alerts = NewReplayAlerts(g.now)
 	return g
 }
 
@@ -217,8 +215,10 @@ func (g *ReplayGuard) VerifyUnconsumed(token string) (*CapabilityV2Token, error)
 	return g.inner.Verify(token)
 }
 
-// Consume records tok as used. A token that was already consumed, an agent
-// at its quota, or a cache full of live ids, is ErrReplay.
+// Consume records tok as used. A token that was already consumed is
+// ErrReplay; an agent at its quota, or a cache full of live ids, is
+// ErrReplayQuota (the token was NOT used and is not a replay: the caller may
+// retry the same token once some entries expire).
 func (g *ReplayGuard) Consume(tok *CapabilityV2Token) error {
 	var ev *ReplayEvent
 	err := func() error {
@@ -235,17 +235,17 @@ func (g *ReplayGuard) Consume(tok *CapabilityV2Token) error {
 		}
 		agent := tok.AgentID
 		if g.perAgnt[agent] >= g.quota {
-			ev = g.event(ReplayAgentQuota, agent, now)
-			return newErr(kindReplay, "replay quota for this agent reached; refusing a new token")
+			ev = g.event(ReplayAgentQuota, agent)
+			return newErr(kindReplayQuota, "this agent has too many live capability tokens in the replay cache (quota %d); retry after some expire", g.quota)
 		}
 		if len(g.seen) >= g.max {
-			ev = g.event(ReplayCacheFull, agent, now)
-			return newErr(kindReplay, "replay cache full; refusing a new token")
+			ev = g.event(ReplayCacheFull, agent)
+			return newErr(kindReplayQuota, "the replay cache is full of live tokens; retry after some expire")
 		}
 		g.seen[tok.TokenID] = replayEntry{exp: tok.ExpiresAt, agent: agent}
 		g.perAgnt[agent]++
 		if len(g.seen)*100 >= g.max*replayHighWater {
-			ev = g.event(ReplayCacheHigh, agent, now)
+			ev = g.event(ReplayCacheHigh, agent)
 		}
 		return nil
 	}()
@@ -265,21 +265,10 @@ func (g *ReplayGuard) forget(id string, e replayEntry) {
 
 // event builds the observer event if it is not rate-limited (the caller holds
 // the lock); nil means "say nothing".
-func (g *ReplayGuard) event(kind ReplayEventKind, agent string, now int64) *ReplayEvent {
-	if g.observer == nil {
+func (g *ReplayGuard) event(kind ReplayEventKind, agent string) *ReplayEvent {
+	if g.observer == nil || !g.alerts.Allow(kind, agent) {
 		return nil
 	}
-	key := kind.String() + "/" + agent
-	if kind == ReplayCacheHigh {
-		key = kind.String() // one alarm for the cache, whoever tipped it
-	}
-	if _, known := g.alerted[key]; !known && len(g.alerted) >= maxAlertKeys {
-		key = kind.String() + "/*"
-	}
-	if last, ok := g.alerted[key]; ok && now-last < int64(replayAlertEvery/time.Second) {
-		return nil
-	}
-	g.alerted[key] = now
 	return &ReplayEvent{Kind: kind, Agent: agent, Live: len(g.seen), Max: g.max,
 		AgentLive: g.perAgnt[agent], AgentQuota: g.quota}
 }

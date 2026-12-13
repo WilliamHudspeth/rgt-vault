@@ -37,7 +37,8 @@ func TestReplayQuotaFlooderCannotBlockOthers(t *testing.T) {
 	if accepted != 10 {
 		t.Fatalf("flooder got %d tokens in, want its quota of 10", accepted)
 	}
-	if !errors.Is(quotaErr, ErrReplay) || !strings.Contains(quotaErr.Error(), "quota") {
+	if !errors.Is(quotaErr, ErrReplayQuota) || errors.Is(quotaErr, ErrReplay) || !errors.Is(quotaErr, ErrToken) ||
+		strings.Contains(quotaErr.Error(), "token replay") || !strings.Contains(quotaErr.Error(), "quota") {
 		t.Fatalf("flooder's refusal = %v", quotaErr)
 	}
 	if g.Len() != 10 {
@@ -53,7 +54,7 @@ func TestReplayQuotaFlooderCannotBlockOthers(t *testing.T) {
 	}
 	// The flooder stays refused; the others' accepted tokens stay replay-protected
 	// (nothing was evicted to make room).
-	if _, err := g.Verify(mint(t, g, "flooder", 1000, 600)); !errors.Is(err, ErrReplay) {
+	if _, err := g.Verify(mint(t, g, "flooder", 1000, 600)); !errors.Is(err, ErrReplayQuota) {
 		t.Fatalf("flooder after others = %v", err)
 	}
 	tk := mint(t, g, "alice", 0, 600)
@@ -69,7 +70,7 @@ func TestReplayQuotaFreesOnExpiryAndKeepsCountsExact(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := g.Verify(mint(t, g, "a", 3, 10)); !errors.Is(err, ErrReplay) {
+	if _, err := g.Verify(mint(t, g, "a", 3, 10)); !errors.Is(err, ErrReplayQuota) {
 		t.Fatalf("over quota = %v", err)
 	}
 	// A refused token is not remembered and does not count.
@@ -96,7 +97,11 @@ func TestReplayQuotaFreesOnExpiryAndKeepsCountsExact(t *testing.T) {
 
 func TestReplayQuotaDefaultsAndClamp(t *testing.T) {
 	g, _ := guardFixture(t)
-	if g.quota != DefaultReplayAgentQuota || DefaultReplayAgentQuota*16 > DefaultReplayCacheSize {
+	// 17 calls a second for a 60 s token lifetime (MED-1 of the PR #107 review).
+	if DefaultReplayAgentQuota < 16*60 {
+		t.Fatalf("the default quota %d refuses an agent making 16 calls a second with 60 s tokens", DefaultReplayAgentQuota)
+	}
+	if g.quota != DefaultReplayAgentQuota || DefaultReplayAgentQuota > DefaultReplayCacheSize {
 		t.Fatalf("quota %d vs cache %d", g.quota, DefaultReplayCacheSize)
 	}
 	g, _ = guardFixture(t, WithReplayAgentQuota(-3))
@@ -183,5 +188,98 @@ func TestReplayQuotaConcurrent(t *testing.T) {
 	wg.Wait()
 	if ok["x"] != 50 || ok["y"] != 50 {
 		t.Fatalf("accepted per agent = %v, want exactly the quota (50) each", ok)
+	}
+}
+
+// MED-1 of the PR #107 review: a busy but honest agent is not refused by the
+// default quota. 300 tokens in one lifetime used to be refused from the 257th.
+// Mutation check: a default of 256 fails this test.
+func TestReplayDefaultQuotaAdmitsABusyAgent(t *testing.T) {
+	g, _ := guardFixture(t)
+	for i := 0; i < 900; i++ {
+		if _, err := g.Verify(mint(t, g, "busy", i, 60)); err != nil {
+			t.Fatalf("call %d of an honest busy agent refused: %v", i, err)
+		}
+	}
+}
+
+// The quota and the cache-full refusal are not replays: the token is not
+// consumed and can be presented again once entries expire, which a harness
+// reading "replay" as "my response was lost, do not retry" would never do.
+func TestReplayQuotaRefusalDoesNotConsumeTheToken(t *testing.T) {
+	g, clk := guardFixture(t, WithReplayAgentQuota(2))
+	for i := 0; i < 2; i++ {
+		if _, err := g.Verify(mint(t, g, "a", i, 10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tok := mint(t, g, "a", 99, 600)
+	if _, err := g.Verify(tok); !errors.Is(err, ErrReplayQuota) {
+		t.Fatalf("over quota = %v", err)
+	}
+	clk.add(11 * time.Second) // the two short tokens expire
+	if _, err := g.Verify(tok); err != nil {
+		t.Fatalf("the same token after entries expired: %v", err)
+	}
+	if _, err := g.Verify(tok); !errors.Is(err, ErrReplay) || errors.Is(err, ErrReplayQuota) {
+		t.Fatalf("a real reuse = %v", err)
+	}
+}
+
+// ReplayAlerts: one event per kind and agent per minute, a few per kind per
+// minute whatever the agents, keyed by kind alone for the cache alarms, a
+// bounded table that drops stale keys.
+func TestReplayAlertsLimits(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	a := NewReplayAlerts(clk.now)
+	if !a.Allow(ReplayAgentQuota, "x") || a.Allow(ReplayAgentQuota, "x") {
+		t.Fatal("one event per agent per minute")
+	}
+	// A client that invents agent ids (legacy shared-token mode) gets at most
+	// maxAlertsPerKindPerWindow events a minute, not one per id.
+	got := 1
+	for i := 0; i < 5000; i++ {
+		if a.Allow(ReplayAgentQuota, fmt.Sprintf("fake-%d", i)) {
+			got++
+		}
+	}
+	if got != maxAlertsPerKindPerWindow {
+		t.Fatalf("%d quota events in a minute, want %d", got, maxAlertsPerKindPerWindow)
+	}
+	// Cache alarms ignore the agent: one per minute.
+	if !a.Allow(ReplayCacheFull, "a") || a.Allow(ReplayCacheFull, "b") || a.Allow(ReplayCacheFull, "c") {
+		t.Fatal("cache_full must be keyed by kind alone")
+	}
+	if !a.Allow(ReplayCacheHigh, "a") || a.Allow(ReplayCacheHigh, "b") {
+		t.Fatal("cache_high must be keyed by kind alone")
+	}
+	// A minute later the budget is back and stale keys are dropped.
+	clk.add(61 * time.Second)
+	if !a.Allow(ReplayAgentQuota, "x") {
+		t.Fatal("no event a minute later")
+	}
+	if a.Len() > 4 {
+		t.Fatalf("stale keys kept: %d", a.Len())
+	}
+}
+
+// The rate-limit table stays small however many agent ids are invented and for
+// however long: keys older than a minute are dropped, and a minute admits only
+// a few events per kind. Mutation check: dropping the sweep in Allow makes Len
+// grow with the hours.
+func TestReplayAlertsTableIsBounded(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	a := NewReplayAlerts(clk.now)
+	most := 0
+	for i := 0; i < 20000; i++ {
+		a.Allow(ReplayAgentQuota, fmt.Sprintf("a%d", i))
+		a.Allow(ReplayCacheFull, fmt.Sprintf("a%d", i))
+		clk.add(500 * time.Millisecond)
+		if n := a.Len(); n > most {
+			most = n
+		}
+	}
+	if limit := 2*maxAlertsPerKindPerWindow + 4; most > limit {
+		t.Fatalf("the table reached %d keys, want at most %d", most, limit)
 	}
 }

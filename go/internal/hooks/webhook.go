@@ -101,7 +101,7 @@ func NewWebhookHook(rawURL string, opts ...WebhookOption) (*WebhookHook, error) 
 	idURL := url.URL{Scheme: u.Scheme, Host: u.Host}
 	h.Base = NewBase("webhook:" + idURL.String())
 	h.url = rawURL
-	dialer := netguard.NewDialer(h.allowRemote)
+	dialer := netguard.NewDialer(remoteAllowed(rawURL, h.allowRemote, h.allowInsecure))
 	h.client = &http.Client{
 		Timeout: h.timeout,
 		// Never follow redirects: a redirect could pivot the request (and
@@ -233,4 +233,34 @@ func jsonKind(v any) string {
 	default:
 		return "number"
 	}
+}
+
+// remoteAllowed is the allowRemote the dialer gets for rawURL. A plain http://
+// URL that passed CheckOutboundURL only because its host NAME is loopback
+// ("localhost") must also DIAL loopback, whatever allow_remote says: otherwise
+// a name that resolves elsewhere would be reached in clear text with the
+// bearer token. Remote hosts over plain http need the explicit insecure
+// override; https is unaffected (RGT-510 review).
+func remoteAllowed(rawURL string, allowRemote, allowInsecure bool) bool {
+	if !allowRemote {
+		return false
+	}
+	if u, err := url.Parse(rawURL); err == nil && strings.EqualFold(u.Scheme, "http") && !allowInsecure {
+		return false
+	}
+	return true
+}
+
+// EnvBool reads a boolean switch from the environment: 1, true, yes, on (any
+// case) are true; 0, false, no, off and the empty string are false. Anything
+// else is an error naming the variable, so a typo such as "ture" is not read
+// as "off" in silence (RGT-509 review).
+func EnvBool(name, value string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "0", "false", "f", "no", "n", "off":
+		return false, nil
+	case "1", "true", "t", "yes", "y", "on":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s=%q is not a boolean (use 1, true, yes, on, or 0, false, no, off)", name, value)
 }

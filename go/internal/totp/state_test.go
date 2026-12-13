@@ -22,6 +22,12 @@ import (
 
 const stateTestNow = 1_700_000_000
 
+// stateOpts is WithStateFile with a clock ten minutes before the tests' "now",
+// so the cold-start guard of a missing state file does not refuse their codes.
+func stateOpts(path string) []Option {
+	return []Option{WithStateFile(path), WithClock(func() time.Time { return time.Unix(stateTestNow-600, 0) })}
+}
+
 func stateSecret() string { return b32Secret("12345678901234567890") }
 
 // A code is refused after kill -9 of the process that accepted it. The child
@@ -66,7 +72,7 @@ func TestStateSurvivesKill9(t *testing.T) {
 			_ = cmd.Wait()
 
 			// "Restart": a new verifier over the state the dead process left.
-			v, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state))
+			v, err := NewReplayGuardedVerifier(stateSecret(), stateOpts(state)...)
 			if err != nil {
 				t.Fatalf("restart after kill -9: %v", err)
 			}
@@ -89,7 +95,7 @@ func TestStateSurvivesKill9(t *testing.T) {
 			if err := os.WriteFile(leftover, []byte("v1 junk"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state)); err != nil {
+			if _, err := NewReplayGuardedVerifier(stateSecret(), stateOpts(state)...); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := os.Stat(leftover); !os.IsNotExist(err) {
@@ -100,7 +106,7 @@ func TestStateSurvivesKill9(t *testing.T) {
 }
 
 func kill9Child() {
-	v, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(os.Getenv("TOTP_KILL9_STATE")))
+	v, err := NewReplayGuardedVerifier(stateSecret(), stateOpts(os.Getenv("TOTP_KILL9_STATE"))...)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -123,11 +129,11 @@ func kill9Child() {
 // this fail.
 func TestStateIsSharedBetweenVerifiers(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "totp.state")
-	a, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state))
+	a, err := NewReplayGuardedVerifier(stateSecret(), stateOpts(state)...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state))
+	b, err := NewReplayGuardedVerifier(stateSecret(), stateOpts(state)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +162,7 @@ func TestStateRaceOneAcceptance(t *testing.T) {
 	const n = 8
 	vs := make([]*ReplayGuardedVerifier, n)
 	for i := range vs {
-		v, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state))
+		v, err := NewReplayGuardedVerifier(stateSecret(), stateOpts(state)...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -231,17 +237,17 @@ func TestStateFileUntrustedFailsClosed(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			state := filepath.Join(t.TempDir(), "totp.state")
-			v, err := NewReplayGuardedVerifier(secret, WithStateFile(state))
+			v, err := NewReplayGuardedVerifier(secret, stateOpts(state)...)
 			if err != nil {
 				t.Fatal(err)
 			}
 			plant(state)
 			// While running: the genuine code is refused (not accepted, not a replay).
-			if r := v.VerifyResultAt(code, at); r != ResultInvalid {
-				t.Fatalf("code with an untrusted state file = %v, want invalid (fail closed)", r)
+			if r := v.VerifyResultAt(code, at); r != ResultUnavailable {
+				t.Fatalf("code with an untrusted state file = %v, want unavailable (fail closed, not a bad code)", r)
 			}
 			// At start: the server refuses to come up.
-			if _, err := NewReplayGuardedVerifier(secret, WithStateFile(state)); err == nil {
+			if _, err := NewReplayGuardedVerifier(secret, stateOpts(state)...); err == nil {
 				t.Fatal("a verifier was built on an untrusted state file")
 			}
 		})
@@ -250,13 +256,11 @@ func TestStateFileUntrustedFailsClosed(t *testing.T) {
 
 // A lock that stays held refuses codes instead of hanging or accepting.
 func TestStateLockTimeoutFailsClosed(t *testing.T) {
-	defer func(d time.Duration) { stateLockTimeout = d }(stateLockTimeout)
 	state := filepath.Join(t.TempDir(), "totp.state")
-	v, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state))
+	v, err := NewReplayGuardedVerifier(stateSecret(), append(stateOpts(state), WithStateLockTimeout(150*time.Millisecond))...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stateLockTimeout = 150 * time.Millisecond
 	unlock, err := secfile.Lock(state + ".lock")
 	if err != nil {
 		t.Fatal(err)
@@ -264,7 +268,7 @@ func TestStateLockTimeoutFailsClosed(t *testing.T) {
 	at := time.Unix(stateTestNow, 0)
 	code, _ := Generate(stateSecret(), at)
 	start := time.Now()
-	if r := v.VerifyResultAt(code, at); r != ResultInvalid {
+	if r := v.VerifyResultAt(code, at); r != ResultUnavailable {
 		t.Fatalf("code while the state lock is held elsewhere = %v", r)
 	}
 	if time.Since(start) > 3*time.Second {
@@ -284,7 +288,7 @@ func TestStateLockTimeoutFailsClosed(t *testing.T) {
 // until time catches up; it never accepts a replay.
 func TestStateAheadOfClockRefuses(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "totp.state")
-	v, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state))
+	v, err := NewReplayGuardedVerifier(stateSecret(), stateOpts(state)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +297,7 @@ func TestStateAheadOfClockRefuses(t *testing.T) {
 	if r := v.VerifyResultAt(fc, future); r != ResultOK {
 		t.Fatal(r)
 	}
-	v2, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state))
+	v2, err := NewReplayGuardedVerifier(stateSecret(), stateOpts(state)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +311,7 @@ func TestStateAheadOfClockRefuses(t *testing.T) {
 // The state is one fixed-size counter, however many codes were accepted.
 func TestStateSizeIsBounded(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "totp.state")
-	v, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state))
+	v, err := NewReplayGuardedVerifier(stateSecret(), stateOpts(state)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,5 +331,135 @@ func TestStateSizeIsBounded(t *testing.T) {
 		if strings.Contains(e.Name(), ".tmp-") {
 			t.Errorf("temp file left behind: %s", e.Name())
 		}
+	}
+}
+
+// A write failure while recording the step refuses the code as UNAVAILABLE
+// (not accepted, and not counted as a wrong code); once writing works again
+// the same code is accepted. Mutation check: ignoring persist's error in
+// VerifyResultAt accepts the code and fails this test.
+func TestStatePersistFailureRefusesTheCode(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory that refuses new files (not root, not Windows)")
+	}
+	dir := t.TempDir()
+	state := filepath.Join(dir, "totp.state")
+	v, err := NewReplayGuardedVerifier(stateSecret(), stateOpts(state)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(stateTestNow, 0)
+	code, _ := Generate(stateSecret(), at)
+	if err := os.Chmod(dir, 0o500); err != nil { // no new files: the temp file cannot be made
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }()
+	if r := v.VerifyResultAt(code, at); r != ResultUnavailable {
+		t.Fatalf("code with an unwritable state = %v, want unavailable", r)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if r := v.VerifyResultAt(code, at); r != ResultOK {
+		t.Fatalf("the refused code must be usable once the state works: %v", r)
+	}
+}
+
+// A deleted state file is a cold start: the codes used before are unknown, so
+// the current step and its window are refused (about 90 s), and a restart
+// after that is unaffected. Mutation check: loading a missing file as "no
+// step used" (-1) fails the replay assertion.
+func TestStateDeletedFileRefusesTheWindowAfterColdStart(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "totp.state")
+	at := time.Unix(stateTestNow, 0)
+	clock := WithClock(func() time.Time { return at })
+	v, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state), clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The window is refused on a first start too: nothing says it was unused.
+	used, _ := Generate(stateSecret(), at)
+	if r := v.VerifyResultAt(used, at); r != ResultReplay {
+		t.Fatalf("code at a cold start = %v, want replay", r)
+	}
+	later := at.Add(120 * time.Second)
+	lc, _ := Generate(stateSecret(), later)
+	if r := v.VerifyResultAt(lc, later); r != ResultOK {
+		t.Fatalf("code after the window = %v", r)
+	}
+	// Delete the file after a code was used: the restart must not accept it again.
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	v2, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state), WithClock(func() time.Time { return later }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := v2.VerifyResultAt(lc, later); r != ResultReplay {
+		t.Fatalf("used code after the state file was deleted = %v, want replay", r)
+	}
+	// The cold-start step was persisted: a normal restart keeps it, no further wait.
+	next := later.Add(120 * time.Second)
+	nc, _ := Generate(stateSecret(), next)
+	if r := v2.VerifyResultAt(nc, next); r != ResultOK {
+		t.Fatal(r)
+	}
+	v3, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(state), WithClock(func() time.Time { return next }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := v3.VerifyResultAt(nc, next); r != ResultReplay {
+		t.Fatalf("restart with a state file = %v", r)
+	}
+}
+
+func TestStateLockTimeoutOptionAndDefault(t *testing.T) {
+	p, _ := resolve(nil)
+	if p.lockTimeout != DefaultStateLockTimeout || DefaultStateLockTimeout != 5*time.Second {
+		t.Fatalf("default lock timeout = %v", p.lockTimeout)
+	}
+	p, _ = resolve([]Option{WithStateLockTimeout(42 * time.Second)})
+	if p.lockTimeout != 42*time.Second {
+		t.Fatalf("lock timeout = %v", p.lockTimeout)
+	}
+	p, _ = resolve([]Option{WithStateLockTimeout(0), WithStateLockTimeout(-1)})
+	if p.lockTimeout != DefaultStateLockTimeout {
+		t.Fatalf("a non-positive timeout must keep the default: %v", p.lockTimeout)
+	}
+}
+
+// The corrupt-state message tells the operator to re-enrol, not to delete.
+func TestStateCorruptMessageAdvisesReEnrol(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "totp.state")
+	if err := os.WriteFile(state, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewReplayGuardedVerifier(stateSecret(), stateOpts(state)...)
+	if err == nil || !strings.Contains(err.Error(), "enroll-2fa") || strings.HasPrefix(err.Error(), "totp:") ||
+		strings.Contains(err.Error(), "delete it only") {
+		t.Fatalf("corrupt state error = %v", err)
+	}
+}
+
+// A secret younger than the window cannot have had a code used, so a missing
+// state file does not make it wait; an old secret does. Mutation check:
+// ignoring enrolledAt fails the first assertion.
+func TestStateYoungSecretStartsWithoutTheColdStartWait(t *testing.T) {
+	at := time.Unix(stateTestNow, 0)
+	clock := WithClock(func() time.Time { return at })
+	code, _ := Generate(stateSecret(), at)
+	young, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(filepath.Join(t.TempDir(), "s")), clock, WithEnrolledAt(at.Add(-20*time.Second)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := young.VerifyResultAt(code, at); r != ResultOK {
+		t.Fatalf("a 20 s old secret = %v, want ok", r)
+	}
+	old, err := NewReplayGuardedVerifier(stateSecret(), WithStateFile(filepath.Join(t.TempDir(), "s")), clock, WithEnrolledAt(at.Add(-time.Hour)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := old.VerifyResultAt(code, at); r != ResultReplay {
+		t.Fatalf("an hour old secret with no state file = %v, want replay", r)
 	}
 }

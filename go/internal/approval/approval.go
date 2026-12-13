@@ -193,6 +193,11 @@ var (
 	// ErrCodeReplayed: the TOTP code is genuine but was already used (or is
 	// older than the last accepted one). It matches ErrInvalidTOTP too.
 	ErrCodeReplayed = fmt.Errorf("%w: 2FA code already used", ErrInvalidTOTP)
+	// ErrVerifierUnavailable: the TOTP verifier could not check the code (its
+	// replay state is unreadable, unwritable or locked). Nothing was counted
+	// against the request or the operator; the operator can retry once the
+	// server's log shows the cause is fixed.
+	ErrVerifierUnavailable = fmt.Errorf("%w: the 2FA verifier is unavailable (its state cannot be used); the code was not counted, see the server log", ErrApproval)
 	// ErrTooManyAttempts: the request reached its bad-code cap and was denied.
 	ErrTooManyAttempts = fmt.Errorf("%w: too many invalid 2FA codes, request denied", ErrApproval)
 	// ErrTooManyPending: the pending-request cap (global or per agent) is
@@ -266,6 +271,10 @@ const (
 	CodeOK
 	// CodeReplay: genuine but already used.
 	CodeReplay
+	// CodeUnavailable: the check could not be made (the verifier's state
+	// cannot be read, written or locked). The code is refused but is not the
+	// operator's fault: it is not counted toward any limit.
+	CodeUnavailable
 )
 
 // Default attempt limits (see WithAttemptLimits).
@@ -612,6 +621,9 @@ func (b *Broker) ApproveBy(requestID, totpCode string, who Approver) error {
 		res := CodeInvalid
 		if totpCode != "" {
 			res = b.totp(totpCode)
+		}
+		if res == CodeUnavailable {
+			return ErrVerifierUnavailable
 		}
 		if res != CodeOK {
 			return b.badCode(p, key, res == CodeReplay, totpCode == "")

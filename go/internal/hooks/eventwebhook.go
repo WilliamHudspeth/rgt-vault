@@ -99,7 +99,7 @@ func NewEventWebhook(rawURL string, allowRemote bool, opts ...EventWebhookOption
 		// The netguard error never contains the URL (it may carry a token).
 		return nil, fmt.Errorf("security webhook url: %w", err)
 	}
-	dialer := netguard.NewDialer(allowRemote)
+	dialer := netguard.NewDialer(remoteAllowed(rawURL, allowRemote, w.allowInsecure))
 	w.client = &http.Client{
 		Timeout:       w.timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

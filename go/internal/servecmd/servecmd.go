@@ -91,6 +91,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -99,6 +100,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
@@ -305,6 +307,11 @@ type Flags struct {
 	// AllowWritableFreezeDir accepts an unprotected freeze file directory.
 	AllowWritableFreezeDir bool
 
+	// CapabilityReplayAgentQuota is how many live capability tokens one agent
+	// may have in the single-use replay cache (RGT-510); 0 means the default
+	// (1024).
+	CapabilityReplayAgentQuota int
+
 	// RequireApprovalFor lists mutating operations (set, rotate, revoke,
 	// all) that also wait for operator approval (batch H2; default none).
 	RequireApprovalFor string
@@ -350,6 +357,7 @@ type config struct {
 	allowPrivateNetwork bool
 	destinations        actions.DestinationMode
 	freezeFile          string
+	replayAgentQuota    int
 	hookMode            string
 	allowWritableFreeze bool
 
@@ -443,6 +451,19 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 		harnessPubKeyFiles:  pubKeys,
 		allowPrivateNetwork: f.AllowPrivateNetwork,
 	}
+	q := f.CapabilityReplayAgentQuota
+	if v := getenv("RGT_VAULT_CAPABILITY_REPLAY_AGENT_QUOTA"); q == 0 && v != "" {
+		n, perr := strconv.Atoi(strings.TrimSpace(v))
+		if perr != nil {
+			return config{}, fmt.Errorf("RGT_VAULT_CAPABILITY_REPLAY_AGENT_QUOTA %q is not a whole number", v)
+		}
+		q = n
+	}
+	if q < 0 || q > captoken.DefaultReplayCacheSize {
+		return config{}, fmt.Errorf("--capability-replay-agent-quota %d: use 1..%d (the replay cache holds %d tokens in all); 0 means the default %d",
+			q, captoken.DefaultReplayCacheSize, captoken.DefaultReplayCacheSize, captoken.DefaultReplayAgentQuota)
+	}
+	cfg.replayAgentQuota = q
 	if _, err := logging.ParseLevel(cfg.logLevel); err != nil {
 		return config{}, fmt.Errorf("invalid --log-level: %w", err)
 	}
@@ -475,7 +496,11 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 	if cfg.securityWebhookRem && cfg.securityWebhook == "" {
 		return config{}, errors.New("--security-webhook-allow-remote needs --security-webhook-url")
 	}
-	cfg.securityWebhookInsecure = f.SecurityWebhookAllowInsecureHTTP || getenv("RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP") == "1"
+	envInsecure, err := hooks.EnvBool("RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP", getenv("RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP"))
+	if err != nil {
+		return config{}, err
+	}
+	cfg.securityWebhookInsecure = f.SecurityWebhookAllowInsecureHTTP || envInsecure
 	if cfg.securityWebhookInsecure && cfg.securityWebhook == "" {
 		return config{}, errors.New("--security-webhook-allow-insecure-http needs --security-webhook-url (or RGT_VAULT_SECURITY_WEBHOOK_URL)")
 	}
@@ -623,6 +648,7 @@ func NewCommand(env Env, vf *VaultFlags) *cobra.Command {
 	// The URL may carry a credential and a command-line flag is visible in
 	// `ps`: the environment variable is the supported way.
 	_ = fs.MarkDeprecated("security-webhook-url", "put the URL in the environment variable RGT_VAULT_SECURITY_WEBHOOK_URL: a command line is visible to other users in `ps`")
+	fs.IntVar(&f.CapabilityReplayAgentQuota, "capability-replay-agent-quota", 0, "live capability tokens one agent may have in the single-use replay cache (env RGT_VAULT_CAPABILITY_REPLAY_AGENT_QUOTA; default 1024, max 4096). A token stays until it expires: the sustainable rate is quota / token lifetime in seconds")
 	fs.StringVar(&f.HarnessKeyFile, "harness-key-file", "", "HMAC key for v2 capability tokens (env RGT_VAULT_HARNESS_KEY_FILE)")
 	fs.StringArrayVar(&f.HarnessPubKeyFiles, "harness-pubkey-file", nil, "Ed25519 public key (PEM PUBLIC KEY) trusted for v3 capability tokens; repeat for several issuers or a rotation (env RGT_VAULT_HARNESS_PUBKEY_FILE, paths separated by the OS path-list separator). The server never holds the private key")
 	fs.BoolVar(&f.AllowPrivateNetwork, "allow-private-network", false, "let built-in HTTP actions reach loopback/private addresses (SSRF risk)")
@@ -904,6 +930,7 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		ApprovalTimeout:        cfg.approvalTimeout,
 		HarnessKeyFile:         cfg.harnessKeyFile,
 		HarnessPubKeyFiles:     cfg.harnessPubKeyFiles,
+		ReplayAgentQuota:       cfg.replayAgentQuota,
 		AllowPrivateNetwork:    cfg.allowPrivateNetwork,
 		Destinations:           cfg.destinations,
 		KDFParams:              env.KDFParams,
