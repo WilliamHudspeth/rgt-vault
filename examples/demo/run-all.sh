@@ -2,7 +2,8 @@
 # Run the demo end to end without a person: stage it in a throw-away directory,
 # play the five-minute story (and, with --full, the fifteen-minute extras), check
 # every result, prove nothing outside the demo directory was touched, clean up.
-# Exit code 0 only if every check passed. This is what CI runs.
+# Exit code 0 only if every check passed. This is what CI runs. It starts with guards-test.sh
+# (the guards that stop stage.sh and teardown.sh from touching a directory they did not create).
 #
 #   ./run-all.sh            five-minute story (live.sh --auto)
 #   ./run-all.sh --full     five- and fifteen-minute stories
@@ -29,8 +30,17 @@ if [ -z "${DEMO:-}" ]; then
   DEMO=$(mktemp -d "${TMPDIR:-/tmp}/rgt-demo.XXXXXX")
   OWN_TMP=yes
 fi
+guard_demo_dir   # before this script creates or chmods anything in it
+# The kit's own safety rails (fake HOME, nothing is staged). guards-test.sh calls run-all.sh itself,
+# so it marks its children: no recursion.
+if [ -z "${RGT_DEMO_GUARDS_RUNNING:-}" ] && ! "$HERE/guards-test.sh"; then
+  [ -z "$OWN_TMP" ] || rmdir "$DEMO" 2>/dev/null || true
+  exit 1
+fi
 export DEMO
-mkdir -p "$DEMO"; chmod 700 "$DEMO"
+mkdir -p "$DEMO"
+guard_demo_dir   # again, now that it exists
+chmod 700 "$DEMO"
 START=$(date +%s)
 export RGT_DEMO_T0=$START   # step headers show the seconds since the start
 

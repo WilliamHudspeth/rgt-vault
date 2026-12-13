@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"strings"
@@ -30,7 +31,7 @@ func (f *fakeTerminal) install(t *testing.T) {
 	old := term
 	term = terminalIO{
 		isTerminal: func(io.Reader) bool { return f.isTerm },
-		readLine: func(_ io.Reader, out io.Writer, prompt string) (string, error) {
+		readLine: func(_ context.Context, _ io.Reader, out io.Writer, prompt string) (string, error) {
 			f.mu.Lock()
 			f.asked = append(f.asked, prompt)
 			hook := f.onLine
@@ -48,7 +49,7 @@ func (f *fakeTerminal) install(t *testing.T) {
 			f.lines = f.lines[1:]
 			return l, nil
 		},
-		readSecret: func(_ io.Reader, out io.Writer, prompt string) (string, error) {
+		readSecret: func(_ context.Context, _ io.Reader, out io.Writer, prompt string) (string, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.prompts = append(f.prompts, prompt)
@@ -302,7 +303,7 @@ func TestRequestsCommandErrors(t *testing.T) {
 }
 
 func TestReadSecretNoEchoRefusesNonFile(t *testing.T) {
-	if _, err := readSecretNoEcho(strings.NewReader("x"), io.Discard, "p: "); err == nil {
+	if _, err := readSecretNoEcho(context.Background(), strings.NewReader("x"), io.Discard, "p: "); err == nil {
 		t.Error("a non-file stdin was accepted")
 	}
 	if stdinIsTerminal(strings.NewReader("")) {

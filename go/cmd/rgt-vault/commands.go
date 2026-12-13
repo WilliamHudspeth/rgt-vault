@@ -53,9 +53,10 @@ type cli struct {
 
 // errCancelled is the answer to Ctrl-C or SIGTERM while a request is in
 // flight: exit code 130, like a shell's interrupted command. A waiting `use`
-// leaves its request on the server until the approval times out or the
-// server notices the client is gone.
-var errCancelled = &exitError{code: 130, msg: "cancelled; the request may still be pending approval on the server (rgt-vault requests list)"}
+// is dropped by the server when the client disconnects; an approve/deny POST
+// that was already sent may have been applied, hence "may already have been
+// decided".
+var errCancelled = &exitError{code: 130, msg: "cancelled; the request may already have been decided: check `rgt-vault requests list`"}
 
 func (c *cli) context() context.Context {
 	if c.ctx == nil {

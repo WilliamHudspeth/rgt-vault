@@ -270,7 +270,7 @@ func TestReadLineVisible(t *testing.T) {
 	_, _ = w.WriteString("yes\r\n123456\n")
 	w.Close()
 	var out strings.Builder
-	got, err := readLineVisible(r, &out, "Approve? ")
+	got, err := readLineVisible(context.Background(), r, &out, "Approve? ")
 	if err != nil || got != "yes" || out.String() != "Approve? " {
 		t.Fatalf("got %q, %v, prompt %q", got, err, out.String())
 	}
@@ -305,7 +305,7 @@ func TestCancelStopsAWaitingCall(t *testing.T) {
 		start := time.Now()
 		code := runContext(ctx, append([]string{"--host", srv.URL, "--token", "t"}, args...), strings.NewReader(""), &out, &errb)
 		if el := time.Since(start); code != 130 || el > 3*time.Second ||
-			!strings.Contains(errb.String(), "cancelled; the request may still be pending approval") {
+			!strings.Contains(errb.String(), "cancelled; the request may already have been decided") {
 			t.Errorf("%v: exit %d after %v, stderr %q", args, code, el, errb.String())
 		}
 	}

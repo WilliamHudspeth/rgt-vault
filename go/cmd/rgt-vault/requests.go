@@ -118,8 +118,11 @@ func (c *cli) onlyPending(verb string, stderr io.Writer) (pendingRequest, error)
 		"  destination:  not part of the request (the server checks the secret's destination list when the action runs)\n",
 		safeText(r.ID, maxIDCol), safeText(r.Agent, maxNameCol), safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol),
 		safeText(r.Action, maxNameCol), safeText(r.Purpose, maxDescCol), twoFA, waiting)
-	ans, err := term.readLine(c.stdin, stderr, strings.ToUpper(verb[:1])+verb[1:]+" this request? [y/N] ")
+	ans, err := term.readLine(c.context(), c.stdin, stderr, strings.ToUpper(verb[:1])+verb[1:]+" this request? [y/N] ")
 	if err != nil {
+		if errors.Is(err, errPromptCancelled) {
+			return pendingRequest{}, err
+		}
 		return pendingRequest{}, fmt.Errorf("reading the answer: %w", err)
 	}
 	if a := strings.ToLower(strings.TrimSpace(ans)); a != "y" && a != "yes" {
@@ -191,8 +194,11 @@ func (c *cli) askTOTP(r pendingRequest, stderr io.Writer) (string, error) {
 	}
 	prompt := fmt.Sprintf("TOTP code to approve %s/%s for %s: ",
 		safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol), safeText(r.Agent, maxNameCol))
-	code, err := term.readSecret(c.stdin, stderr, prompt)
+	code, err := term.readSecret(c.context(), c.stdin, stderr, prompt)
 	if err != nil {
+		if errors.Is(err, errPromptCancelled) {
+			return "", err
+		}
 		return "", fmt.Errorf("reading the TOTP code: %w", err)
 	}
 	if strings.TrimSpace(code) == "" {
