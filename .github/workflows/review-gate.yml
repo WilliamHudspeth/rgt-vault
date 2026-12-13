@@ -349,6 +349,60 @@ jobs:
           go test -count=1 -v -timeout 15m ./internal/compat \
             -run 'TestPythonDPAPIInterop|TestKeyringInPlaceMigration'
 
+  # RGT-507: the macOS Keychain live tests, against a THROWAWAY keychain.
+  # DIAGNOSTIC STEPS (to be replaced once the cause is known).
+  macos-keychain:
+    name: macos keychain (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Diagnose security(1) on the hosted runner
+        continue-on-error: true
+        run: |
+          to() { perl -e 'alarm shift; exec @ARGV' "$@"; echo "   -> rc=$?"; }
+          sw_vers
+          id
+          echo "default:"; security default-keychain || true
+          echo "list:"; security list-keychains || true
+          ls -la ~/Library/Keychains/ || true
+          KC="$RUNNER_TEMP/rgt-diag.keychain-db"
+          security create-keychain -p pw "$KC"; echo "create rc=$?"
+          security set-keychain-settings -lut 3600 "$KC"; echo "settings rc=$?"
+          security unlock-keychain -p pw "$KC"; echo "unlock rc=$?"
+          security show-keychain-info "$KC"
+          echo "== A: direct add, explicit keychain, stdin /dev/null"
+          to 20 security add-generic-password -s rgt-diag-a -a acct -w secretvalue -U "$KC" </dev/null
+          to 20 security find-generic-password -s rgt-diag-a -a acct -w "$KC" </dev/null
+          echo "== B: security -i via pipe, explicit keychain, no -T"
+          printf 'add-generic-password -s rgt-diag-b -a acct -w secretvalue %s\n' "$KC" | to 20 security -i
+          echo "== C: security -i via pipe, explicit keychain, with -T"
+          printf 'add-generic-password -s rgt-diag-c -a acct -w secretvalue -T /usr/bin/security %s\n' "$KC" | to 20 security -i
+          echo "== D: direct add with -T, explicit keychain"
+          to 20 security add-generic-password -s rgt-diag-d -a acct -w secretvalue -T /usr/bin/security "$KC" </dev/null
+          echo "== E: security -i via pipe, default keychain (no path)"
+          printf 'add-generic-password -s rgt-diag-e -a acct -w secretvalue\n' | to 20 security -i
+          echo "== F: direct add, default keychain"
+          to 20 security add-generic-password -s rgt-diag-f -a acct -w secretvalue </dev/null
+          echo "== G: find of item added by -i (C) and of D"
+          to 20 security find-generic-password -s rgt-diag-c -a acct -w "$KC" </dev/null
+          to 20 security find-generic-password -s rgt-diag-d -a acct -w "$KC" </dev/null
+          security delete-keychain "$KC" || true
+      - name: Live keychain tests as they are today
+        continue-on-error: true
+        working-directory: go
+        env:
+          RGT_TEST_MACOS_KEYCHAIN: "1"
+          RGT_TEST_REAL_KEYRING: "1"
+        run: go test -count=1 -v -timeout 4m -run 'TestLiveKeyring|TestLiveMacOSKeychain' ./internal/providers
+
   required-status:
     name: required-status-checks
     runs-on: ubuntu-latest
