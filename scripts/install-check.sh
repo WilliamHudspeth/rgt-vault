@@ -133,28 +133,81 @@ note "checking the installation page's commands for v${VERSION} (page pins v${DO
 
 WORK=$(mktemp -d)
 SERVER_PIDS=()
+SERVER_STOPS=()
+
+# stop_servers: ask every dist server to shut down (it exits when its stop file appears), wait
+# for it to be gone, and only then force it. On Windows a running server (or a process whose
+# working directory is inside WORK) keeps a handle that makes `rm -r` fail with "Device or
+# resource busy", so nothing is removed before the servers have exited.
+stop_servers() {
+  local i pid n
+  for ((i = 0; i < ${#SERVER_PIDS[@]}; i++)); do : >"${SERVER_STOPS[$i]}"; done
+  for ((i = 0; i < ${#SERVER_PIDS[@]}; i++)); do
+    pid=${SERVER_PIDS[$i]}
+    for n in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null || true; sleep 0.5; fi
+    if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi
+    wait "$pid" 2>/dev/null || true
+  done
+  SERVER_PIDS=()
+}
+
+# cleanup runs on every exit. It never changes the exit status: the assertions have already
+# decided that. Removing the temporary directory is best effort (bounded retries: a virus
+# scanner or a just-exited process can hold a file for a moment on Windows).
 cleanup() {
-  rc=$?
-  for pid in ${SERVER_PIDS[@]+"${SERVER_PIDS[@]}"}; do kill "$pid" 2>/dev/null || true; done
-  chmod -R u+w "$WORK" 2>/dev/null || true
-  rm -rf "$WORK"
+  local rc=$? n
+  trap - EXIT
+  set +e
+  stop_servers
+  chmod -R u+w "$WORK" 2>/dev/null
+  for n in 1 2 3 4 5; do
+    rm -rf "$WORK" 2>/dev/null
+    [ ! -e "$WORK" ] && break
+    sleep 1
+  done
+  [ ! -e "$WORK" ] || echo "install-check: warning: could not remove $WORK (ignored)" >&2
   exit "$rc"
 }
 trap cleanup EXIT
 
-# serve DIR: serve DIR on a free loopback port; the URL is left in SERVED_URL.
+# serve DIR: serve DIR on a free loopback port; the URL is left in SERVED_URL. The server is a
+# few lines of Python (not `http.server` run inside DIR): it takes DIR as an argument, so its
+# working directory is not inside anything we delete, it picks its own port, and it exits
+# cleanly when its stop file appears (see stop_servers).
 SERVED_URL=
 serve() {
-  local dir=$1 py port
+  local dir=$1 py n port stop portfile
   py=$(command -v python3 || command -v python) || die "python3 is needed to serve a dist directory"
-  port=$("$py" -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
-  (cd "$dir" && exec "$py" -I -m http.server "$port" --bind 127.0.0.1 >"$WORK/http-$port.log" 2>&1) &
+  n=${#SERVER_PIDS[@]}
+  stop=$WORK/stop-$n
+  portfile=$WORK/port-$n
+  "$py" -I -c '
+import functools, http.server, os, sys, threading, time
+directory, stop, portfile = sys.argv[1:4]
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
+httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+with open(portfile + ".tmp", "w") as f:
+    f.write(str(httpd.server_address[1]))
+os.replace(portfile + ".tmp", portfile)
+def watch():
+    while not os.path.exists(stop):
+        time.sleep(0.1)
+    httpd.shutdown()
+threading.Thread(target=watch, daemon=True).start()
+httpd.serve_forever()
+httpd.server_close()
+' "$dir" "$stop" "$portfile" >"$WORK/http-$n.log" 2>&1 &
   SERVER_PIDS+=("$!")
+  SERVER_STOPS+=("$stop")
+  for _ in $(seq 1 100); do [ -s "$portfile" ] && break; sleep 0.1; done
+  [ -s "$portfile" ] || die "the local file server did not start: $(cat "$WORK/http-$n.log" 2>/dev/null)"
+  port=$(cat "$portfile")
   for _ in $(seq 1 50); do
     curl -fsS -o /dev/null "http://127.0.0.1:${port}/checksums.txt" 2>/dev/null && break
     sleep 0.2
   done
-  curl -fsS -o /dev/null "http://127.0.0.1:${port}/checksums.txt" || die "the local file server did not start"
+  curl -fsS -o /dev/null "http://127.0.0.1:${port}/checksums.txt" || die "the local file server did not answer"
   SERVED_URL="http://127.0.0.1:${port}"
 }
 
