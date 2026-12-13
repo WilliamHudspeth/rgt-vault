@@ -53,7 +53,7 @@ func rtKind(name string) provKind {
 	if name == "dpapi" {
 		return dpapiKind(nil)
 	}
-	for _, k := range realProviders() {
+	for _, k := range tortureKinds() {
 		if k.name == name {
 			return k
 		}
@@ -464,7 +464,7 @@ func TestRotateTortureScripted(t *testing.T) {
 	scenarios := []scenario{{"master", "swap"}, {"dek", "swap"}, {"master", "precommit"}, {"dek", "rewrite"}}
 	reps := rtRounds(2)
 	for r := 0; r < reps; r++ {
-		for _, k := range realProviders() {
+		for _, k := range tortureKinds() {
 			for _, sc := range scenarios {
 				for _, holderOp := range []string{"master", "dek"} {
 					label := fmt.Sprintf("round %d %s killer=%s@%s holder=%s", r, k.name, sc.killerOp, sc.phase, holderOp)
@@ -555,7 +555,7 @@ func TestRotateTortureRandom(t *testing.T) {
 	totalKilled := 0
 	totals := map[string]int{}
 	for r := 0; r < rounds; r++ {
-		for _, k := range realProviders() {
+		for _, k := range tortureKinds() {
 			for _, mode := range []string{"master", "mixed"} {
 				label := fmt.Sprintf("round %d %s/%s", r, k.name, mode)
 				dir := t.TempDir()
@@ -581,3 +581,7 @@ func TestRotateTortureRandom(t *testing.T) {
 	}
 	t.Logf("children killed: %d; rotation outcomes: %v", totalKilled, totals)
 }
+
+// tortureKinds are the providers the torture runs: the file and keyring
+// providers, and a DPAPI-semantics one (no previous secret kept).
+func tortureKinds() []provKind { return append(realProviders(), dpapiKind(nil)) }
