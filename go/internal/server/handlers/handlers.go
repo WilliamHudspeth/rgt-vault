@@ -16,6 +16,7 @@
 package handlers
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -162,6 +163,8 @@ func (h *Handlers) AuditHTTP(next http.Handler) http.Handler {
 		// Pin the caller for the approval broker: a request made with this
 		// token can never be approved with it (separation of duties).
 		ctx := approval.WithRequester(r.Context(), approval.Identity{TokenID: p.TokenID, Agent: p.Agent})
+		// No remote caller may tell a honeytoken from a missing name (RGT-555).
+		ctx = vault.WithDecoysHidden(ctx)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -670,6 +673,11 @@ func (h *Handlers) GetSecret(w http.ResponseWriter, r *http.Request) {
 		}
 		if d := h.Vault.Policy().Evaluate(p.Agent, namespace, purpose, "read"); !d.Allowed {
 			h.AuditDenied(r, p, "policy denies fingerprint of "+namespace+"/"+name)
+			// A decoy probed from a namespace the agent may not read still
+			// trips the wire (RGT-548); the answer is the same 404.
+			if _, err := h.Vault.RecordHoneytokenAccess(context.WithoutCancel(r.Context()), namespace, name, p.Agent, "fingerprint"); err != nil {
+				log.Printf("WARNING: honeytoken check on a denied fingerprint failed: %s", LogSafe(err.Error()))
+			}
 			writeError(w, r, errSecretNotFound)
 			return
 		}

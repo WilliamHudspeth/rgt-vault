@@ -342,9 +342,11 @@ Revoke the token after the demo, and delete `gh.pat` (a copy is kept at `$DEMO/u
   the code at the prompt.
 - **The mock proves the mechanics, not a real service.** CI never talks to GitHub. The code path is the
   same (https, bearer header, public host), but say "with a mock" if asked.
-- **A decoy is not invisible.** A honeytoken answers 403 with the text of a policy denial (it no longer says
-  "honeytoken": RGT-555), a missing name 404, so a careful prober can still tell a decoy from a name that does
-  not exist, but not from a secret it may not read. The honey *capability* answers like any unknown capability.
+- **A decoy hides as well as the policy lets it.** A honeytoken never says "honeytoken" (RGT-555). For an agent
+  the policy denies, it reads like any denial; for an agent the policy allows, it reads like a name that does
+  not exist (404 on `use`/`lease`, a no-op on `revoke`). The one exception is `set`: a write cannot pretend,
+  and answers 403. In this demo `intern-bot` has no rule in `aws`, so its decoy `use` reads like any denial.
+  The honey *capability* answers like any unknown capability.
 - **An allowed agent, purpose and host is allowed.** The vault limits the blast radius; it does not judge
   intent, so prompt injection that stays inside the policy stays inside the policy.
 - **Do not show or claim:** a kill switch (not in this kit: RGT-540, PR #76, is in review and not merged; see

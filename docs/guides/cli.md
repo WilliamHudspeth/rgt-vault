@@ -255,16 +255,23 @@ and remove writes `HONEYTOKEN_ADDED` / `HONEYTOKEN_REMOVED` to the audit log.
   the payload's.
 - No route returns a decoy's name to an agent. The audit log does carry it (the
   `HONEYTOKEN_*` rows), and that is readable only with the `audit` or `operator` scope.
-- A hit answers like the route's own refusal, never "honeytoken" (RGT-555; the Python line answered
-  `403 PermissionError: Honeytoken access detected: NS/NAME`, which named the decoy). On `lease`,
-  `use`, `set` and `revoke` it is `403 PolicyDeniedError` with the text of a policy denial of that
-  operation (`Agent 'a' denied read access to 'N' (NS/purpose)`, `... denied write access ...`,
-  `Unauthorized to revoke secret.`); on the fingerprint route (`GET /v1/secrets/{ns}/{name}`) it is
-  the `404 SecretNotFoundError` every refused or missing name gets. Status, error class, message and
-  headers are the same; only the incident id differs. A decoy is still distinguishable from a name
-  that does not exist on `lease`/`use` (403 against 404), as a secret the agent may not read is.
-  The audit row and the offline CLI (`get --offline`, which has no remote caller to protect) keep the
-  explicit `Honeytoken access detected` text.
+- A hit never says "honeytoken" (RGT-555; the Python line answered
+  `403 PermissionError: Honeytoken access detected: NS/NAME`, which named the decoy). The vault trips
+  the wire (audit row and alert), then answers exactly what the route would answer if the decoy did
+  not exist, with the same status, error class, message and headers (only the incident id differs):
+  - the agent's policy **denies** the namespace: the route's own denial (`403 PolicyDeniedError`,
+    `Agent 'a' denied read access to 'N' (NS/purpose)` on `lease`/`use`, `Unauthorized to revoke
+    secret.` on `revoke`; the `404` every refused name gets on the fingerprint route);
+  - the policy **allows** it: what a missing name gets: `404 SecretNotFoundError` on `lease`, `use`,
+    fingerprint and the `secrets.use` capability, and the same `200` no-op on `revoke` (nothing is
+    revoked). A 403 here would single the decoy out, because a policy decision never depends on the
+    name of the secret;
+  - **`set` is the one route that cannot hide a decoy** (it would have to store it): it stays
+    `403 PolicyDeniedError` with the text of a denied write, so an agent the policy allows to write
+    can tell a decoy by that 403. It stores nothing.
+  The audit log and the offline CLI (`get --offline`, which has no remote caller to protect) keep the
+  explicit `Honeytoken access detected` text. With `--require-approval-for revoke`, a decoy revoke
+  is parked for the operator like any other, but the wire trips at once.
 
 ## Two-factor approval
 

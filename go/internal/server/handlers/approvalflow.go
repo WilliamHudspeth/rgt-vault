@@ -170,12 +170,18 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 	if abacAction != "" && !h.Vault.PolicyAllows(agent, namespace, abacPurpose, abacAction) {
 		return true // the vault refuses and audits it
 	}
-	// A decoy is handled like a policy denial: never parked in the
-	// operator's queue; the vault trips the wire and refuses it at once, and
-	// the handler answers like a denial (RGT-548). A lookup error parks
-	// nothing special: the vault surfaces it.
+	// A decoy (RGT-548). A set is refused at once, like a policy denial (it
+	// cannot be made to look like anything else). A revoke must look like a
+	// revoke of a missing name, which is parked like any other: trip the
+	// wire now (so the alarm does not wait for the operator) and park it.
+	// A lookup error changes nothing: the vault surfaces it.
 	if hit, err := h.Vault.IsHoneytoken(r.Context(), namespace, name); err == nil && hit {
-		return true
+		if op == approval.OpSet {
+			return true
+		}
+		if _, err := h.Vault.RecordHoneytokenAccess(context.WithoutCancel(r.Context()), namespace, name, agent, string(op)); err != nil {
+			log.Printf("WARNING: honeytoken check before approval failed: %s", LogSafe(err.Error()))
+		}
 	}
 	req := approval.NewRequest(agent, namespace, name, purpose,
 		approval.WithAction(string(op)), approval.With2FA(require2FA))

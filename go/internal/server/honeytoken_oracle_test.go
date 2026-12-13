@@ -30,33 +30,48 @@ type honeyRoute struct {
 	call func(e *testEnv, ns, name string) (int, map[string]any, *httptest.ResponseRecorder)
 	// denied is the vault's own denial for the same operation.
 	denied func(ns, name string) error
+	// hidden: a decoy can be made to answer like a missing name. A set cannot
+	// (it would have to store the decoy): it keeps the refusal.
+	hidden bool
 }
 
 func honeyRoutes() []honeyRoute {
 	return []honeyRoute{
 		{"lease", func(e *testEnv, ns, name string) (int, map[string]any, *httptest.ResponseRecorder) {
 			return e.call("POST", "/v1/secrets/"+ns+"/"+name+"/lease", e.agentTok, map[string]any{"agent": "bot", "purpose": "p"})
-		}, func(ns, name string) error { return vault.ReadDenied("bot", name, ns, "p") }},
+		}, func(ns, name string) error { return vault.ReadDenied("bot", name, ns, "p") }, true},
 		{"use", func(e *testEnv, ns, name string) (int, map[string]any, *httptest.ResponseRecorder) {
 			return e.call("POST", "/v1/secrets/"+ns+"/"+name+"/use", e.agentTok,
 				map[string]any{"action": "echo", "agent": "bot", "purpose": "p"})
-		}, func(ns, name string) error { return vault.ReadDenied("bot", name, ns, "p") }},
+		}, func(ns, name string) error { return vault.ReadDenied("bot", name, ns, "p") }, true},
 		{"set", func(e *testEnv, ns, name string) (int, map[string]any, *httptest.ResponseRecorder) {
 			return e.call("POST", "/v1/secrets", e.agentTok,
 				map[string]any{"name": name, "value": "x", "namespace": ns, "agent": "bot", "purpose": "p"})
-		}, func(ns, name string) error { return vault.WriteDenied("bot", name, ns, "p") }},
+		}, func(ns, name string) error { return vault.WriteDenied("bot", name, ns, "p") }, false},
 		{"revoke", func(e *testEnv, ns, name string) (int, map[string]any, *httptest.ResponseRecorder) {
 			return e.call("POST", "/v1/secrets/"+ns+"/"+name+"/revoke?agent=bot", e.agentTok, nil)
-		}, func(string, string) error { return vault.RevokeDenied() }},
+		}, func(string, string) error { return vault.RevokeDenied() }, true},
+		{"fingerprint", func(e *testEnv, ns, name string) (int, map[string]any, *httptest.ResponseRecorder) {
+			return e.call("GET", "/v1/secrets/"+ns+"/"+name, e.agentTok, nil)
+		}, nil, true},
 	}
 }
 
-func stripID(m map[string]any) string {
+// stripID drops the incident id and the secret name from an answer, so that
+// the answers for two names compare equal when they are the same answer.
+func stripID(m map[string]any, names ...string) string {
 	c := map[string]any{}
 	for k, v := range m {
-		if k != "incident_id" {
-			c[k] = v
+		if k == "incident_id" {
+			continue
 		}
+		if s, ok := v.(string); ok {
+			for _, n := range names {
+				s = strings.ReplaceAll(s, n, "NAME")
+			}
+			v = s
+		}
+		c[k] = v
 	}
 	return fmt.Sprint(c)
 }
@@ -65,76 +80,88 @@ func headersOf(rec *httptest.ResponseRecorder) string {
 	return fmt.Sprint(rec.Header())
 }
 
-func TestHoneytokenAnswersLikeADenialOnEveryRoute(t *testing.T) {
+// RGT-555, RGT-548: on every route that takes a secret name,
+//   - a decoy in a namespace the agent may NOT use answers byte for byte like
+//     a plain policy denial of the route (the route's own, same headers);
+//   - a decoy in a namespace the agent MAY use answers byte for byte like a
+//     name that does not exist (policy decisions never depend on the name, so
+//     a 403 here would single the decoy out), except set, which cannot hide
+//     it (it would have to store it) and keeps the denial text;
+//   - the wire trips every time, whatever the policy says.
+func TestHoneytokenAnswersLikeMissingOrDeniedOnEveryRoute(t *testing.T) {
 	for _, rt := range honeyRoutes() {
 		t.Run(rt.name, func(t *testing.T) {
 			e := newEnv(t, envOpts{policy: honeyPolicy})
-			// The policy refusal of a name nobody registered, in a namespace
-			// the agent may not touch: the reference answer.
-			refCode, refBody, refRec := rt.call(e, "locked", "decoy")
-			if refCode != http.StatusForbidden || refBody["error"] != "PolicyDeniedError" {
-				t.Fatalf("reference refusal: %d %v", refCode, refBody)
-			}
-			ref := stripID(refBody)
-			if hasAction(e.auditRows(""), "HONEYTOKEN_TRIGGERED") {
-				t.Fatal("a plain denial tripped the wire")
-			}
+			trips := func() int { return countRows(e.auditRows(""), "HONEYTOKEN_TRIGGERED") }
 
-			// The same request after registering the decoy there: byte for
-			// byte the same answer, and the wire trips.
+			// References: a name nobody registered, in the denied and in the
+			// allowed namespace.
+			dCode, dBody, dRec := rt.call(e, "locked", "ref")
+			mCode, mBody, mRec := rt.call(e, "open", "ref")
+			if trips() != 0 {
+				t.Fatal("a plain request tripped the wire")
+			}
+			if rt.name != "fingerprint" && (dCode != http.StatusForbidden || dBody["error"] != "PolicyDeniedError") {
+				t.Fatalf("reference refusal: %d %v", dCode, dBody)
+			}
+			if rt.name == "fingerprint" && dCode != http.StatusNotFound {
+				t.Fatalf("reference refusal: %d %v", dCode, dBody)
+			}
 			for _, ns := range []string{"locked", "open"} {
 				if err := e.stack.Vault.AddHoneytoken(t.Context(), ns, "decoy"); err != nil {
 					t.Fatal(err)
 				}
 			}
+
+			// Denied namespace: the denial, exactly.
 			code, body, rec := rt.call(e, "locked", "decoy")
-			if code != refCode || stripID(body) != ref {
-				t.Errorf("decoy in a denied namespace answers\n  %d %s\nbut a denial is\n  %d %s", code, stripID(body), refCode, ref)
+			if code != dCode || stripID(body, "decoy") != stripID(dBody, "ref") || headersOf(rec) != headersOf(dRec) {
+				t.Errorf("decoy in a denied namespace:\n  %d %s %s\ndenial:\n  %d %s %s", code, stripID(body, "decoy"), headersOf(rec), dCode, stripID(dBody, "ref"), headersOf(dRec))
 			}
-			if headersOf(rec) != headersOf(refRec) {
-				t.Errorf("headers differ: %s vs %s", headersOf(rec), headersOf(refRec))
-			}
-			if n := countRows(e.auditRows(""), "HONEYTOKEN_TRIGGERED"); n != 1 {
-				t.Errorf("HONEYTOKEN_TRIGGERED rows after the first hit: %d", n)
+			if n := trips(); n != 1 {
+				t.Errorf("HONEYTOKEN_TRIGGERED rows after a hit in a denied namespace: %d, want 1", n)
 			}
 
-			// In a namespace the agent may use, the decoy is still refused
-			// like the vault's own denial for this very operation: same
-			// status, class, headers, and the text the vault itself builds.
+			// Allowed namespace.
 			code, body, rec = rt.call(e, "open", "decoy")
-			want := rt.denied("open", "decoy").Error()
-			if code != http.StatusForbidden || body["error"] != "PolicyDeniedError" || body["detail"] != want {
-				t.Errorf("decoy in an allowed namespace: %d %v, want 403 PolicyDeniedError %q", code, body, want)
+			if rt.hidden {
+				if code != mCode || stripID(body, "decoy") != stripID(mBody, "ref") || headersOf(rec) != headersOf(mRec) {
+					t.Errorf("decoy in an allowed namespace:\n  %d %s\nmissing name:\n  %d %s", code, stripID(body, "decoy"), mCode, stripID(mBody, "ref"))
+				}
+			} else {
+				want := rt.denied("open", "decoy").Error()
+				if code != http.StatusForbidden || body["error"] != "PolicyDeniedError" || body["detail"] != want {
+					t.Errorf("decoy in an allowed namespace: %d %v, want 403 PolicyDeniedError %q", code, body, want)
+				}
 			}
-			if headersOf(rec) != headersOf(refRec) {
-				t.Errorf("headers differ: %s vs %s", headersOf(rec), headersOf(refRec))
-			}
-			if n := countRows(e.auditRows(""), "HONEYTOKEN_TRIGGERED"); n != 2 {
+			if n := trips(); n != 2 {
 				t.Errorf("HONEYTOKEN_TRIGGERED rows after the second hit: %d, want 2", n)
 			}
-			for _, s := range []string{rec.Body.String(), stripID(body)} {
-				if strings.Contains(strings.ToLower(s), "honeytoken") {
-					t.Errorf("response names the honeytoken: %s", s)
-				}
+			if strings.Contains(strings.ToLower(rec.Body.String()), "honeytoken") {
+				t.Errorf("response names the honeytoken: %s", rec.Body.String())
 			}
 		})
 	}
 }
 
-// The fingerprint route's one answer for a secret the caller may not see is a
-// 404; a decoy gets exactly it (it used to be a 403 naming the honeytoken).
-func TestHoneytokenFingerprintLooksLikeMissing(t *testing.T) {
+// A name nothing registered must not look like a decoy: the references above
+// are real misses, so check them against the shape a decoy would have had.
+func TestMissingNameAnswersAreWhatTheDocsSay(t *testing.T) {
 	e := newEnv(t, envOpts{policy: honeyPolicy})
-	mc, mb, mrec := e.call("GET", "/v1/secrets/open/nothing", e.agentTok, nil)
-	if err := e.stack.Vault.AddHoneytoken(t.Context(), "open", "decoy"); err != nil {
-		t.Fatal(err)
-	}
-	c, b, rec := e.call("GET", "/v1/secrets/open/decoy", e.agentTok, nil)
-	if c != mc || stripID(b) != stripID(mb) || headersOf(rec) != headersOf(mrec) {
-		t.Fatalf("decoy %d %v / missing %d %v", c, b, mc, mb)
-	}
-	if !hasAction(e.auditRows(""), "HONEYTOKEN_TRIGGERED") {
-		t.Fatal("the alarm was not raised")
+	for rt, want := range map[string]string{
+		"lease": "404 SecretNotFoundError", "use": "404 SecretNotFoundError", "fingerprint": "404 SecretNotFoundError",
+		"revoke": "200 ",
+	} {
+		for _, r := range honeyRoutes() {
+			if r.name != rt {
+				continue
+			}
+			code, m, _ := r.call(e, "open", "nothing")
+			got := fmt.Sprint(code, " ", func() string { s, _ := m["error"].(string); return s }())
+			if got != want {
+				t.Errorf("%s of a missing name: %q, want %q", rt, got, want)
+			}
+		}
 	}
 }
 
@@ -161,10 +188,11 @@ func TestHoneytokenHitChangesNothing(t *testing.T) {
 	}
 }
 
-// With approval required for set and revoke, a decoy is never parked in the
-// operator's queue (it is handled like a denial): it trips at once and is
-// refused at once.
-func TestHoneytokenIsNotParkedForApproval(t *testing.T) {
+// With approval required for set and revoke: a decoy set is refused at once
+// like a policy denial (never parked); a decoy revoke is parked exactly like
+// the revoke of a missing name (an instant answer would single it out), but
+// the wire trips at once, before the operator is asked.
+func TestHoneytokenWithApprovalRequired(t *testing.T) {
 	e := newEnv(t, envOpts{policy: honeyPolicy, approval: true, approvalTTL: 1})
 	// newEnv builds its handler without gated operations: rebuild it with set
 	// and revoke waiting for approval, as `serve --require-approval` does.
@@ -177,22 +205,28 @@ func TestHoneytokenIsNotParkedForApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.h = h
-	// A real name is parked and, unanswered, denied by the timeout: the
-	// control that shows the gate is on.
-	if _, b, _ := honeyRoutes()[2].call(e, "open", "real"); !strings.Contains(fmt.Sprint(b["detail"]), "approval timed out") {
-		t.Fatalf("control: a real name was not parked for approval: %v", b)
-	}
 	if err := e.stack.Vault.AddHoneytoken(t.Context(), "open", "decoy"); err != nil {
 		t.Fatal(err)
 	}
+	routes := map[string]honeyRoute{}
 	for _, rt := range honeyRoutes() {
-		if rt.name != "set" && rt.name != "revoke" {
-			continue
-		}
-		code, body, _ := rt.call(e, "open", "decoy")
-		if code != http.StatusForbidden || body["error"] != "PolicyDeniedError" || strings.Contains(fmt.Sprint(body["detail"]), "approval") {
-			t.Errorf("%s: %d %v", rt.name, code, body)
-		}
+		routes[rt.name] = rt
+	}
+	// Control: a real set is parked and, unanswered, denied by the timeout.
+	if _, b, _ := routes["set"].call(e, "open", "real"); !strings.Contains(fmt.Sprint(b["detail"]), "approval timed out") {
+		t.Fatalf("control: a real name was not parked for approval: %v", b)
+	}
+	// Set: refused at once, not parked.
+	code, body, _ := routes["set"].call(e, "open", "decoy")
+	if code != http.StatusForbidden || body["error"] != "PolicyDeniedError" || strings.Contains(fmt.Sprint(body["detail"]), "approval") {
+		t.Errorf("set of a decoy: %d %v", code, body)
+	}
+	// Revoke: parked and timed out, the answer of a missing name.
+	_, missing, _ := routes["revoke"].call(e, "open", "nothing")
+	code, body, _ = routes["revoke"].call(e, "open", "decoy")
+	if code != http.StatusForbidden || stripID(body, "decoy") != stripID(missing, "nothing") ||
+		!strings.Contains(fmt.Sprint(body["detail"]), "approval timed out") {
+		t.Errorf("revoke of a decoy: %d %v, missing name: %v", code, body, missing)
 	}
 	if n := countRows(e.auditRows(""), "HONEYTOKEN_TRIGGERED"); n != 2 {
 		t.Errorf("HONEYTOKEN_TRIGGERED rows: %d, want 2", n)
@@ -229,5 +263,32 @@ func TestFreezeHoneytokenTripsOnSetAndRevoke(t *testing.T) {
 			!strings.Contains(r.details, want[i]) {
 			t.Errorf("row %d: %+v", i, r)
 		}
+	}
+}
+
+// RGT-548 (review LOW-1): with per-agent tokens the fingerprint route answers
+// the ABAC 404 before the vault is asked. A decoy probed from a namespace the
+// agent may not read must still trip the wire, and the answer must not change
+// by a byte.
+func TestFingerprintOfDecoyInDeniedNamespaceTrips(t *testing.T) {
+	f := newFreezeEnv(t, false, nil, func(o *StackOptions) {
+		o.PolicyFile = writeFile(t, filepath.Join(t.TempDir(), "p.yaml"),
+			"rules:\n  - {effect: allow, agent: \"*\", namespace: open, purpose: \"*\", action: \"*\"}\n")
+	})
+	if err := f.stack.Vault.AddHoneytoken(t.Context(), "locked", "decoy"); err != nil {
+		t.Fatal(err)
+	}
+	c1, m1, r1 := f.do("GET", "/v1/secrets/locked/other", f.alice, nil)
+	if n := len(f.rows("HONEYTOKEN_TRIGGERED")); n != 0 {
+		t.Fatalf("a plain name tripped the wire %d times", n)
+	}
+	c2, m2, r2 := f.do("GET", "/v1/secrets/locked/decoy", f.alice, nil)
+	if c1 != c2 || stripID(m1, "other") != stripID(m2, "decoy") || fmt.Sprint(r1) != fmt.Sprint(r2) {
+		t.Fatalf("decoy %d %v / plain %d %v", c2, m2, c1, m1)
+	}
+	rows := f.rows("HONEYTOKEN_TRIGGERED")
+	if len(rows) != 1 || rows[0].secret != "decoy" || !strings.Contains(rows[0].details, `"purpose": "fingerprint"`) ||
+		!strings.Contains(rows[0].details, `"agent": "alice"`) {
+		t.Fatalf("HONEYTOKEN_TRIGGERED rows: %+v", rows)
 	}
 }

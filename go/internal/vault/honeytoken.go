@@ -65,6 +65,26 @@ func (v *Vault) ListHoneytokens(ctx context.Context) ([]store.Honeytoken, error)
 	return out, err
 }
 
+type decoysHiddenKey struct{}
+
+// WithDecoysHidden returns ctx marking a caller that must not be able to tell
+// a honeytoken from a name that does not exist (every remote caller: the
+// HTTP server sets it for each authenticated request, RGT-555). On such a
+// context a decoy still writes HONEYTOKEN_TRIGGERED, then lease, fingerprint
+// and revoke take exactly the course a missing name takes: the policy
+// denies it as it would any name, otherwise lease and fingerprint answer
+// ErrNotFound and revoke is a no-op. SetSecret cannot do this (it would have
+// to store the decoy) and keeps refusing with ErrHoneytoken. Without the
+// mark (library use, the offline CLI) a decoy is refused with ErrHoneytoken.
+func WithDecoysHidden(ctx context.Context) context.Context {
+	return context.WithValue(ctx, decoysHiddenKey{}, true)
+}
+
+func decoysHidden(ctx context.Context) bool {
+	v, _ := ctx.Value(decoysHiddenKey{}).(bool)
+	return v
+}
+
 // RecordHoneytokenAccess writes the same HONEYTOKEN_TRIGGERED row an access
 // to (namespace, name) would write, if it is a honeytoken, and reports
 // whether it was. The server's kill switch (RGT-540) calls it before

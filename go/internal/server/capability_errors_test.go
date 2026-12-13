@@ -303,10 +303,11 @@ func TestCapabilityListNamespaceWideLeaseDeny(t *testing.T) {
 	}
 }
 
-// On the capability path a honeytoken answers exactly like a denial of the
-// lease (a decoy must not be told apart by its status), in a denied and in an
-// allowed namespace, and the vault still raises its alarm.
-func TestHoneytokenLooksLikeDenialOnCapabilityPath(t *testing.T) {
+// On the capability path a decoy answers exactly like the lease of a name
+// that does not exist when the agent may lease (a denial there would single
+// the decoy out: policy never depends on the name), and exactly like a plain
+// denial when it may not; the vault raises its alarm in both.
+func TestHoneytokenLooksLikeMissingOrDeniedOnCapabilityPath(t *testing.T) {
 	e := newCapErrEnv(t)
 	for _, ns := range []string{"locked", "open"} {
 		if err := e.stack.Vault.Store().AddHoneytoken(context.Background(), ns, "trap"); err != nil {
@@ -319,17 +320,22 @@ func TestHoneytokenLooksLikeDenialOnCapabilityPath(t *testing.T) {
 			"payload": map[string]any{"secret_name": secret, "namespace": ns, "action": "echo"}})
 		return fmt.Sprint(code, " ", m["error"], " ", m["detail"])
 	}
-	denied := ask("locked", "k")
+	denied := ask("locked", "k2")
 	if !strings.HasPrefix(denied, "403 PolicyDeniedError") {
 		t.Fatalf("denial: %s", denied)
 	}
-	for _, ns := range []string{"locked", "open"} {
-		if got := ask(ns, "trap"); got != denied {
-			t.Errorf("honeytoken in %s: %q, want the denial %q", ns, got, denied)
-		}
+	missing := ask("open", "nothing")
+	if !strings.HasPrefix(missing, "404 SecretNotFoundError") {
+		t.Fatalf("missing name: %s", missing)
 	}
-	if !hasAction(e.auditRows(""), "HONEYTOKEN_TRIGGERED") {
-		t.Error("the honeytoken alarm was not raised")
+	if got := ask("locked", "trap"); got != denied {
+		t.Errorf("honeytoken in a denied namespace: %q, want the denial %q", got, denied)
+	}
+	if got := ask("open", "trap"); got != missing {
+		t.Errorf("honeytoken in an allowed namespace: %q, want the missing-name answer %q", got, missing)
+	}
+	if n := countRows(e.auditRows(""), "HONEYTOKEN_TRIGGERED"); n != 2 {
+		t.Errorf("HONEYTOKEN_TRIGGERED rows = %d, want 2", n)
 	}
 }
 

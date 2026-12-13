@@ -109,9 +109,15 @@ While the vault is frozen, the freeze gate records the same row for all five nam
 With approval required for set or revoke, a decoy is never parked in the operator's queue: like a policy denial
 it is refused at once.
 
-A decoy's refusal is not an oracle (RGT-555): lease, use, set and revoke answer `403 PolicyDeniedError` with the
-exact text a policy denial of that operation has, and fingerprint answers the `404` any refused name gets, with the
-same status, class, message and headers; only the incident id differs. The audit row is the alarm.
+A decoy's answer is not an oracle (RGT-555). After tripping the wire the vault answers what the route would answer
+if the decoy did not exist, with the same status, class, message and headers (only the incident id differs): for an
+agent the policy denies, the route's own denial; for an agent the policy allows, the answer of a missing name
+(`404 SecretNotFoundError` on lease, use, fingerprint and `secrets.use`; a `200` no-op on revoke, which revokes
+nothing). A policy decision never depends on the secret's name, so answering a 403 to an allowed agent would have
+singled the decoy out. **`set` is the exception**: a write cannot pretend, so it answers `403 PolicyDeniedError`
+(the text of a denied write) and stores nothing; an agent the policy allows to write can tell a decoy by that.
+A denied fingerprint probe of a decoy trips the wire too (before the 404). A decoy revoke under
+`--require-approval-for revoke` is parked like any revoke, but the wire trips at once. The audit row is the alarm.
 
 ## Blast Radius Reduction
 A stolen capability token only authorizes one specific action, bound to specific parameters, for a limited time. A stolen token cannot be used to extract the underlying secret, and an agent with arbitrary code execution cannot dump the secret because it never crosses the vault boundary.

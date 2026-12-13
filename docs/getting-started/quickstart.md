@@ -380,19 +380,21 @@ Import complete.
 ## 11. Plant a honeytoken
 
 A honeytoken is a decoy secret name that no agent has any reason to ask for. Any attempt to use it
-is refused and written to the audit log. The agent gets the same answer as for any other refusal, so
-the refusal does not tell it the name is a decoy; only the audit log does.
+is refused and written to the audit log. Put it where the policy gives the agent nothing, here the
+namespace `aws`: the agent gets the ordinary denial, so the answer does not tell it the name is a decoy;
+only the audit log does. (In a namespace the agent may use, a decoy answers like a name that does not
+exist, which under `--require-approval` also means waiting for the operator like any other request.)
 
 ```bash quickstart
-rgt-vault honeytoken add AWS_ROOT_KEY --namespace demo
-agent use AWS_ROOT_KEY --namespace demo --action echo --purpose quickstart || echo "refused, as intended"
+rgt-vault honeytoken add AWS_ROOT_KEY --namespace aws
+agent use AWS_ROOT_KEY --namespace aws --action echo --purpose quickstart || echo "refused, as intended"
 rgt-vault audit --json | grep -o HONEYTOKEN_TRIGGERED | sort -u
 rgt-vault verify-audit
 ```
 
 ```text expect
-Honeytoken demo/AWS_ROOT_KEY registered.
-Error: use failed: Agent 'coder' denied read access to 'AWS_ROOT_KEY' (demo/quickstart) (HTTP 403 PolicyDeniedError, incident 459c7abf4c08e5de)
+Honeytoken aws/AWS_ROOT_KEY registered.
+Error: use failed: Agent 'coder' denied read access to 'AWS_ROOT_KEY' (aws/quickstart) (HTTP 403 PolicyDeniedError, incident 459c7abf4c08e5de)
 refused, as intended
 HONEYTOKEN_TRIGGERED
 OK

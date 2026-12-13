@@ -225,3 +225,73 @@ func countHoney(rows []store.AuditRow) int {
 	}
 	return n
 }
+
+// RGT-555 (review LOW-2): on a context marked WithDecoysHidden a decoy trips
+// the wire and then takes the course a missing name takes: the policy denies
+// it like any name, otherwise lease and fingerprint answer ErrNotFound and
+// revoke is a no-op. Set cannot hide a decoy and keeps refusing it.
+func TestHoneytokenHiddenTakesTheCourseOfAMissingName(t *testing.T) {
+	const policy = `rules:
+  - {effect: allow, agent: "*", namespace: open, purpose: "*", action: "*"}
+`
+	ctx := WithDecoysHidden(context.Background())
+	v, _ := newVault(t, policy)
+	for _, ns := range []string{"open", "closed"} {
+		if err := v.AddHoneytoken(ctx, ns, "decoy"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lease := func(ns, name string) error {
+		return v.Lease(ctx, LeaseRequest{Name: name, Namespace: ns, Agent: "bot", Purpose: "p"},
+			func([]byte) error { t.Fatal("leased"); return nil })
+	}
+	fp := func(ns, name string) error { _, err := v.Fingerprint(ctx, ns, name, 0); return err }
+	revoke := func(ns, name string) error { return v.RevokeSecret(ctx, ns, name, "bot") }
+	trips := func() int { return countHoney(auditRows(t, v)) }
+
+	for _, c := range []struct {
+		name   string
+		run    func(ns, name string) error
+		policy bool // the vault itself applies the policy (fingerprint leaves it to the server)
+	}{{"lease", lease, true}, {"fingerprint", fp, false}, {"revoke", revoke, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			before := trips()
+			// Allowed namespace: what a missing name gets.
+			got, want := c.run("open", "decoy"), c.run("open", "missing")
+			if (got == nil) != (want == nil) || (got != nil && (got.Error() != want.Error() && !strings.Contains(want.Error(), "'open/missing'"))) {
+				t.Fatalf("decoy %v, missing name %v", got, want)
+			}
+			if got != nil && (!errors.Is(got, ErrNotFound) || errors.Is(got, ErrHoneytoken) || errors.Is(got, ErrPermission)) {
+				t.Fatalf("decoy answered %v, want ErrNotFound", got)
+			}
+			// Denied namespace: the denial.
+			got, want = c.run("closed", "decoy"), c.run("closed", "missing")
+			kind := ErrNotFound
+			if c.policy {
+				kind = ErrPolicyDenied
+			}
+			if got == nil || want == nil || !errors.Is(got, kind) || !errors.Is(want, kind) || errors.Is(got, ErrHoneytoken) {
+				t.Fatalf("decoy %v, missing name %v: want %v for both", got, want, kind)
+			}
+			if n := trips() - before; n != 2 {
+				t.Fatalf("HONEYTOKEN_TRIGGERED rows = %d, want 2 (one per decoy request)", n)
+			}
+		})
+	}
+	// Set cannot hide it.
+	err := v.SetSecret(ctx, SetSecretRequest{Name: "decoy", Namespace: "open", Agent: "bot", Value: []byte("x")})
+	if !errors.Is(err, ErrHoneytoken) {
+		t.Fatalf("set over a decoy: %v, want ErrHoneytoken", err)
+	}
+	// A hidden revoke of a decoy revokes nothing, not even a secret that
+	// shares its name (an import can create one).
+	if _, err := v.store.SetSecret(ctx, store.SetSecretParams{Namespace: "open", Name: "decoy", Ciphertext: []byte("x"), DEKVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := revoke("open", "decoy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := v.store.GetSecret(ctx, "open", "decoy", ""); err != nil {
+		t.Fatalf("a hidden decoy revoke changed a row: %v", err)
+	}
+}

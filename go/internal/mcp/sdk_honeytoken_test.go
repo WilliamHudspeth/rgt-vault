@@ -74,36 +74,36 @@ func TestSDKClient_HoneytokenIsIndistinguishableFromADenial(t *testing.T) {
 	s.SetLogger(log.New(io.MultiWriter(logs), "", 0))
 	cs, ctx := sdkSession(t, s)
 	incident := regexp.MustCompile(`incident [0-9a-f]+`)
-	// (honeytoken in an allowed namespace), (honeytoken in a denied
-	// namespace) and (a real policy denial) must read the same, byte for
-	// byte except the incident id, for both tools.
-	targets := []struct{ label, ns, name string }{
-		{"decoy, allowed namespace", "prod", "AWS_ROOT_KEY"},
-		{"decoy, denied namespace", "secret-ns", "HONEY2"},
-		{"real denial", "secret-ns", "REAL"},
+	// Through MCP, for both tools: a decoy in a namespace the agent may use
+	// reads like a name that does not exist, a decoy in a denied namespace
+	// like a real policy denial; byte for byte except the incident id and the
+	// name.
+	pairs := []struct{ label, ns, decoy, plain string }{
+		{"allowed namespace vs missing name", "prod", "AWS_ROOT_KEY", "NO_SUCH_KEY"},
+		{"denied namespace vs real denial", "secret-ns", "HONEY2", "REAL"},
+	}
+	norm := func(txt, name string) string {
+		return strings.ReplaceAll(incident.ReplaceAllString(txt, "incident X"), name, "NAME")
 	}
 	for _, tool := range []string{"lease_secret", "execute_secret"} {
-		var first string
-		for _, tg := range targets {
-			args := map[string]any{"namespace": tg.ns, "name": tg.name}
-			if tool == "execute_secret" {
-				args["action"] = "echo"
+		for _, pr := range pairs {
+			var got [2]string
+			for i, name := range []string{pr.decoy, pr.plain} {
+				args := map[string]any{"namespace": pr.ns, "name": name}
+				if tool == "execute_secret" {
+					args["action"] = "echo"
+				}
+				txt, isErr := callTool(t, cs, ctx, tool, args)
+				if !isErr {
+					t.Fatalf("%s/%s succeeded: %q", tool, pr.label, txt)
+				}
+				if strings.Contains(strings.ToLower(txt), "honeytoken") {
+					t.Errorf("%s/%s: identifiable: %q", tool, pr.label, txt)
+				}
+				got[i] = norm(txt, name)
 			}
-			txt, isErr := callTool(t, cs, ctx, tool, args)
-			if !isErr {
-				t.Fatalf("%s/%s succeeded: %q", tool, tg.label, txt)
-			}
-			if strings.Contains(txt, tg.name) || strings.Contains(strings.ToLower(txt), "honeytoken") {
-				t.Errorf("%s/%s: identifiable: %q", tool, tg.label, txt)
-			}
-			norm := incident.ReplaceAllString(txt, "incident X")
-			if norm != "PolicyDeniedError: access denied (HTTP 403, incident X)" {
-				t.Errorf("%s/%s: unexpected text %q", tool, tg.label, txt)
-			}
-			if first == "" {
-				first = norm
-			} else if norm != first {
-				t.Errorf("%s/%s differs from the first target: %q vs %q", tool, tg.label, norm, first)
+			if got[0] != got[1] {
+				t.Errorf("%s/%s: decoy reads %q, the plain answer is %q", tool, pr.label, got[0], got[1])
 			}
 		}
 	}
