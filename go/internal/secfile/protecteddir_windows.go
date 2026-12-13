@@ -1,0 +1,202 @@
+//go:build windows
+
+package secfile
+
+import (
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/windows"
+)
+
+// Access-mask bits (winnt.h). For a directory FILE_ADD_FILE is FILE_WRITE_DATA
+// (0x2) and FILE_DELETE_CHILD is 0x40.
+const (
+	rightAddFile     = 0x00000002
+	rightDeleteChild = 0x00000040
+	rightDelete      = 0x00010000
+	rightWriteDAC    = 0x00040000
+	rightWriteOwner  = 0x00080000
+	rightGenericAll  = 0x10000000
+	rightGenericWrt  = 0x40000000
+
+	// who can remove or replace what is in the directory itself
+	dirWriteMask = rightAddFile | rightDeleteChild | rightDelete | rightWriteDAC | rightWriteOwner | rightGenericAll | rightGenericWrt
+	// who can delete, rename or re-permission the directory (an ancestor):
+	// creating files or folders inside it (C:\ProgramData lets Users do so)
+	// does not matter
+	ancestorWriteMask = rightDeleteChild | rightDelete | rightWriteDAC | rightWriteOwner | rightGenericAll
+)
+
+// CheckProtectedDir checks that dir (a freeze-file directory, say) cannot be
+// written by anyone except the account running the process, SYSTEM,
+// BUILTIN\Administrators and TrustedInstaller (RGT-553). It is [CheckDir]
+// (a real directory, not a reparse point) plus, for dir and every ancestor up
+// to the volume root:
+//   - the owner must be one of those accounts (an owner can always rewrite
+//     the ACL);
+//   - no allow entry that applies to the directory, for any other account,
+//     may grant (dir) adding files, deleting the files in it, deleting it,
+//     changing its ACL or owner, or (ancestors) deleting, renaming it,
+//     changing its ACL or owner. An entry that only applies to children made
+//     later (inherit-only) is skipped: the children carry their own ACLs.
+//
+// The ACL of the freeze file itself is not looked at (it may not exist yet).
+// Deny entries are ignored: they cannot be relied on.
+func CheckProtectedDir(dir string) error {
+	if err := CheckDir(dir); err != nil {
+		return err
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("directory %s: %w", dir, err)
+	}
+	trusted, err := protectedDirTrusted()
+	if err != nil {
+		return insecure("directory %s: %v", resolved, err)
+	}
+	for d, mask := resolved, uint32(dirWriteMask); ; mask = ancestorWriteMask {
+		if err := checkDirACL(d, mask, d == resolved, trusted); err != nil {
+			return err
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return nil
+		}
+		d = parent
+	}
+}
+
+// protectedDirTrusted adds TrustedInstaller and CREATOR OWNER (entries for
+// it only describe what the creator of a child gets) to the trust set.
+func protectedDirTrusted() ([]*windows.SID, error) {
+	trusted, err := trustedSIDs()
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range []string{
+		"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", // NT SERVICE\TrustedInstaller
+		"S-1-3-0", // CREATOR OWNER
+	} {
+		sid, err := windows.StringToSid(s)
+		if err != nil {
+			return nil, err
+		}
+		trusted = append(trusted, sid)
+	}
+	return trusted, nil
+}
+
+func checkDirACL(dir string, mask uint32, leaf bool, trusted []*windows.SID) error {
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return insecure("directory %s: cannot read its ACL (%v)", dir, err)
+	}
+	fix := ""
+	if leaf {
+		fix = fmt.Sprintf(": restrict it, for example icacls \"%s\" /inheritance:r /grant:r \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\"", dir)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return insecure("directory %s: cannot read its owner", dir)
+	}
+	if !isTrusted(owner, trusted) {
+		return insecure("directory %s is owned by %s, who can always change its ACL and so delete the freeze file%s", dir, accountName(owner), fix)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return insecure("directory %s has no readable DACL%s", dir, fix)
+	}
+	if dacl == nil {
+		return insecure("directory %s has a NULL DACL (everyone has full access)%s", dir, fix)
+	}
+	aces, err := daclACEs(sd.String())
+	if err != nil {
+		return insecure("directory %s: cannot parse its DACL (%v)", dir, err)
+	}
+	for _, ace := range aces {
+		who, err := writerACE(ace, mask, trusted)
+		if err != nil {
+			return insecure("directory %s: %v", dir, err)
+		}
+		if who != "" {
+			return insecure("directory %s lets %s write to it (delete files, add files, or change its ACL)%s", dir, who, fix)
+		}
+	}
+	return nil
+}
+
+// writerACE returns the account an ACE gives write access that matters under
+// mask to, or "" if the ACE grants none (a deny entry, an inherit-only entry
+// that does not apply to the directory or its files, a trusted account, or
+// rights outside mask).
+func writerACE(ace string, mask uint32, trusted []*windows.SID) (string, error) {
+	f := strings.Split(ace, ";")
+	if len(f) < 6 {
+		return "", fmt.Errorf("unparseable ACE %q", ace)
+	}
+	if f[0] != "A" {
+		return "", nil // deny, audit, alarm entries
+	}
+	if strings.Contains(f[1], "IO") {
+		return "", nil
+	}
+	rights, err := sddlRights(f[2])
+	if err != nil {
+		return "", fmt.Errorf("ACE %q: %v", ace, err)
+	}
+	if rights&mask == 0 {
+		return "", nil
+	}
+	sid, err := windows.StringToSid(f[5])
+	if err != nil {
+		return "", fmt.Errorf("ACE for unknown SID %q", f[5])
+	}
+	if isTrusted(sid, trusted) {
+		return "", nil
+	}
+	return accountName(sid) + " (" + f[5] + ")", nil
+}
+
+// sddlRightNames maps the SDDL rights mnemonics to access-mask bits.
+var sddlRightNames = map[string]uint32{
+	"GA": 0x10000000, "GR": 0x80000000, "GW": 0x40000000, "GX": 0x20000000,
+	"RC": 0x00020000, "SD": 0x00010000, "WD": 0x00040000, "WO": 0x00080000,
+	"FA": 0x001f01ff, "FR": 0x00120089, "FW": 0x00120116, "FX": 0x001200a0,
+	"CC": 0x1, "DC": 0x2, "LC": 0x4, "SW": 0x8, "RP": 0x10, "WP": 0x20, "DT": 0x40, "LO": 0x80, "CR": 0x100,
+	"KA": 0x000f003f, "KR": 0x00020019, "KW": 0x00020006, "KX": 0x00020019,
+}
+
+// sddlRights parses the rights field of an ACE: a hex number (0x...) or a
+// run of two-letter mnemonics.
+func sddlRights(s string) (uint32, error) {
+	if s == "" {
+		return 0, nil
+	}
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		v, err := strconv.ParseUint(s[2:], 16, 32)
+		if err != nil {
+			return 0, fmt.Errorf("bad rights %q", s)
+		}
+		return uint32(v), nil
+	}
+	var out uint32
+	for i := 0; i < len(s); i += 2 {
+		if i+2 > len(s) {
+			return 0, fmt.Errorf("bad rights %q", s)
+		}
+		v, ok := sddlRightNames[s[i:i+2]]
+		if !ok {
+			return 0, fmt.Errorf("unknown right %q in %q", s[i:i+2], s)
+		}
+		out |= v
+	}
+	return out, nil
+}

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
 // Environment variables read by [NewPlatformProvider] (python/providers/__init__.py).
@@ -33,7 +35,13 @@ func platformProviderFor(goos string, lookup func(string) (string, bool)) (Maste
 	}
 	switch goos {
 	case "windows":
-		p, err := NewDPAPIProvider(env(EnvDPAPIBlob, DefaultDPAPIBlobPath), nil)
+		var opts secfile.Options
+		if v, _ := lookup(EnvInsecureKeyACL); v == "1" {
+			opts.InsecureACL = true
+			opts.Warn = func(s string) { fmt.Fprintln(os.Stderr, s) }
+			opts.Warn("WARNING: " + EnvInsecureKeyACL + "=1: the DPAPI blob's ACL is NOT enforced (diagnosis only); unset it")
+		}
+		p, err := NewDPAPIProviderWithOptions(env(EnvDPAPIBlob, DefaultDPAPIBlobPath), nil, opts)
 		if err != nil {
 			return nil, fmt.Errorf("platform provider: %w", err)
 		}

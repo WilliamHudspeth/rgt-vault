@@ -126,9 +126,36 @@ fail with a `takeown` hint, as `secfile` refuses it. The replacement depends on 
   `tokens.json` after the first start. (`operator.token` is not touched by `serve`; it keeps the DACL `init`
   gave it.)
 
-`vault.db` and `keychain.json` are not secrets in themselves (the data is encrypted) and keep the state
-folder's ACL. That is why step 1 matters. `serve` does not touch `sealed.bin`, `operator.token`, the harness key
-or the TOTP secret; they keep the DACL they were created with.
+`vault.db`, its `-wal` and `-shm` files and the log file (`--log-file`) hold ciphertext only, but they get the same
+protected DACL as defence in depth (RGT-550): whenever `init` or `serve` opens the database, and whenever the log
+file is opened or reopened, `rgt-vault` makes each of them owner-only by the rules above (the account running it
+and `SYSTEM`; `SYSTEM` and Administrators when it runs as `SYSTEM`). A folder that `rgt-vault` creates itself (the
+database's or the log file's, when it did not exist) gets the same protected DACL with entries that files and
+subfolders inherit, so SQLite's `-wal` and `-shm`, which it creates lazily, are owner-only from the moment they
+exist. A folder that already exists (such as the state folder from step 1) is **not** touched: its ACL is yours to
+set, and the files in it are restricted one by one. Two consequences. An account that could read `vault.db` only
+through the folder's ACL (a second operator account, a backup agent) can no longer open it: grant it access
+file by file, or run `serve` as that account. And a vault made by an ordinary user and then served by the `SYSTEM`
+task is rewritten to `SYSTEM` and Administrators at the first start, like `tokens.json`. `keychain.json` is not
+restricted (it holds the wrapped data key, not a secret by itself) and keeps the state folder's ACL. That is why
+step 1 matters. `serve` does not touch `sealed.bin`, `operator.token`, the harness key or the TOTP secret; they
+keep the DACL they were created with, but the DPAPI provider now refuses a `sealed.bin` whose ACL names any other
+account (see below).
+
+**The DPAPI blob is checked when it is read (RGT-551).** The blob is sealed with the machine scope, so any local
+account that can read the file can unseal it. `--provider platform` therefore reads `sealed.bin` through the same
+check as a key file: the owner must be you, `SYSTEM` or Administrators, the DACL must exist, and every allow entry
+may name only you, `SYSTEM` or Administrators (Users, Everyone, Authenticated Users and any other account are
+refused). **This can refuse an existing install**: a blob made by an older version, copied by hand into
+`C:\ProgramData`, or restored from a backup keeps the folder's ACL, which usually includes `Users:(RX)`. The error
+says so and names the file; repair it with
+
+```powershell
+icacls C:\ProgramData\rgt-vault\sealed.bin /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F'
+```
+
+(or `provider seal dpapi` again, which writes a new owner-only file). `RGT_VAULT_INSECURE_KEY_ACL=1` accepts the
+blob anyway with a warning, for diagnosis only.
 
 ## Who can read what (the boundary)
 
@@ -179,11 +206,17 @@ rotated: stop the task, move the file, start the task.
 
 **Kill switch (RGT-540).** Add `--freeze-file C:\ProgramData\rgt-vault\freeze\frozen` to the task's `serve`
 arguments; creating that file freezes every vault operation and agent call, deleting it unfreezes (Windows has no
-freeze signals). On Windows `serve` checks only that the directory exists and is not a reparse point: it does
-**not** check the ACL. Create the `freeze` folder yourself and give write access only to Administrators and
-SYSTEM (for example `icacls C:\ProgramData\rgt-vault\freeze /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F"
-"*S-1-5-18:(OI)(CI)F"`); whoever can write there can delete the file and lift the freeze. The task runs as
-`SYSTEM`, so it can still look the file up. If `serve` runs as another account, grant that account read (`RX`)
+freeze signals). At start `serve` checks the directory (RGT-553): it must exist, must not be a reparse point, and
+the directory and every folder above it must be owned by you, `SYSTEM`, Administrators or TrustedInstaller; the
+directory's ACL must not give any other account the right to add files, delete files, delete or rename it, or
+change its ACL or owner (an account that can only read it, such as `Users:(RX)`, is fine, and so is an
+inherit-only entry for files made later), and no folder above it may let another account delete, rename or
+re-permission it. Otherwise `serve` refuses to start and names the account, because whoever can write there can
+delete the file and lift the freeze; `--allow-writable-freeze-dir` accepts it with a warning. Create the `freeze`
+folder yourself and give write access only to Administrators and SYSTEM (for example
+`icacls C:\ProgramData\rgt-vault\freeze /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"`).
+The ACL of the freeze file itself is not checked (it may not exist yet). The task runs as `SYSTEM`, so it can
+still look the file up. If `serve` runs as another account, grant that account read (`RX`)
 too: a freeze file `serve` cannot check counts as present, so the vault would stay frozen. See
 [Security model](../concepts/security-model.md#kill-switch-freeze).
 
@@ -221,3 +254,30 @@ totp.secret     WINPRO\tester:(F)   NT AUTHORITY\SYSTEM:(F)
 
 The first run of the earlier version of the script (boot 06:24:37, listening about 50 s after boot) gave the same
 result.
+
+### RGT-550, RGT-551, RGT-553 (2026-12-13, same VM, run as the administrator `tester`)
+
+`rgt-vault.exe` before (master at 9326736) and after, `provider seal dpapi --generate`, `init`, then `serve --log-file`
+running so that SQLite's `-wal` and `-shm` exist. In a folder that already existed (`C:\ProgramData\rgt550-*`, default
+ACL, so `Users:(RX)` is inherited), `icacls` lists:
+
+```
+before   vault.db, -wal, -shm, serve.log   SYSTEM:(I)(F)  Administrators:(I)(F)  Users:(I)(RX)
+after    vault.db, -wal, -shm, serve.log   SYSTEM:(F)  WINPRO\tester:(F)
+         sealed.bin                         SYSTEM:(F)  WINPRO\tester:(F)
+```
+
+In a folder the tool created itself (`...\rgt550-fresh\state`, which did not exist) the folder is
+`SYSTEM:(OI)(CI)(F)  WINPRO\tester:(OI)(CI)(F)` and the same four files show the same two entries. A one-shot
+scheduled task run as `NT AUTHORITY\LOCAL SERVICE` could open the old `vault.db` (`READ OK`) and got `DENIED` on every
+new file and on the blob. The DPAPI blob: a hand-copied blob (inherited `Users:(RX)`) was accepted by the old build,
+and the new build exited with `DPAPI blob refused: ... an ACE grants access to BUILTIN\Users (BU)`; with
+`RGT_VAULT_INSECURE_KEY_ACL=1` it started with two warnings; after
+`icacls loose.bin /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F'` it started. Freeze folder: the old build
+accepted `C:\ProgramData\rgt550-after` (`Users:(CI)(WD,AD,WEA,WA)`) with the note "restrict the directory's ACL
+yourself"; the new build refused it (`directory ... lets BUILTIN\Users (BU) write to it`), accepted it with a warning
+under `--allow-writable-freeze-dir`, and accepted a folder with only `SYSTEM:(OI)(CI)(F)` and
+`Administrators:(OI)(CI)(F)` (its ancestors `C:\ProgramData` and `C:\` passed the ancestor check on Windows 11 25H2).
+The new Go tests (`secfile`, `store`, `logging`, `providers`, `server`, `servecmd`) pass on the VM; the failures that
+remain there (`TestExec*`, the real Credential Manager and keyring-race tests in `providers`, `TestCLIEndToEnd`) are the
+same on the unchanged master build.

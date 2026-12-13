@@ -26,9 +26,12 @@ const maxFreezeSymlinkHops = 40
 //     directory that passes secfile.CheckDir: whoever could replace any of
 //     them could send the operator's "touch PATH" to a directory the server
 //     does not watch.
-//   - The resolved directory and its ancestors must pass secfile.CheckDir
-//     (Unix: owned by the euid or root, not group/other-writable, a
-//     root-owned sticky ancestor accepted; Windows: no reparse points).
+//   - The resolved directory and its ancestors must pass
+//     secfile.CheckProtectedDir (Unix: owned by the euid or root, not
+//     group/other-writable, a root-owned sticky ancestor accepted; Windows:
+//     no reparse points, owned by you, SYSTEM or Administrators, and no
+//     other account may delete files in it, add files to it, delete or
+//     rename it, or change its ACL; RGT-553).
 //
 // The final component is not resolved: any directory entry there, even a
 // symlink (dangling or not), asserts the freeze.
@@ -58,7 +61,7 @@ func resolveFreezeFile(raw string) (resolved string, problems []string, err erro
 		return "", nil, fmt.Errorf("freeze file %s: its directory %s does not exist or is not a directory (%v): create it "+
 			"(owned by you or root, not writable by group or others)", abs, dir, err)
 	}
-	if err := secfile.CheckDir(rdir); err != nil {
+	if err := secfile.CheckProtectedDir(rdir); err != nil {
 		problems = append(problems, freezeDirText(err))
 	}
 	return filepath.Join(rdir, filepath.Base(abs)), problems, nil
@@ -95,7 +98,7 @@ func resolveDirHops(dir string) (string, []string, error) {
 		if hops++; hops > maxFreezeSymlinkHops {
 			return "", nil, fmt.Errorf("too many symlinks")
 		}
-		if cerr := secfile.CheckDir(cur); cerr != nil {
+		if cerr := secfile.CheckProtectedDir(cur); cerr != nil {
 			problems = append(problems, fmt.Sprintf("the path goes through the symlink %s, which sits in an unprotected "+
 				"directory (%s)", next, freezeDirText(cerr)))
 		}
@@ -132,7 +135,7 @@ func freezeDirText(err error) string {
 // platform, for the start-up log.
 func FreezeDirCheckScope() string {
 	if runtime.GOOS == "windows" {
-		return "existence and no reparse points only (Windows: restrict the directory's ACL yourself)"
+		return "existence, no reparse points, and the owner and ACL of the directory and its ancestors (Windows: only you, SYSTEM and Administrators may write)"
 	}
 	return "owner and write permissions of the directory and its ancestors"
 }

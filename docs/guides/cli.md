@@ -501,8 +501,10 @@ rgt-vault status                                       # with an operator token:
   systemd deletes on every restart (and `/run` empties on reboot).
 - The directory must exist. Symlinks in it are resolved once at start-up and the resolved path is watched (and
   logged). On Unix the directory (and any symlink's directory) must not be writable by other users, or `serve`
-  refuses to start (`--allow-writable-freeze-dir` overrides with a warning). On Windows only reparse points are
-  refused: restrict the directory's ACL yourself.
+  refuses to start (`--allow-writable-freeze-dir` overrides with a warning). On Windows the directory and every
+  ancestor must be owned by you, SYSTEM, Administrators or TrustedInstaller and must not be a reparse point, and
+  the directory's ACL must not let any other account add files, delete files, delete or rename it, or change its
+  ACL (an account that only reads, such as `Users:(RX)`, is fine).
 - The offline commands (`get --offline`, `export`, `import`, `honeytoken`) ignore the freeze: they need the master
   secret and no server. In a gateway cutover the Python backend is not frozen.
 - `GET /healthz` shows the freeze file's path to every audit-scope token.

@@ -251,13 +251,23 @@ func checkDirChain(dir string) error {
 }
 
 // protectedSA returns security attributes with a protected DACL that grants
-// full access to the current user and SYSTEM only (no inheritance).
+// full access to the current user and SYSTEM only (no inheritance); when the
+// process itself runs as SYSTEM, SYSTEM and BUILTIN\Administrators, so that
+// the administrator keeps access (see [TightenFile]).
 func protectedSA() (*windows.SecurityAttributes, error) {
 	me, err := currentUserSID()
 	if err != nil {
 		return nil, fmt.Errorf("current user SID: %w", err)
 	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + me.String() + ")(A;;FA;;;SY)")
+	system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		return nil, err
+	}
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return nil, err
+	}
+	sd, err := windows.SecurityDescriptorFromString(desiredSDDL(me, system, admins, false))
 	if err != nil {
 		return nil, fmt.Errorf("build DACL: %w", err)
 	}
@@ -332,4 +342,35 @@ func lockFile(path string, nonBlocking bool) (func(), error) {
 		_ = windows.UnlockFileEx(h, 0, 1, 0, ol)
 		_ = windows.CloseHandle(h)
 	}, nil
+}
+
+// CreateEmpty creates an empty file at path, exclusively (an existing file
+// or symlink is never touched; the error wraps fs.ErrExist), with a protected
+// owner-only DACL set at creation time, and closes it at once. Unlike
+// [CreateSecret] the handle is open for an instant only and shares read,
+// write and delete, so a database that other processes open concurrently
+// never meets a sharing violation. The parent must pass [CheckDir].
+func CreateEmpty(path string) error {
+	dir, err := checkedParent(path)
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(dir, filepath.Base(path))
+	sa, err := protectedSA()
+	if err != nil {
+		return err
+	}
+	name, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		sa, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_EXISTS) || errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			return fmt.Errorf("create %s: %w", path, fs.ErrExist)
+		}
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	return windows.CloseHandle(h)
 }
