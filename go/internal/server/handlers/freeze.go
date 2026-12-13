@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
 
@@ -156,7 +157,7 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 	// agent's lease budget or hide a later decoy hit.
 	if isHoney, err := h.Vault.IsHoneytoken(ctx, ns, name); err != nil || !isHoney {
 		if err != nil {
-			log.Printf("WARNING: honeytoken lookup while frozen failed: %s", LogSafe(err.Error()))
+			logging.For("freeze").Warn("honeytoken lookup while frozen failed", slog.String("error", LogSafe(err.Error())))
 		}
 		return
 	}
@@ -171,7 +172,7 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 	}
 	hit, err := h.Vault.RecordHoneytokenAccess(ctx, ns, name, agent, purpose)
 	if err != nil {
-		log.Printf("WARNING: honeytoken check while frozen failed: %s", LogSafe(err.Error()))
+		logging.For("freeze").Warn("honeytoken check while frozen failed", slog.String("error", LogSafe(err.Error())))
 	}
 	if !hit {
 		return

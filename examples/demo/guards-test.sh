@@ -175,4 +175,69 @@ WRAP
 else
   note "go is not installed: skipped"
 fi
+step "RGT-512: no early-exit consumer on a live pipe (SIGPIPE under pipefail)"
+# `producer | awk '... exit'`, `| head`, `| grep -q` stop reading at the first hit; the producer then gets
+# SIGPIPE and, with pipefail, the pipeline fails with 141 whenever it is still writing. That is a race: it
+# passed locally and died on CI at "4:10 The operator revokes the bot". Capture the output first.
+# early_exit_pipes FILE...: file:line:text of every command that pipes into a consumer that stops reading
+# early (head, grep -q/-m/--quiet/--max-count, sed ...q, an awk that exits, a `{ read; }` group). Lines
+# continued after a trailing `|` or `\` are joined first; comment lines are skipped.
+EARLY_EXIT_RE='(^|[^|])\|[[:space:]]*(\{[[:space:]]*)?(head\b|grep[^|]*([[:space:]]-[A-Za-z]*[qm]|--quiet|--silent|--max-count)|awk[^|]*\bexit\b|sed[^|]*[0-9/;[:space:]]q\b|read\b)'
+early_exit_pipes() {
+  local f
+  for f in "$@"; do
+    awk -v f="$f" '
+      /^[[:space:]]*#/ { next }
+      { cur = $0; cont = (cur ~ /\|[[:space:]]*$/ || cur ~ /\\$/); sub(/\\$/, "", cur) }
+      { if (buf == "") start = NR; buf = (buf == "" ? cur : buf " " cur) }
+      !cont { print f ":" start ":" buf; buf = "" }
+      END { if (buf != "") print f ":" start ":" buf }' "$f" | grep -E -- "$EARLY_EXIT_RE" || true
+  done
+}
+KIT_SCRIPTS=()
+for f in "$HERE"/*.sh; do
+  [ "$f" = "$HERE/guards-test.sh" ] || KIT_SCRIPTS+=("$f")   # this file holds the patterns as text
+done
+BAD=$(early_exit_pipes "${KIT_SCRIPTS[@]}")
+[ -z "$BAD" ] || die "pipe into an early-exit consumer (capture the output first): $BAD"
+ok "no demo script pipes into head, grep -q/-m, sed q, an awk that exits or a read group"
+# The detector itself: every early-exit form is caught, the harmless ones are not.
+CTL=$(mktemp "$T/ctl.XXXXXX")
+while IFS= read -r form; do
+  printf '%b\n' "$form" > "$CTL"
+  [ -n "$(early_exit_pipes "$CTL")" ] || die "(control) not detected as an early-exit pipe: $form"
+done <<'FORMS'
+produce | head -1
+produce | grep -qF x
+produce | grep -E -q x
+produce | grep --quiet x
+produce | grep -m1 x
+produce | grep --max-count=1 x
+produce | sed 1q
+produce | sed -n "/x/{p;q}"
+produce | awk '$1 == "x" { print; exit }'
+produce | { read -r x; }
+produce |\n   head -1
+produce \\\n   | head -1
+FORMS
+while IFS= read -r form; do
+  printf '%b\n' "$form" > "$CTL"
+  [ -z "$(early_exit_pipes "$CTL")" ] || die "(control) a harmless form was flagged: $form"
+done <<'FORMS'
+produce | sed -n '1,3p'
+produce | grep -c x
+produce | grep -v x
+produce | while read -r l; do :; done
+produce | awk '{ print }'
+cmd || head -1
+# produce | head -1
+FORMS
+ok "(control) the detector catches 12 early-exit forms and none of the harmless ones"
+# The pattern really fails: a producer that outlives the consumer dies of SIGPIPE under pipefail.
+if ( set -o pipefail; yes | head -1 >/dev/null ) 2>/dev/null; then
+  die "test setup: expected the early-exit pipe to fail under pipefail"
+else
+  ok "(control) an early-exit pipe does fail under pipefail"
+fi
+
 step "guards-test: PASS"

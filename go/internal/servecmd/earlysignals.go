@@ -1,14 +1,28 @@
 package servecmd
 
 import (
+	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
 )
 
 var early struct {
-	mu sync.Mutex
-	s  *hooks.FreezeSignals
+	mu  sync.Mutex
+	s   *hooks.FreezeSignals
+	hup chan os.Signal
+}
+
+// notifyHUP starts catching SIGHUP. From then on the signal no longer
+// terminates the process (the default action, exit 129, which systemd's
+// Restart=on-failure treats as a clean stop); it waits in the returned channel
+// until the daemon's handler (watchSIGHUP) is attached and replays it.
+func notifyHUP() chan os.Signal {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGHUP)
+	return ch
 }
 
 // CaptureFreezeSignalsEarly starts capturing SIGUSR1/SIGUSR2 for the
@@ -23,6 +37,9 @@ func CaptureFreezeSignalsEarly() {
 	if early.s == nil {
 		early.s = hooks.NotifyFreezeSignals()
 	}
+	if early.hup == nil {
+		early.hup = notifyHUP() // logrotate sends a SIGHUP every day: never during start-up
+	}
 }
 
 // EarlyCaptureActive reports whether an early capture is waiting for Run
@@ -36,11 +53,14 @@ func EarlyCaptureActive() bool {
 // StopEarlyCapture stops and drops an early capture no Run took (tests).
 func StopEarlyCapture() {
 	early.mu.Lock()
-	s := early.s
-	early.s = nil
+	s, hup := early.s, early.hup
+	early.s, early.hup = nil, nil
 	early.mu.Unlock()
 	if s != nil {
 		s.Stop()
+	}
+	if hup != nil {
+		signal.Stop(hup)
 	}
 }
 
@@ -70,4 +90,17 @@ func ArgsRunServe(args []string) bool {
 		}
 	}
 	return false
+}
+
+// takeHUP hands the early SIGHUP capture to Run, or starts one now. A SIGHUP
+// that arrived before the handler is attached stays in the channel.
+func takeHUP() chan os.Signal {
+	early.mu.Lock()
+	defer early.mu.Unlock()
+	h := early.hup
+	early.hup = nil
+	if h == nil {
+		h = notifyHUP()
+	}
+	return h
 }

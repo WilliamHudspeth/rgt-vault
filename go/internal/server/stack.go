@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +21,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/honeycap"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/totp"
@@ -139,6 +141,8 @@ type StackOptions struct {
 	AllowWritableFreezeDir bool
 	// Logf receives the freeze transitions and refusals (nil = log.Printf).
 	Logf func(format string, args ...any)
+	// Logger receives the built-in actions' records (nil = the process logger).
+	Logger *slog.Logger
 }
 
 // HookModes are the values StackOptions.HookMode accepts.
@@ -411,7 +415,7 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 	if err != nil {
 		return nil, err
 	}
-	acfg := actions.Config{AllowPrivateNetwork: o.AllowPrivateNetwork, Destinations: dest,
+	acfg := actions.Config{AllowPrivateNetwork: o.AllowPrivateNetwork, Destinations: dest, Logger: stackLogger(o.Logger),
 		// RGT-527: one ACTION_EXECUTED row per HTTP action that was sent.
 		OnExecuted: func(ctx context.Context, e actions.Executed) error {
 			if opened == nil {
@@ -583,4 +587,12 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// stackLogger is the logger handed to the built-in actions.
+func stackLogger(l *slog.Logger) *slog.Logger {
+	if l != nil {
+		return l
+	}
+	return logging.For("actions")
 }

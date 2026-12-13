@@ -13,7 +13,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -234,7 +233,7 @@ func TestSDKClient_RealRouter(t *testing.T) {
 	s := rgtmcp.NewServer(rb.URL, rb.AgentToken)
 	// This backend runs the legacy shared token: the label is the subject.
 	_ = s.SetAgent(rgtmcp.DefaultAgent)
-	s.SetLogger(log.New(io.Discard, "", 0))
+	s.SetLogger(extTestLogger(io.Discard))
 	cs, ctx := sdkSession(t, s)
 	call := func(name string, args map[string]any) (string, bool) {
 		return callTool(t, cs, ctx, name, args)
@@ -288,7 +287,7 @@ func TestSDKClient_ExecuteCapability_RealRouter(t *testing.T) {
 	rb := startRealBackend(t)
 	logs := &lockedBuf{}
 	s := rgtmcp.NewServer(rb.URL, rb.AgentToken)
-	s.SetLogger(log.New(logs, "", 0))
+	s.SetLogger(extTestLogger(logs))
 	cs, ctx := sdkSession(t, s)
 	call := func(args map[string]any) (string, bool) { return callTool(t, cs, ctx, "execute_capability", args) }
 
@@ -352,7 +351,7 @@ func TestSDKClient_ExecuteCapability_RealRouter(t *testing.T) {
 func TestSDKClient_ExecuteCapability_TokenFile(t *testing.T) {
 	rb := startRealBackend(t)
 	s := rgtmcp.NewServer(rb.URL, rb.AgentToken)
-	s.SetLogger(log.New(io.Discard, "", 0))
+	s.SetLogger(extTestLogger(io.Discard))
 	if err := s.SetAgent("filebot"); err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +378,7 @@ func TestSDKClient_ListCapabilities_RealRouter(t *testing.T) {
 	rb := startRealBackend(t)
 	s := rgtmcp.NewServer(rb.URL, rb.AgentToken)
 	_ = s.SetAgent(rgtmcp.DefaultAgent) // legacy shared-token backend
-	s.SetLogger(log.New(io.Discard, "", 0))
+	s.SetLogger(extTestLogger(io.Discard))
 	cs, ctx := sdkSession(t, s)
 	names := func(agent string) map[string]bool {
 		t.Helper()

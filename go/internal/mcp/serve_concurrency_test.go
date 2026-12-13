@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -89,7 +88,7 @@ const slowCall = `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name
 
 func pendingServer(pb *pendingBackend) *Server {
 	s := NewServer(pb.ts.URL, "tok")
-	s.SetLogger(log.New(io.Discard, "", 0))
+	s.SetLogger(testLogger(io.Discard))
 	s.SetApprovalWait(60 * time.Second)
 	return s
 }
@@ -225,7 +224,7 @@ func quickServer(t *testing.T) *Server {
 	}))
 	t.Cleanup(ts.Close)
 	s := NewServer(ts.URL, "tok")
-	s.SetLogger(log.New(io.Discard, "", 0))
+	s.SetLogger(testLogger(io.Discard))
 	return s
 }
 

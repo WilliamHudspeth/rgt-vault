@@ -20,7 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"sort"
@@ -35,6 +35,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/capabilities"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks/pyfmt"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/validation"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
@@ -174,7 +175,7 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(data); err != nil {
-		log.Printf("ERROR: failed to write JSON response: %v", err)
+		logging.For("http").Error("failed to write JSON response", slog.String("error", LogSafe(err.Error())))
 	}
 }
 
@@ -1243,7 +1244,8 @@ func executeError(capability string, err error) error {
 			return ae
 		}
 		// The handler's own error: never echoed.
-		log.Printf("ERROR: capability %s failed; details suppressed from response: %s", LogSafe(capability), LogSafe(err.Error()))
+		logging.For("capability").Error("capability failed; details suppressed from response",
+			slog.String("capability", LogSafe(capability)), slog.String("error", LogSafe(err.Error())))
 		return newAppError(http.StatusInternalServerError, "ActionExecutionError",
 			"capability "+pyfmt.Repr(capability)+" failed; see server logs for details")
 	}
@@ -1253,7 +1255,8 @@ func executeError(capability string, err error) error {
 			return err
 		}
 	}
-	log.Printf("ERROR: capability %s raised an unhandled error; details suppressed from response: %s", LogSafe(capability), LogSafe(err.Error()))
+	logging.For("capability").Error("capability raised an unhandled error; details suppressed from response",
+		slog.String("capability", LogSafe(capability)), slog.String("error", LogSafe(err.Error())))
 	return newAppError(http.StatusInternalServerError, "ActionExecutionError",
 		"capability "+pyfmt.Repr(capability)+" failed; see server logs for details")
 }
@@ -1276,13 +1279,15 @@ func handlerRefusal(capability string, err error) *AppError {
 		return nil
 	case errors.As(err, &ae) && errors.Is(ae, actions.ErrActionRejected):
 		// The action's own refusal text names only caller-supplied values.
-		log.Printf("WARNING: capability %s refused the request: %s", LogSafe(capability), LogSafe(ae.Error()))
+		logging.For("capability").Warn("capability refused the request",
+			slog.String("capability", LogSafe(capability)), slog.String("error", LogSafe(ae.Error())))
 		return newAppError(http.StatusUnprocessableEntity, "ActionRejectedError", ae.Error())
 	case errors.Is(err, vault.ErrPolicyDenied), errors.Is(err, vault.ErrHoneytoken):
 		// A honeytoken answers exactly like a policy denial (same status,
 		// class and text), so the capability path is no oracle for which
 		// secrets are decoys. The vault has already audited and alerted.
-		log.Printf("WARNING: capability %s was denied inside its handler: %s", LogSafe(capability), LogSafe(err.Error()))
+		logging.For("capability").Warn("capability was denied inside its handler",
+			slog.String("capability", LogSafe(capability)), slog.String("error", LogSafe(err.Error())))
 		return newAppError(http.StatusForbidden, "PolicyDeniedError", policyDeniedMessage(capability))
 	case errors.Is(err, vault.ErrRateLimited):
 		return newAppError(http.StatusTooManyRequests, "PermissionError", "rate limit exceeded for this agent")

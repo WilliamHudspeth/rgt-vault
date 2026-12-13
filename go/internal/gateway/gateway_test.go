@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 )
 
 // newBackend returns a test HTTP server that responds with bodyText for every request.
@@ -382,14 +383,7 @@ func TestAdminLogInjectionNeutralized(t *testing.T) {
 	gw := makeGateway(t, py.URL, goB.URL, 0)
 
 	var buf bytes.Buffer
-	origOut := log.Writer()
-	origFlags := log.Flags()
-	log.SetOutput(&buf)
-	log.SetFlags(0)
-	defer func() {
-		log.SetOutput(origOut)
-		log.SetFlags(origFlags)
-	}()
+	logtest.Install(t, &buf)
 
 	target := "/__cutover/x%0aFORGED%20LINE%20gateway:%20admin%20GET%20/ok%20by%20token%20deadbeef%1b%5b31m%e2%80%a8SEP"
 
@@ -424,14 +418,16 @@ func TestAdminLogInjectionNeutralized(t *testing.T) {
 		t.Fatalf("expected exactly 3 single-line log entries (no forged lines), got %d:\n%s", len(lines), buf.String())
 	}
 	for i, ln := range lines {
-		if !strings.HasPrefix(ln, "gateway: admin ") {
+		if !strings.Contains(ln, "component=gateway") || !strings.Contains(ln, `msg="admin `) {
 			t.Errorf("line %d was forged (missing gateway prefix): %q", i, ln)
 		}
 		if strings.ContainsAny(ln, "\r\x1b") || strings.ContainsRune(ln, '\u2028') {
 			t.Errorf("line %d contains raw control/separator character: %+q", i, ln)
 		}
 	}
-	if !strings.Contains(rawLogs, `\nFORGED LINE gateway: admin GET /ok by token deadbeef\x1b[31m\u2028SEP`) {
+	// The control characters are encoded (\n, \x1b, \u2028) and the text format
+	// quotes the backslash, hence the doubled backslashes.
+	if !strings.Contains(rawLogs, `\\nFORGED LINE gateway: admin GET /ok by token deadbeef\\x1b[31m\\u2028SEP`) {
 		t.Errorf("expected visibly encoded payload in gateway logs, got:\n%s", rawLogs)
 	}
 }
@@ -450,10 +446,7 @@ func TestBackendFailureLogLineCannotBeForged(t *testing.T) {
 	gw.goProxy.Transport = failingTransport{err: fmt.Errorf("dial failed\ngateway: admin GET /ok by token deadbeef\r\x1b[31m")}
 
 	var buf bytes.Buffer
-	origOut, origFlags := log.Writer(), log.Flags()
-	log.SetOutput(&buf)
-	log.SetFlags(0)
-	defer func() { log.SetOutput(origOut); log.SetFlags(origFlags) }()
+	logtest.Install(t, &buf)
 
 	rr := httptest.NewRecorder()
 	gw.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/v1/secrets", nil))
@@ -461,7 +454,7 @@ func TestBackendFailureLogLineCannotBeForged(t *testing.T) {
 		t.Fatalf("fallback body = %q, want PY", body(rr))
 	}
 	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
-	if len(lines) != 1 || !strings.Contains(lines[0], `dial failed\ngateway: admin GET /ok by token deadbeef\r\x1b[31m`) {
+	if len(lines) != 1 || !strings.Contains(lines[0], `dial failed\\ngateway: admin GET /ok by token deadbeef\\r\\x1b[31m`) {
 		t.Errorf("backend failure log not a single encoded line: %q", buf.String())
 	}
 }
@@ -475,15 +468,12 @@ func TestAdminLogShowsTokenIDNotToken(t *testing.T) {
 	gw := makeGateway(t, py.URL, py.URL, 0)
 
 	var buf bytes.Buffer
-	origOut, origFlags := log.Writer(), log.Flags()
-	log.SetOutput(&buf)
-	log.SetFlags(0)
-	defer func() { log.SetOutput(origOut); log.SetFlags(origFlags) }()
+	logtest.Install(t, &buf)
 
 	req := httptest.NewRequest(http.MethodGet, "/__cutover/stats", nil)
 	req.Header.Set("Authorization", "Bearer "+testOperatorToken)
 	gw.ServeHTTP(httptest.NewRecorder(), req)
-	if strings.Contains(buf.String(), testOperatorToken) || !strings.Contains(buf.String(), "by token "+auth.TokenID(testOperatorToken)) {
+	if strings.Contains(buf.String(), testOperatorToken) || !strings.Contains(buf.String(), "token_id="+auth.TokenID(testOperatorToken)) {
 		t.Errorf("admin log = %q", buf.String())
 	}
 }

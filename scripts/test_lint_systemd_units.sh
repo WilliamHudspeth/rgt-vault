@@ -56,5 +56,21 @@ for expr in '/^Environment=APP_ENV=production/d' 's/^Environment=APP_ENV=product
         echo "ok: Go unit mutation rejected"
     fi
 done
+
+# A log directory must be 0750 or stricter (RGT-512), in both Go units.
+for gu in rgt-vault-go.service rgt-vault-go-file.service; do
+    for expr in 's/^LogsDirectoryMode=.*/LogsDirectoryMode=0755/' 's/^LogsDirectoryMode=.*/LogsDirectoryMode=0770/' '/^LogsDirectoryMode=/d'; do
+        sed -E "$expr" "$here/../deploy/$gu" > "$tmp/l.service"
+        if err="$("$lint" "$tmp/l.service" 2>&1 >/dev/null)"; then
+            echo "FAIL: $gu mutation '$expr' was accepted" >&2
+            bad=$((bad + 1))
+        elif [[ "$err" != *"LogsDirectoryMode"* ]]; then
+            echo "FAIL: $gu mutation '$expr' rejected for the wrong reason: $err" >&2
+            bad=$((bad + 1))
+        else
+            echo "ok: $gu LogsDirectoryMode mutation rejected"
+        fi
+    done
+done
 [ "$bad" -eq 0 ] && echo "all lint tests passed"
 exit "$bad"

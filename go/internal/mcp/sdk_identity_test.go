@@ -3,7 +3,6 @@ package mcp_test
 import (
 	"context"
 	"io"
-	"log"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -83,7 +82,7 @@ func TestMCP_PerAgentTokens(t *testing.T) {
 		if err := s.SetAgent(label); err != nil {
 			t.Fatal(err)
 		}
-		s.SetLogger(log.New(io.Discard, "", 0))
+		s.SetLogger(extTestLogger(io.Discard))
 		cs, ctx := sdkSession(t, s)
 		return func(name string, args map[string]any) (string, bool) { return callTool(t, cs, ctx, name, args) }
 	}

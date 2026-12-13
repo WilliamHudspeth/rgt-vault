@@ -7,7 +7,6 @@ package mcp_test
 
 import (
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,7 +23,7 @@ func TestSDKClient_FreezeFileFailsClosed(t *testing.T) {
 
 	s := rgtmcp.NewServer(rb.URL, rb.AgentToken)
 	_ = s.SetAgent(rgtmcp.DefaultAgent)
-	s.SetLogger(log.New(io.Discard, "", 0))
+	s.SetLogger(extTestLogger(io.Discard))
 	cs, ctx := sdkSession(t, s)
 	execute := func() (string, bool) {
 		return callTool(t, cs, ctx, "execute_secret", map[string]any{"namespace": "prod", "name": "api-key", "action": "echo"})

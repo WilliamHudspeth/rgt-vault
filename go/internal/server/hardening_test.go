@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 )
 
@@ -246,8 +247,7 @@ func TestAuthErrorDoesNotLeakTokenPath(t *testing.T) {
 	e := newEnv(t, envOpts{})
 	h := NewRouter(&handlers.Handlers{Vault: e.stack.Vault}, mw)
 	var logbuf bytes.Buffer
-	log.SetOutput(&logbuf)
-	defer log.SetOutput(io.Discard)
+	logtest.Install(t, &logbuf)
 	rec := do(h, "GET", "/v1/actions", "", map[string]string{"Authorization": "Bearer abc"}, "")
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", rec.Code)
@@ -355,8 +355,7 @@ func TestDefaultBodyLimitIsOneMiB(t *testing.T) {
 
 func TestRecoverMiddlewareGenericMessageWithIncidentID(t *testing.T) {
 	var logbuf bytes.Buffer
-	log.SetOutput(&logbuf)
-	defer log.SetOutput(io.Discard)
+	logtest.Install(t, &logbuf)
 
 	mw := &Middleware{}
 	h := mw.RecoverMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -379,7 +378,7 @@ func TestRecoverMiddlewareGenericMessageWithIncidentID(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "hunter2") || strings.Contains(rec.Body.String(), "goroutine") {
 		t.Errorf("response leaks panic detail: %q", rec.Body.String())
 	}
-	if !strings.Contains(logbuf.String(), "incident="+id) {
+	if !strings.Contains(logbuf.String(), "incident_id="+id) {
 		t.Errorf("incident id not in server log: %q", logbuf.String())
 	}
 	if strings.Contains(logbuf.String(), "hunter2") {
@@ -409,11 +408,21 @@ func TestRouterRecoversHandlerPanic(t *testing.T) {
 	log.SetOutput(io.Discard)
 	ts := auth.NewTokenStore(filepath.Join(t.TempDir(), "t"))
 	_ = ts.Write("tok")
-	// A nil Vault makes an authenticated vault route panic (nil deref) -> proves
-	// the router wires recover. (/healthz no longer touches the vault when
-	// unauthenticated, so it cannot be the trigger.)
-	h := NewRouter(&handlers.Handlers{}, NewMiddleware(ts))
+	// An authenticated route whose FreezeGate hook panics proves the router
+	// wires recover. The panic is raised explicitly (a software panic), NOT
+	// by dereferencing a nil Vault: a nil dereference is a hardware fault
+	// (an access violation on Windows), and recovering one on a Windows
+	// runner with AMX corrupts the Go heap (RGT-506, golang/go#81238), which
+	// crashed this package's tests intermittently.
+	reached := false
+	h := NewRouter(&handlers.Handlers{Frozen: func() bool {
+		reached = true
+		panic("synthetic handler panic")
+	}}, NewMiddleware(ts))
 	rec := do(h, "GET", "/v1/secrets", "tok", nil, "")
+	if !reached {
+		t.Fatal("the request did not reach the panicking hook: the test no longer exercises the router's recover")
+	}
 	if rec.Code != 500 || mustJSONError(t, rec)["incident_id"] == "" {
 		t.Errorf("router did not recover: %d %s", rec.Code, rec.Body.String())
 	}
@@ -499,12 +508,11 @@ func TestRecoverAfterHeadersSentAbortsInsteadOfCorrupting(t *testing.T) {
 
 func TestPanicIsLoggedWithStatus500(t *testing.T) {
 	var logbuf bytes.Buffer
-	log.SetOutput(&logbuf)
-	defer log.SetOutput(io.Discard)
+	logtest.Install(t, &logbuf)
 	mw := &Middleware{}
 	h := mw.LoggingMiddleware(mw.RecoverMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("x") })))
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/boom", nil))
-	if !strings.Contains(logbuf.String(), "HTTP GET /boom -> 500") {
+	if !strings.Contains(logbuf.String(), "http_status=500") {
 		t.Errorf("request not logged as 500: %q", logbuf.String())
 	}
 }
@@ -532,13 +540,12 @@ func TestNoVaryHeaderWhenCORSDisabledAndAllowOn405(t *testing.T) {
 // line (CodeQL go/log-injection).
 func TestRequestLogEncodesPath(t *testing.T) {
 	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	defer log.SetOutput(io.Discard)
+	logtest.Install(t, &buf)
 	h, _ := hardenedServer(t, nil)
 	req := httptest.NewRequest("GET", "/v1/x%0AHTTP%20GET%20/forged%20-%3E%20200", nil)
 	h.ServeHTTP(httptest.NewRecorder(), req)
 	out := buf.String()
-	if strings.Contains(out, "\nHTTP GET /forged") || !strings.Contains(out, `/v1/x\nHTTP GET /forged -> 200`) {
+	if strings.Contains(out, "\nHTTP GET /forged") || !strings.Contains(out, `/v1/x\\nHTTP GET /forged -> 200`) {
 		t.Errorf("request log not encoded:\n%s", out)
 	}
 }

@@ -449,6 +449,18 @@ curl -s -H "Authorization: Bearer $BOT_TOKEN" -H 'Content-Type: application/json
   and the reverse. Details: [Capability tokens](capabilities.md).
 - Several `--harness-pubkey-file` flags trust several issuers, or the old and the new key during a rotation.
 
+## Logging (RGT-512)
+
+```bash
+rgt-vault serve --log-level warn                                   # env RGT_VAULT_LOG_LEVEL: debug, info (default), warn, error
+rgt-vault serve --log-file /var/log/rgt-vault/rgt-vault.log        # env RGT_VAULT_LOG_FILE: also write JSON lines to a 0600 file
+kill -HUP "$(pidof rgt-vault)"                                     # reopen the log file after rotation (also reloads TLS)
+```
+
+The log goes to stderr as readable `key=value` lines; `--log-file` adds a JSON copy. Every line passes the
+credential scrubber and control characters are encoded. Rotation, the systemd directory and the tamper-evidence
+caveat are in [Logging (operations)](logging.md).
+
 ## Kill switch: freeze the vault (RGT-540)
 
 ```bash

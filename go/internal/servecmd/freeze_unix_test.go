@@ -5,7 +5,6 @@ package servecmd
 import (
 	"context"
 	"encoding/json"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -52,7 +51,7 @@ func TestServeFreezeFileAndSignals(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- execute(ctx, []string{"--port", "0", "--hook", "log", "--freeze-file", freeze}, Env{
-			Getenv: env(e), Logger: log.New(logs, "", 0), FreezePoll: 10 * time.Millisecond,
+			Getenv: env(e), LogOutput: logs, FreezePoll: 10 * time.Millisecond,
 			Ready: func(a string) { ready <- a },
 		})
 	}()
@@ -160,7 +159,7 @@ func TestServeSignalDuringStartupIsNotLost(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- execute(ctx, []string{"--port", "0"}, Env{
-			Getenv: env(e), Logger: log.New(logs, "", 0),
+			Getenv: env(e), LogOutput: logs,
 			NewProvider: func(name string) (vault.MasterProvider, error) {
 				if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
 					return nil, err
@@ -231,7 +230,7 @@ func TestServeTakesOverTheEarlyCapture(t *testing.T) {
 	done := make(chan error, 1)
 	logs := &syncBuf{}
 	go func() {
-		done <- execute(ctx, []string{"--port", "0"}, Env{Getenv: env(e), Logger: log.New(logs, "", 0),
+		done <- execute(ctx, []string{"--port", "0"}, Env{Getenv: env(e), LogOutput: logs,
 			Ready: func(a string) { ready <- a }})
 	}()
 	var addr string

@@ -21,6 +21,18 @@ StateDirectoryMode=0700
 WorkingDirectory=/var/lib/rgt-vault
 UMask=0077
 
+# Optional file logging (RGT-512). LogsDirectory= creates /var/log/rgt-vault owned
+# by the service user (rgtvault:rgtvault, mode 0750) and makes it writable even
+# with ProtectSystem=strict, so ReadWritePaths below stays the state dir only.
+# It is user-owned ON PURPOSE (not root:adm 0750): the daemon creates its own
+# log file there, and logrotate runs as that user too (deploy/logrotate.d/
+# rgt-vault). Nothing is written to it unless you add
+#   --log-file /var/log/rgt-vault/rgt-vault.log
+# to ExecStart; without it the log goes to the journal only (the tamper-evident
+# copy: the daemon user can modify its own log files, see docs/guides/logging.md).
+LogsDirectory=rgt-vault
+LogsDirectoryMode=0750
+
 # --- the vault (RGT-505, RGT-522, RGT-541) ------------------------------ #
 # VARIANT: `--provider file` with a systemd ENCRYPTED CREDENTIAL. This is the
 # variant that needs no TPM tooling and no session keyring, and the one that was
@@ -105,8 +117,9 @@ ExecStart=/opt/rgt-vault/bin/rgt-vault serve \
     --token-store /var/lib/rgt-vault/tokens.json \
     --host 127.0.0.1 --port 8765
 
-# SIGHUP re-reads the TLS certificate/key without dropping connections; with
-# no --tls-cert the daemon just logs and ignores it.
+# SIGHUP re-reads the TLS certificate/key without dropping connections and, with
+# --log-file, reopens the log file (logrotate); with neither the daemon just logs
+# and ignores it.
 ExecReload=/bin/kill -HUP $MAINPID
 
 Restart=on-failure
