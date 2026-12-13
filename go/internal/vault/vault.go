@@ -614,26 +614,44 @@ func (v *Vault) reloadKeys(ctx context.Context) error {
 		return newErr([]error{ErrStaleHandle, ErrInconsistent}, err,
 			"vault: this handle is stale (another process rotated keys) and its keys could not be reloaded: %v. Retry, or re-open the vault", err)
 	}
-	dbEpoch, err := readEpoch(ctx, v.aux)
-	if err != nil {
-		return fail(err)
-	}
 	oldEpoch := v.keyEpoch
-	v.keyEpoch = dbEpoch
-	master, err := v.provider.GetMasterSecret()
-	if err != nil {
+	var (
+		km     *keychain.Manager
+		dek    []byte
+		master []byte
+	)
+	defer func() { keychain.Wipe(master) }()
+	// The epoch and keychain.json are two reads: a rotation committing between
+	// them makes the second look like a rollback. Read again while the epoch
+	// keeps moving.
+	for attempt := 0; ; attempt++ {
+		dbEpoch, err := readEpoch(ctx, v.aux)
+		if err != nil {
+			v.keyEpoch = oldEpoch
+			return fail(err)
+		}
+		v.keyEpoch = dbEpoch
+		keychain.Wipe(master)
+		if master, err = v.provider.GetMasterSecret(); err != nil {
+			v.keyEpoch = oldEpoch
+			return fail(err)
+		}
+		km = keychain.New(v.keychainPath)
+		dek, err = km.Load(master, v.vaultID, dbEpoch)
+		if err != nil && (errors.Is(err, keychain.ErrRollback) || errors.Is(err, keychain.ErrUnwrapFailed) ||
+			errors.Is(err, fs.ErrNotExist)) {
+			km, dek, err = v.recoverRotation(ctx, master, err)
+		}
+		if err == nil {
+			break
+		}
+		if again, rerr := readEpoch(ctx, v.aux); attempt < 5 && rerr == nil && again != dbEpoch {
+			continue // a rotation committed while we were reading
+		}
 		v.keyEpoch = oldEpoch
-		return fail(err)
-	}
-	defer keychain.Wipe(master)
-	km := keychain.New(v.keychainPath)
-	dek, err := km.Load(master, v.vaultID, dbEpoch)
-	if err != nil && (errors.Is(err, keychain.ErrRollback) || errors.Is(err, keychain.ErrUnwrapFailed) ||
-		errors.Is(err, fs.ErrNotExist)) {
-		km, dek, err = v.recoverRotation(ctx, master, err)
-	}
-	if err != nil {
-		v.keyEpoch = oldEpoch
+		if errors.Is(err, keychain.ErrRollback) {
+			err = errors.New("keychain.json and the database disagree on the key epoch; another process may be mid-rotation")
+		}
 		return fail(err)
 	}
 	if r, ok := v.provider.(MasterRecovery); ok {
