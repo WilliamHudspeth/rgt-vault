@@ -26,6 +26,7 @@ on:
       - 'scripts/install-check.sh'
       - 'scripts/release-gate.sh'
       - 'scripts/test-release-gate.sh'
+      - 'scripts/test-install-check.sh'
       - 'LICENSE'
       - 'go/LICENSE'
       - 'go/.goreleaser.yaml'
@@ -208,5 +209,7 @@ jobs:
           persist-credentials: false
       - name: Every gate case (tag shape, branch, go/ tag, moved tags, check runs, changelog start)
         run: scripts/test-release-gate.sh
+      - name: The install check's drift guards (a reworded doc line must fail)
+        run: scripts/test-install-check.sh
       - name: go/LICENSE is the root LICENSE
         run: cmp LICENSE go/LICENSE

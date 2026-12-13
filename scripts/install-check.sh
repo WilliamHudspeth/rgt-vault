@@ -80,14 +80,15 @@ block() {
   ' "$DOC"
 }
 
-# subst FILE PREFIX NEWLINE: replace every line that starts with PREFIX; fail if there is none.
+# subst FILE PREFIX NEWLINE: replace every line that STARTS with PREFIX; fail if no line does
+# (a reworded doc line, with the prefix mid-line, must not pass unsubstituted).
 subst() {
   local file=$1 prefix=$2 newline=$3
-  grep -q -F -- "$prefix" "$file" || die "the documented block has no line starting with '$prefix'"
   NEWLINE=$newline PREFIX=$prefix awk '
-    index($0, ENVIRON["PREFIX"]) == 1 { print ENVIRON["NEWLINE"]; next }
+    index($0, ENVIRON["PREFIX"]) == 1 { print ENVIRON["NEWLINE"]; n++; next }
     { print }
-  ' "$file" >"$file.new"
+    END { if (n == 0) exit 3 }
+  ' "$file" >"$file.new" || { rm -f "$file.new"; die "the documented block has no line starting with '$prefix'"; }
   mv "$file.new" "$file"
 }
 
@@ -282,9 +283,12 @@ if [ "$SKIP_GO" -eq 0 ] && [ "$PLATFORM" = unix ]; then
   if [ "$MODE" = dist ]; then
     # The module is fetched straight from git (no proxy), from a clone of this checkout that
     # has the tags a release has. insteadOf points the GitHub URL at the clone.
-    git clone -q --bare "$ROOT" "$WORK/repo.git"
-    git -C "$WORK/repo.git" tag -f "v${VERSION}" HEAD
-    git -C "$WORK/repo.git" tag -f "go/v${VERSION}" HEAD
+    # The tags go on the exact commit under test (a detached HEAD in CI, a merge commit, a tag
+    # checkout), pushed from the checkout itself; the checkout must not be shallow.
+    head_sha=$(git -C "$ROOT" rev-parse HEAD)
+    git init -q --bare "$WORK/repo.git"
+    git -C "$ROOT" push -q "$WORK/repo.git" "${head_sha}:refs/tags/v${VERSION}" "${head_sha}:refs/tags/go/v${VERSION}" ||
+      die "could not copy ${head_sha} into the test repository (a shallow checkout? use fetch-depth: 0)"
     git config --file "$WORK/gitconfig" "url.file://$WORK/repo.git.insteadOf" "https://github.com/${OWNER_REPO}"
     export GIT_CONFIG_GLOBAL="$WORK/gitconfig" GIT_CONFIG_NOSYSTEM=1
     export GOPROXY=direct GOPRIVATE="github.com/WilliamHudspeth/*" GOFLAGS=-modcacherw
@@ -296,8 +300,10 @@ if [ "$SKIP_GO" -eq 0 ] && [ "$PLATFORM" = unix ]; then
   ok=0
   for i in $(seq 1 "$tries"); do
     if (cd "$WORK/run" && PATH="$GOBIN:$PATH" bash -euo pipefail "$WORK/go.sh") >"$WORK/go.out" 2>&1; then ok=1; break; fi
-    note "go install attempt $i failed; retrying"
-    sleep 30
+    if [ "$i" -lt "$tries" ]; then
+      note "go install attempt $i of $tries failed; retrying in 30 s"
+      sleep 30
+    fi
   done
   [ "$ok" -eq 1 ] || gofail "the documented go install failed"
   cat "$WORK/go.out"

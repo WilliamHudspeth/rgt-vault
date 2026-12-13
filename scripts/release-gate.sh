@@ -43,7 +43,7 @@ cmd_tag() {
     echo "go/${TAG} does not exist yet: push it after you have read the draft, before you publish it."
   fi
   # Releases come from master only.
-  git fetch --no-tags origin master
+  git fetch --no-tags origin master:refs/remotes/origin/master
   git merge-base --is-ancestor "$commit" origin/master || fail "${TAG} (${commit}) is not on master"
   [ -z "${GITHUB_OUTPUT:-}" ] || echo "tag=${TAG}" >>"$GITHUB_OUTPUT"
   echo "Releasing ${TAG} at ${commit}."
