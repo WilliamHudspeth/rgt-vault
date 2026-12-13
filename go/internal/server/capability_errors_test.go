@@ -240,6 +240,16 @@ func TestCapabilityListMeaning(t *testing.T) {
 			t.Errorf("intruder %s: %d %v", name, code, m)
 		}
 	}
+	// A honey name is refused exactly like an unregistered one by the by-name
+	// deny too: same status, class and text once the name is substituted.
+	deniedAs := func(name string) string {
+		code, m, _ := e.call("POST", "/v1/capabilities/execute", e.agentTok, map[string]any{
+			"capability": name, "agent_id": "intruder", "capability_token": e.sign("intruder", name, 1)})
+		return fmt.Sprint(code, " ", m["error"], " ", strings.ReplaceAll(fmt.Sprint(m["detail"]), name, "<name>"))
+	}
+	if h, u := deniedAs("aws.admin.full"), deniedAs("no.such.capability"); h != u || !strings.HasPrefix(h, "403 ") {
+		t.Errorf("policy-denied agent: honey %q vs unknown %q", h, u)
+	}
 	found := false
 	for _, r := range e.auditRows("") {
 		if r["action"] == "CAPABILITY_DENIED" && strings.Contains(fmt.Sprint(r["details"]), `"reason": "policy deny"`) {
@@ -248,5 +258,77 @@ func TestCapabilityListMeaning(t *testing.T) {
 	}
 	if !found {
 		t.Error("the policy deny is not audited")
+	}
+}
+
+// A deny that covers every lease removes secrets.use from the list, whatever
+// an allow rule says for one namespace.
+func TestCapabilityListNamespaceWideLeaseDeny(t *testing.T) {
+	e := newEnv(t, envOpts{harness: true, policy: `rules:
+  - {effect: allow, agent: "*", namespace: open, purpose: "capability:secrets.use", action: read}
+  - {effect: deny, agent: bot, namespace: "*", purpose: "capability:secrets.use"}
+`})
+	if got := fmt.Sprint(capNames(e.mustOK("GET", "/v1/capabilities/list?agent=bot", nil))); got != "[secrets.echo]" {
+		t.Errorf("bot: %s", got)
+	}
+	// Another agent is not affected by bot's deny.
+	if got := fmt.Sprint(capNames(e.mustOK("GET", "/v1/capabilities/list?agent=other", nil))); got != "[secrets.echo secrets.use]" {
+		t.Errorf("other: %s", got)
+	}
+	// A deny for one namespace only does not hide it for the others.
+	f := newEnv(t, envOpts{harness: true, policy: `rules:
+  - {effect: allow, agent: "*", namespace: "*", purpose: "capability:secrets.use", action: read}
+  - {effect: deny, agent: bot, namespace: locked, purpose: "capability:secrets.use"}
+`})
+	if got := fmt.Sprint(capNames(f.mustOK("GET", "/v1/capabilities/list?agent=bot", nil))); got != "[secrets.echo secrets.use]" {
+		t.Errorf("one-namespace deny, any namespace: %s", got)
+	}
+	if got := fmt.Sprint(capNames(f.mustOK("GET", "/v1/capabilities/list?agent=bot&namespace=locked", nil))); got != "[secrets.echo]" {
+		t.Errorf("one-namespace deny, that namespace: %s", got)
+	}
+}
+
+// On the capability path a honeytoken answers exactly like a denial of the
+// lease (a decoy must not be told apart by its status), in a denied and in an
+// allowed namespace, and the vault still raises its alarm.
+func TestHoneytokenLooksLikeDenialOnCapabilityPath(t *testing.T) {
+	e := newCapErrEnv(t)
+	for _, ns := range []string{"locked", "open"} {
+		if err := e.stack.Vault.Store().AddHoneytoken(context.Background(), ns, "trap"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask := func(ns, secret string) string {
+		code, m, _ := e.call("POST", "/v1/capabilities/execute", e.agentTok, map[string]any{
+			"capability": "secrets.use", "agent_id": "bot", "capability_token": e.sign("bot", "secrets.use", 1),
+			"payload": map[string]any{"secret_name": secret, "namespace": ns, "action": "echo"}})
+		return fmt.Sprint(code, " ", m["error"], " ", m["detail"])
+	}
+	denied := ask("locked", "k")
+	if !strings.HasPrefix(denied, "403 PolicyDeniedError") {
+		t.Fatalf("denial: %s", denied)
+	}
+	for _, ns := range []string{"locked", "open"} {
+		if got := ask(ns, "trap"); got != denied {
+			t.Errorf("honeytoken in %s: %q, want the denial %q", ns, got, denied)
+		}
+	}
+	if !hasAction(e.auditRows(""), "HONEYTOKEN_TRIGGERED") {
+		t.Error("the honeytoken alarm was not raised")
+	}
+}
+
+// A corrupt row is a server fault: logged, a generic 500, never a 400 that
+// quotes the stored DEK version.
+func TestCorruptRowIsServerFaultOnCapabilityPath(t *testing.T) {
+	e := newCapErrEnv(t)
+	if _, err := e.rawDB().Exec(`UPDATE secrets SET dek_version = 7 WHERE namespace = 'open' AND name = 'k'`); err != nil {
+		t.Fatal(err)
+	}
+	code, m, rec := e.call("POST", "/v1/capabilities/execute", e.agentTok, map[string]any{
+		"capability": "secrets.use", "agent_id": "bot", "capability_token": e.sign("bot", "secrets.use", 1),
+		"payload": map[string]any{"secret_name": "k", "namespace": "open", "action": "echo"}})
+	if code != 500 || m["error"] != "ActionExecutionError" || strings.Contains(rec.Body.String(), "DEK") {
+		t.Errorf("got %d %s", code, rec.Body.String())
 	}
 }

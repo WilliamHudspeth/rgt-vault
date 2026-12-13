@@ -11,8 +11,10 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/netguard"
@@ -69,7 +71,7 @@ func (e *endpoint) send(ctx context.Context, cfg *Config, log *slog.Logger, r *o
 	}
 	u, err := e.guard.CheckURL(r.url)
 	if err != nil {
-		return nil, e.mapErr(r, err)
+		return nil, e.mapErr(r, err, false)
 	}
 	// RGT-523: the destination check runs on the URL the request is built
 	// from, before any DNS lookup or dial; the returned context carries the
@@ -97,9 +99,19 @@ func (e *endpoint) send(ctx context.Context, cfg *Config, log *slog.Logger, r *o
 		req.Header.Set("User-Agent", "rgt-vault")
 	}
 
+	// RGT-537: note whether any request (the first or a redirect hop) was
+	// written. A guard refusal after that is not "refused before anything was
+	// sent": it must not be reported as a client error the caller may retry.
+	var wrote atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) },
+	})
+	req = req.WithContext(ctx)
+
 	resp, err := e.client.Do(req)
 	if err != nil {
-		mapped := e.mapErr(r, err)
+		sent := wrote.Load() || resp != nil
+		mapped := e.mapErr(r, err, sent)
 		switch {
 		case resp != nil:
 			// A redirect the backstop refused: the request to this (allowed)
@@ -107,6 +119,9 @@ func (e *endpoint) send(ctx context.Context, cfg *Config, log *slog.Logger, r *o
 			// The refusal itself has its DESTINATION_REFUSED row.
 			markSent(ctx, u, statusClass(resp.StatusCode))
 			_ = resp.Body.Close() // net/http closes it already; closing twice is safe
+		case errors.Is(mapped, ErrActionRejected):
+			// RGT-537: the guard refused the dial of the first request;
+			// nothing was written, so nothing was executed.
 		case !errors.Is(mapped, ErrDestinationRefused):
 			// A transport failure after dispatch (a dial refused by the
 			// backstop sent nothing and is not an executed action).
@@ -191,33 +206,45 @@ func reasonOf(err error) string {
 }
 
 // mapGuard turns a netguard refusal into a caller-safe error, or nil when err
-// is not a refusal.
-func mapGuard(err error) error {
+// is not a refusal. A refusal of what the caller asked for is an
+// ErrActionRejected (a client error, HTTP 422) only when sent is false: nothing
+// was written to the network. After a request went out (a redirect hop the
+// guard refused), the error is a plain execution error, so a caller does not
+// retry a POST that already ran (RGT-527, RGT-537). DNS failures and the
+// guard's own failures are never the caller's doing.
+func mapGuard(err error, sent bool) error {
 	var be *netguard.BlockedError
 	if !errors.As(err, &be) {
 		return nil
 	}
+	refuse := rejectErr
+	if sent {
+		refuse = execErr
+	}
 	switch be.Reason {
 	case netguard.ReasonAddress:
-		return rejectErr("Refusing to call private/internal address for host %q. Start the server with --allow-private-network if this is intentional.", be.Host)
+		return refuse("Refusing to call private/internal address for host %q. Start the server with --allow-private-network if this is intentional.", be.Host)
 	case netguard.ReasonDNS:
 		return execErr("DNS resolution failed for host %q.", be.Host)
+	case netguard.ReasonInternalErr, netguard.ReasonNetwork:
+		return execErr("Refusing outbound request: %s (%s).", be.Detail, string(be.Reason))
 	case netguard.ReasonScheme:
-		return rejectErr("%s", be.Detail)
+		return refuse("%s", be.Detail)
 	case netguard.ReasonAllowlist:
-		return rejectErr("Host %q is not on this action's allow-list.", be.Host)
+		return refuse("Host %q is not on this action's allow-list.", be.Host)
 	default:
-		return rejectErr("Refusing outbound request: %s (%s).", be.Detail, string(be.Reason))
+		return refuse("Refusing outbound request: %s (%s).", be.Detail, string(be.Reason))
 	}
 }
 
 // mapErr turns a guard refusal or transport error into a caller-safe error.
-func (e *endpoint) mapErr(r *outReq, err error) error {
+// sent reports whether a request was written before err.
+func (e *endpoint) mapErr(r *outReq, err error, sent bool) error {
 	var ae *Error
 	if errors.As(err, &ae) && errors.Is(ae, ErrDestinationRefused) {
 		return ae // a backstop refusal from the dialer or a redirect hop
 	}
-	if m := mapGuard(err); m != nil {
+	if m := mapGuard(err, sent); m != nil {
 		return m
 	}
 	return execErr("Upstream %s %s failed (%s).", r.method, redact(r.url), reasonOf(err))

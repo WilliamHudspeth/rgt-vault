@@ -1270,12 +1270,19 @@ func executeError(capability string, err error) error {
 func handlerRefusal(capability string, err error) *AppError {
 	var ae *actions.Error
 	switch {
+	case errors.Is(err, vault.ErrUnsupportedDEKVersion):
+		// A corrupt row also matches ErrValidation, but it is a server
+		// fault: logged, generic 500.
+		return nil
 	case errors.As(err, &ae) && errors.Is(ae, actions.ErrActionRejected):
 		// The action's own refusal text names only caller-supplied values.
 		log.Printf("WARNING: capability %s refused the request: %s", LogSafe(capability), LogSafe(ae.Error()))
 		return newAppError(http.StatusUnprocessableEntity, "ActionRejectedError", ae.Error())
-	case errors.Is(err, vault.ErrPolicyDenied):
-		log.Printf("WARNING: capability %s was denied by policy inside its handler: %s", LogSafe(capability), LogSafe(err.Error()))
+	case errors.Is(err, vault.ErrPolicyDenied), errors.Is(err, vault.ErrHoneytoken):
+		// A honeytoken answers exactly like a policy denial (same status,
+		// class and text), so the capability path is no oracle for which
+		// secrets are decoys. The vault has already audited and alerted.
+		log.Printf("WARNING: capability %s was denied inside its handler: %s", LogSafe(capability), LogSafe(err.Error()))
 		return newAppError(http.StatusForbidden, "PolicyDeniedError", policyDeniedMessage(capability))
 	case errors.Is(err, vault.ErrRateLimited):
 		return newAppError(http.StatusTooManyRequests, "PermissionError", "rate limit exceeded for this agent")

@@ -269,7 +269,7 @@ func (b *builtins) planPost(params map[string]any) (*outReq, error) {
 }
 
 func guardOrGeneric(err error) error {
-	if m := mapGuard(err); m != nil {
+	if m := mapGuard(err, false); m != nil {
 		return m
 	}
 	return rejectErr("'url' is not acceptable.")
