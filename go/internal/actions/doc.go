@@ -41,8 +41,10 @@
 //     the secret in a header.
 //   - The response is scrubbed of the secret (RGT-542, scrub.go): headers,
 //     body_text, content_type and error text, in raw, base64, hex,
-//     percent-encoded, JSON-escaped, HTML-escaped and whitespace-split forms,
-//     replaced by "[REDACTED]". The result then has "redacted": true and the
+//     percent-encoded, JSON-escaped, HTML-escaped, UTF-16 and whitespace-split
+//     forms, replaced by "[REDACTED]". Nothing about the secret decides where
+//     a body is cut. Secrets under 8 or over 4096 bytes are refused;
+//     Accept-Encoding is identity and an encoded body is withheld. The result then has "redacted": true and the
 //     ACTION_EXECUTED row ends with " redacted=true".
 //   - No userinfo, no IDN (punycode only), no ambiguous numeric IPv4 forms,
 //     no IPv6 zones, no percent-encoded hosts.

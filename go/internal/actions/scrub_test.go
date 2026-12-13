@@ -170,30 +170,6 @@ func TestScrubOverlapsMerge(t *testing.T) {
 	assertNoNeedle(t, sc, string(out))
 }
 
-func TestScrubTrimPartial(t *testing.T) {
-	sc := mustScrubber(t, scrubSecret)
-	for k := 1; k < len(scrubSecret); k++ {
-		in := "body " + scrubSecret[:k]
-		out, removed := sc.trimPartial([]byte(in))
-		if k < minPartialFlag {
-			if string(out) != in || removed != 0 {
-				t.Fatalf("k=%d: short prefix must be left alone: %q %d", k, out, removed)
-			}
-			continue
-		}
-		if string(out) != "body " || removed != k {
-			t.Fatalf("k=%d: %q removed=%d", k, out, removed)
-		}
-	}
-	if out, removed := sc.trimPartial([]byte("body ends here")); string(out) != "body ends here" || removed != 0 {
-		t.Fatalf("clean tail changed: %q %d", out, removed)
-	}
-	// whitespace between the cut and the prefix
-	if out, _ := sc.trimPartial([]byte("a " + scrubSecret[:6] + "  \n ")); string(out) != "a " {
-		t.Fatalf("spaced prefix: %q", out)
-	}
-}
-
 // Worst case for a naive matcher: a body that is almost the secret everywhere,
 // and a long secret. Time stays linear-ish (the test only fails on a blow-up).
 func TestScrubWorkIsBounded(t *testing.T) {
@@ -453,14 +429,12 @@ func TestTruncationNeverLeavesASecretPrefix(t *testing.T) {
 	}
 	assertNoSecret(t, out)
 
+	// whitespace-padded secret straddling the cap: found (within the margin)
+	// and replaced whole, nothing of it is left before the cut
 	out = get(t, r, srv.URL, "/padded")
 	bt = out["body_text"].(string)
-	if bt != strings.Repeat("x", 90) || out["truncated"] != true {
-		t.Fatalf("/padded must drop the partial secret: %q", bt)
-	}
-	// 7 bytes of prefix were removed: counts as a redaction
-	if out["redacted"] != true {
-		t.Fatalf("/padded: %v", out)
+	if bt != strings.Repeat("x", 90)+"[REDACTED]" || out["truncated"] != false || out["redacted"] != true {
+		t.Fatalf("/padded: %q %v", bt, out)
 	}
 
 	// A body far over the cap is read only up to the cap plus one margin.

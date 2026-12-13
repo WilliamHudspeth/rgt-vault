@@ -55,17 +55,38 @@ import (
 // bytes is scrubbed too, which mangles the response around every
 // occurrence of those bytes; real tokens are long.
 //
-// Work is bounded: the body is read up to MaxResponseBytes plus the longest
-// match, matched once per distinct needle (a few dozen linear passes, each
-// over at most that many bytes), and the number of needles depends only on
-// the secret's alphabet, not on the response. The matcher takes the same
-// passes whether or not the secret is present, and does not stop at the first
-// hit, so the cost reveals neither a match nor the secret's length beyond the
-// network latency that already dominates.
+// Work is bounded: the secret is limited to maxScrubSecret bytes (every form
+// of it is then at most scrubMargin bytes), the body is read up to
+// MaxResponseBytes plus scrubMargin and matched once per distinct needle (a few
+// dozen linear passes over that buffer).
 //
 // The response body is read whole before it is scrubbed, so a match cannot be
 // split by the upstream's chunk boundaries (chunked encoding, flushes, TCP
-// segments). The truncation boundary is handled separately: see trimPartial.
+// segments). The read runs scrubMargin bytes past the size cap, a CONSTANT,
+// and the body is scrubbed before it is cut at the cap: every match that
+// starts before the cap is seen whole, so the cut cannot leave the start of a
+// secret behind. Nothing about the secret decides where the cut falls, whether
+// the result is marked truncated or what the result looks like unless a
+// complete form of the secret is present: an echoing host that returns an
+// agent-chosen body must not become an oracle for a secret's bytes, one probe
+// at a time (a "drop a trailing partial match" rule has exactly that flaw and
+// was removed). What an agent can still test is a complete guess of the whole
+// secret (or of an encoding of it), which is only feasible when the secret is
+// short: secrets under minScrubSecret bytes are refused with the HTTP actions.
+
+const (
+	// minScrubSecret is the shortest secret the HTTP actions send. A shorter
+	// one can be guessed whole through a reflecting host (replaced or not is
+	// visible), so it is refused instead of being sent with a response the
+	// scrub cannot protect.
+	minScrubSecret = 8
+	// maxScrubSecret is the longest. It bounds the work and the read margin.
+	maxScrubSecret = 4096
+	// scrubMargin is how far past the size cap the body is read. The longest
+	// form of a secret is under 8 bytes per secret byte (JSON in JSON with
+	// every byte as \u00XX is 7), so no form is longer than this.
+	scrubMargin = 8 * maxScrubSecret
+)
 
 // redactedMarker replaces every match.
 const redactedMarker = "[REDACTED]"
@@ -143,7 +164,8 @@ func newScrubber(secret []byte) *scrubber {
 	str := string(secret)
 
 	// base64: the characters fully determined by the secret's bytes, at each
-	// of the three alignments within a longer stream.
+	// of the three alignments within a longer stream, also percent-encoded
+	// (+ / = in a query string) and with PHP-style "\/" escaping.
 	for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
 		for k := 0; k < 3; k++ {
 			e := enc.EncodeToString(append(make([]byte, k), secret...))
@@ -152,11 +174,27 @@ func newScrubber(secret []byte) *scrubber {
 			if hi > len(e) {
 				hi = len(e)
 			}
-			if lo < hi {
-				addS(e[lo:hi])
+			if lo >= hi {
+				continue
+			}
+			b := e[lo:hi]
+			addS(b)
+			addS(strings.ReplaceAll(b, "/", `\/`))
+			for _, p := range []string{url.QueryEscape(b), pctEncode(b, keepUnreserved)} {
+				addS(p)
+				addS(lowerPctHex(p))
 			}
 		}
 	}
+
+	// UTF-16 (a response with charset=utf-16le/be): the secret's text.
+	le, be := make([]byte, 0, 2*len(secret)), make([]byte, 0, 2*len(secret))
+	for _, c := range secret {
+		le = append(le, c, 0)
+		be = append(be, 0, c)
+	}
+	add(le, true)
+	add(be, true)
 
 	h := hex.EncodeToString(secret)
 	addS(h)
@@ -368,53 +406,6 @@ func (s *scrubber) scrubString(v string, fold bool) (string, bool) {
 		return v, false
 	}
 	return string(out), true
-}
-
-// minPartialFlag is the shortest secret prefix trimPartial removes. Shorter
-// runs (1-3 bytes of a token whose rest is whitespace-padded past the read
-// margin) are indistinguishable from ordinary text and carry no usable
-// information; cutting them would alter clean bodies.
-const minPartialFlag = 4
-
-// trimPartial drops a trailing run of data that is a prefix of a needle
-// (ignoring whitespace). It is applied after truncating a body at the size
-// cap, where a secret straddling the cap would otherwise leave its first
-// bytes in the output. It reports the stripped length removed, so the caller
-// can tell a real partial secret (a few bytes are noise) from nothing.
-func (s *scrubber) trimPartial(data []byte) ([]byte, int) {
-	if s == nil || len(data) == 0 {
-		return data, 0
-	}
-	// The last maxLen-1 non-space bytes, with their offsets.
-	var tail []byte
-	var pos []int
-	for i := len(data) - 1; i >= 0 && len(tail) < s.maxLen-1; i-- {
-		if isScrubSpace(data[i]) {
-			continue
-		}
-		tail = append(tail, data[i])
-		pos = append(pos, i)
-	}
-	for i, j := 0, len(tail)-1; i < j; i, j = i+1, j-1 { // reverse into reading order
-		tail[i], tail[j] = tail[j], tail[i]
-		pos[i], pos[j] = pos[j], pos[i]
-	}
-	cut, removed := len(data), 0
-	for _, n := range s.needles {
-		max := len(n) - 1
-		if max > len(tail) {
-			max = len(tail)
-		}
-		for k := max; k >= minPartialFlag; k-- {
-			if bytes.Equal(tail[len(tail)-k:], n[:k]) {
-				if at := pos[len(tail)-k]; at < cut {
-					cut, removed = at, k
-				}
-				break
-			}
-		}
-	}
-	return data[:cut], removed
 }
 
 // scrubErr returns err with the secret removed from its text, and whether

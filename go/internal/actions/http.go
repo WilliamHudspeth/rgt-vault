@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -40,6 +41,12 @@ type endpoint struct {
 func bearer(secret []byte) (string, error) {
 	if len(secret) == 0 {
 		return "", execErr("The leased secret is empty and cannot be used as a bearer token.")
+	}
+	if len(secret) < minScrubSecret {
+		return "", execErr("The leased secret is too short to be sent by an action that returns the response: its reflection could not be scrubbed safely (minimum %d bytes).", minScrubSecret)
+	}
+	if len(secret) > maxScrubSecret {
+		return "", execErr("The leased secret is too long to be used as a bearer token (maximum %d bytes).", maxScrubSecret)
 	}
 	if !utf8.Valid(secret) {
 		return "", execErr("The leased secret is not valid UTF-8 and cannot be used as a bearer token.")
@@ -95,6 +102,10 @@ func (e *endpoint) do(ctx context.Context, cfg *Config, log *slog.Logger, r *out
 	// RGT-523: the destination check runs on the URL the request is built
 	// from, before any DNS lookup or dial; the returned context carries the
 	// same decision to the dialer and the redirect check (backstops).
+	if cfg.isOwnAddress(u.Hostname(), portNum(u)) {
+		return nil, errOwnAddress
+	}
+	ctx = netguard.WithHostCheck(ctx, ownCheck{cfg})
 	ctx, err = cfg.authorizeDestination(ctx, e.name, u)
 	if err != nil {
 		return nil, err
@@ -114,6 +125,10 @@ func (e *endpoint) do(ctx context.Context, cfg *Config, log *slog.Logger, r *out
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("Authorization", auth)
+	// RGT-542: the client does not decompress, and a compressed reflection
+	// cannot be scrubbed: ask for the identity encoding (the caller cannot
+	// override it) and withhold a body that comes back encoded anyway.
+	req.Header.Set("Accept-Encoding", "identity")
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", "rgt-vault")
 	}
@@ -152,34 +167,29 @@ func (e *endpoint) do(ctx context.Context, cfg *Config, log *slog.Logger, r *out
 	host := u.Hostname()
 	markSent(ctx, u, statusClass(resp.StatusCode))
 
-	// RGT-542: read past the cap by the longest match, so a secret that
-	// straddles the cap is seen whole and replaced before the cut. The body
-	// is scrubbed as one buffer, so chunk boundaries cannot split a match.
-	margin := int64(0)
-	if sc != nil {
-		margin = int64(sc.maxLen)
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, cfg.MaxResponseBytes+1+margin))
+	// RGT-542: read a CONSTANT margin past the cap (see scrub.go), so a
+	// secret that straddles the cap is seen whole and replaced before the cut.
+	// The body is scrubbed as one buffer, so chunk boundaries cannot split a
+	// match. Nothing here depends on the secret except a complete match.
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, cfg.MaxResponseBytes+1+scrubMargin))
 	if err != nil {
 		log.Warn("action upstream read failed", "action", e.name, "host", host, "reason", reasonOf(err))
 		return nil, execErr("Upstream %s %s failed (%s).", r.method, redact(r.url), reasonOf(err))
 	}
 	// atLimit: the read stopped at its limit, so more bytes may be unread.
-	atLimit := int64(len(raw)) >= cfg.MaxResponseBytes+1+margin
+	atLimit := int64(len(raw)) >= cfg.MaxResponseBytes+1+scrubMargin
 	redacted := false
-	if sc != nil && resp.StatusCode < 300 {
-		// Error statuses never return the body (below): no need to scrub it.
-		raw, redacted = sc.scrubBytes(raw, true)
+	withheld := false
+	if resp.StatusCode < 300 { // error statuses never return the body (below)
+		if ce := strings.ToLower(strings.TrimSpace(strings.Join(resp.Header.Values("Content-Encoding"), ","))); ce != "" && ce != "identity" {
+			raw, withheld = nil, true
+		} else if sc != nil {
+			raw, redacted = sc.scrubBytes(raw, true)
+		}
 	}
-	truncated := atLimit
+	truncated := atLimit && !withheld
 	if int64(len(raw)) > cfg.MaxResponseBytes {
 		raw, truncated = raw[:cfg.MaxResponseBytes], true
-	}
-	if truncated && sc != nil && resp.StatusCode < 300 {
-		// A secret cut by the cap or the read limit leaves its first bytes.
-		var removed int
-		raw, removed = sc.trimPartial(raw)
-		redacted = redacted || removed > 0
 	}
 	log.Info("action upstream response", "action", e.name, "host", host, "status", resp.StatusCode)
 
@@ -200,6 +210,9 @@ func (e *endpoint) do(ctx context.Context, cfg *Config, log *slog.Logger, r *out
 		"body_text":    strings.ToValidUTF8(string(raw), "�"),
 		"content_type": ct,
 		"truncated":    truncated,
+	}
+	if withheld {
+		out["body_withheld"] = "content-encoding"
 	}
 	if redacted {
 		// A boolean only: the agent learns that the upstream reflected the
@@ -329,4 +342,58 @@ func (c *Config) authorizeDestination(ctx context.Context, action string, u *url
 		return ctx, errNoPolicy
 	}
 	return c.Destinations.authorize(ctx, action, u)
+}
+
+// portNum is u's port, defaulting from the scheme (0 when malformed; the
+// guard has already refused those).
+func portNum(u *url.URL) int {
+	if p := u.Port(); p != "" {
+		n, _ := strconv.Atoi(p)
+		return n
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return 80
+	}
+	return 443
+}
+
+// isOwnAddress reports whether host:port is one of Config.OwnAddresses.
+func (c *Config) isOwnAddress(host string, port int) bool {
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	for _, e := range c.OwnAddresses {
+		h, p, err := net.SplitHostPort(e)
+		if err != nil {
+			continue
+		}
+		if n, err := strconv.Atoi(p); err != nil || n != port {
+			continue
+		}
+		h = strings.ToLower(strings.Trim(h, "[]"))
+		wildcard := h == "" || h == "0.0.0.0" || h == "::"
+		if h == host || ((wildcard || netguard.IsLoopbackHost(h)) && netguard.IsLoopbackHost(host)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownCheck is the backstop for the dial and redirect hops.
+type ownCheck struct{ c *Config }
+
+// errOwnAddress is a destination refusal (403): the vault's own API is never
+// a destination, whatever the policy says.
+var errOwnAddress = &Error{kind: ErrDestinationRefused, msg: "destination refused: the vault server's own address is never a destination."}
+
+func (o ownCheck) CheckDial(_ context.Context, host string, port int) error {
+	if o.c.isOwnAddress(host, port) {
+		return errOwnAddress
+	}
+	return nil
+}
+
+func (o ownCheck) CheckRedirect(_ context.Context, _, next *url.URL) error {
+	if o.c.isOwnAddress(next.Hostname(), portNum(next)) {
+		return errOwnAddress
+	}
+	return nil
 }

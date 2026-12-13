@@ -22,12 +22,32 @@ type HostCheck interface {
 
 type hostCheckKey struct{}
 
-// WithHostCheck returns ctx carrying hc. A nil hc returns ctx unchanged.
+// WithHostCheck returns ctx carrying hc. A nil hc returns ctx unchanged. A
+// check already on ctx is kept: both must pass.
 func WithHostCheck(ctx context.Context, hc HostCheck) context.Context {
 	if hc == nil {
 		return ctx
 	}
+	if prev := hostCheckFrom(ctx); prev != nil {
+		hc = chainCheck{prev, hc}
+	}
 	return context.WithValue(ctx, hostCheckKey{}, hc)
+}
+
+type chainCheck struct{ a, b HostCheck }
+
+func (c chainCheck) CheckDial(ctx context.Context, host string, port int) error {
+	if err := c.a.CheckDial(ctx, host, port); err != nil {
+		return err
+	}
+	return c.b.CheckDial(ctx, host, port)
+}
+
+func (c chainCheck) CheckRedirect(ctx context.Context, first, next *url.URL) error {
+	if err := c.a.CheckRedirect(ctx, first, next); err != nil {
+		return err
+	}
+	return c.b.CheckRedirect(ctx, first, next)
 }
 
 func hostCheckFrom(ctx context.Context) HostCheck {

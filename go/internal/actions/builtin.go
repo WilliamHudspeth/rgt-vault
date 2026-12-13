@@ -48,6 +48,13 @@ type Config struct {
 	// exists for library users and tests that need the old behaviour, and it
 	// must be asked for explicitly.
 	UnrestrictedDestinations bool
+	// OwnAddresses are the host:port pairs this process listens on (the
+	// server's --host/--port). The HTTP actions refuse them as destinations,
+	// for the first request and every redirect hop, so an agent cannot use a
+	// secret against the vault's own API over loopback (RGT-509). A loopback
+	// or wildcard entry ("127.0.0.1:8765", ":8765", "0.0.0.0:8765") covers
+	// every loopback name for that port.
+	OwnAddresses []string
 	// OnExecuted receives one record per HTTP action that was sent (RGT-527),
 	// after the response status is known. The server writes the
 	// ACTION_EXECUTED audit row from it. An error withholds the result.

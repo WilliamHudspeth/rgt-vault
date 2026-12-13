@@ -194,7 +194,13 @@ func CheckOutboundURL(raw string, allowInsecure bool) error {
 	if u.User != nil || strings.Contains(u.Host, "@") {
 		return blocked(ReasonUserinfo, "", "credentials in the URL are not allowed")
 	}
-	switch strings.ToLower(u.Scheme) {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "https" || scheme == "http" {
+		if _, err := portOf(u, scheme); err != nil {
+			return err
+		}
+	}
+	switch scheme {
 	case "https":
 		return nil
 	case "http":

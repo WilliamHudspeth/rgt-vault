@@ -667,10 +667,13 @@ func (p *DestinationPolicy) authorize(ctx context.Context, action string, u *url
 	dest := scrubberFrom(ctx).label(t.String())
 	eff, has := p.decide(use)
 	if !has {
+		// RGT-509: warn mode never relaxes a loopback destination: the vault's
+		// own API and local services need an explicit entry.
+		warn := p.mode == DestinationsWarn && !netguard.IsLoopbackHost(u.Hostname())
 		r := DestinationRefusal{Use: use, Action: action, Destination: dest, Reason: ReasonNoList, Mode: p.mode,
-			Sent: p.mode == DestinationsWarn}
+			Sent: warn}
 		aerr := p.record(ctx, r)
-		if p.mode == DestinationsWarn {
+		if warn {
 			if aerr != nil {
 				return ctx, execErr("Request not sent: the destination audit row could not be written.")
 			}

@@ -222,12 +222,27 @@ enforce destinations**.
 The `url` of `http_get_with_auth` and `http_post_with_auth`, the `base_url` of
 `openai_chat`, and every redirect hop must be `https://`, or `http://` to a
 loopback host (`localhost`, `127.0.0.0/8`, `::1`), the same rule the client
-applies to `--server`. Loopback http still needs `--allow-private-network` to be
-dialled. Plain `http://` to any other host is refused (HTTP 422 `ActionRejectedError`,
-nothing sent) unless the operator sets the explicit override
+applies to `--server`. Plain `http://` to any other host is refused (HTTP 422
+`ActionRejectedError`, nothing sent) unless the operator sets the explicit override
 (`actions.Config.AllowInsecureHTTP`, off by default and not a server flag). Other
 schemes, userinfo in the URL, and numeric or IDN host forms are always refused.
-The same check for webhook URLs is `netguard.CheckOutboundURL(url, allowInsecure)`.
+
+- Loopback http still needs `--allow-private-network` to be dialled, and it needs a
+  `destinations:` entry like any other host. `--destinations=warn` never relaxes a
+  loopback destination: a secret without an entry is refused for `localhost`,
+  `127.0.0.0/8` and `::1` even in warn mode.
+- `localhost` is never looked up in DNS: it means `127.0.0.1` and `::1`, so a hosts
+  file or resolver that maps it elsewhere cannot receive a clear-text credential.
+- `actions.Config.OwnAddresses` (the server's own `host:port`) is refused as a
+  destination, for the first request and every redirect hop (403
+  `DestinationRefusedError`), so an agent cannot use a secret against the vault's own
+  API over loopback. The library supports it; passing the listen address from `serve`
+  is tracked with the follow-up below.
+- **Webhook URLs: a validator exists, wiring is not done yet.**
+  `netguard.CheckOutboundURL(url, allowInsecure)` is the check (https, or http to
+  loopback, no userinfo, valid port). Nothing calls it yet: `hooks.NewWebhookHook`
+  and `hooks.NewEventWebhook` still accept http to any host. The wiring is tracked
+  in RGT-509, which stays open.
 
 ### Responses are scrubbed of the secret (RGT-542)
 
@@ -241,22 +256,37 @@ occurrence of the leased secret in the response with the fixed marker `[REDACTED
   the token). The destination-refusal audit rows and alerts carry the scrubbed host.
 - **Forms:** raw (so `Bearer <secret>` becomes `Bearer [REDACTED]`), base64 (standard and
   URL alphabets, padded or not, at any offset inside a longer string, so HTTP Basic
-  and MIME-wrapped base64 are found), hex, percent-encoding (including
-  `encodeURIComponent`, every-byte `%XX`, either case, and one level of double
-  encoding), JSON string escaping (`\/`, `<`, every character as `\u00XX`, JSON
-  inside JSON), HTML entities, and the secret broken by whitespace anywhere (header
-  line folding, wrapped values). Matching ignores ASCII case.
+  and MIME-wrapped base64 are found; also percent-encoded, as in a query string, and
+  with PHP-style `\/`), hex, percent-encoding (including `encodeURIComponent`,
+  every-byte `%XX`, either case, and one level of double encoding), JSON string
+  escaping (`\/`, `<`, every character as `\u00XX`, JSON inside JSON), HTML
+  entities, UTF-16LE and UTF-16BE text, and the secret broken by ASCII whitespace
+  anywhere (header line folding, wrapped values). Matching ignores ASCII case.
 - **Marker:** always `[REDACTED]`, whatever the secret's length, so the output does
   not reveal the length. Chunk boundaries of a streamed body cannot split a match: the
-  body is read whole (up to `MaxResponseBytes` plus the longest match) and scrubbed as
-  one buffer; a secret cut by the size cap is replaced before the cut.
+  body is read whole (up to `MaxResponseBytes` plus a fixed 32 KiB) and scrubbed as one
+  buffer, then cut at the cap, so a secret that straddles the cap is replaced before
+  the cut.
+- **No oracle:** nothing about the secret decides where the cut falls, whether the
+  result says `truncated`, or what it looks like, unless a COMPLETE form of the secret
+  is present. An earlier version dropped a trailing partial match at the cap; that let
+  an agent that controls what an echoing host returns recover the secret one byte at a
+  time, and was removed. What an agent can still test is a whole guess of the secret,
+  which is why a secret shorter than 8 bytes is refused with these actions (the action
+  fails before anything is sent) and one longer than 4096 bytes is refused as a bearer
+  token.
+- **Compression:** the action sends `Accept-Encoding: identity` (a caller cannot set
+  the header), and a response that arrives with any other `Content-Encoding` has its
+  body withheld (`body_text` is empty and the result has `"body_withheld":
+  "content-encoding"`): a compressed reflection cannot be scrubbed.
 - **Reported:** the result gains `"redacted": true` and the `ACTION_EXECUTED` audit row
-  ends with ` redacted=true`. A response without the secret has neither, and is
-  returned exactly as before. The flag does not say how often or where.
+  ends with ` redacted=true`, only when a complete form was replaced. A response without
+  the secret has neither, and is returned exactly as before. The flag does not say how
+  often or where.
 - **Limits:** this is a net for reflection, not a defence against a hostile
-  destination. An upstream that encrypts, reverses or splits the secret across two
-  headers, or sends it somewhere else, is not caught; that is what the allow-list is
-  for, so list only hosts you trust. A very short secret is scrubbed too and mangles
-  the response around those bytes; real tokens are long. The scrub is not constant
-  time and does not try to be: its cost is a fixed number of linear passes over a
-  bounded buffer, and the network latency dominates it.
+  destination. An upstream that encrypts, reverses, hex-encodes with separators
+  (`73:6b:...`), inserts zero-width or non-breaking spaces, pads the secret with more
+  than 32 KiB of whitespace, or splits it across two headers, or sends it somewhere
+  else, is not caught; that is what the allow-list is for, so list only hosts you
+  trust. The scrub is not constant time and does not try to be: its cost is a fixed
+  number of linear passes over a bounded buffer, and the network latency dominates it.

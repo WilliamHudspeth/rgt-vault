@@ -1,7 +1,9 @@
 package netguard
 
 import (
+	"context"
 	"errors"
+	"net"
 	"net/url"
 	"strings"
 	"testing"
@@ -111,5 +113,94 @@ func TestGuardHTTPSchemePolicy(t *testing.T) {
 	// a redirect hop is checked by the same rule
 	if _, err := strict.checkParsed(&url.URL{Scheme: "http", Host: "example.com", Path: "/next"}); err == nil {
 		t.Error("http hop to a remote host accepted")
+	}
+}
+
+// RGT-509 review: "localhost" passes the http scheme rule by NAME, so it must
+// mean loopback when dialled: a resolver (or hosts file) that maps it to a
+// public address must never receive the credential in clear text.
+func TestLocalhostIsNeverResolved(t *testing.T) {
+	res := newFakeResolver(map[string][][]string{"localhost": {{"93.184.216.34"}}, "LOCALHOST": {{"93.184.216.34"}}})
+	var dialled []string
+	g, err := NewGuard(WithAllowPrivate(true), WithResolver(res),
+		WithDialFunc(func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialled = append(dialled, addr)
+			return nil, errors.New("stop")
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"localhost", "LocalHost"} {
+		dialled = nil
+		_, _ = g.DialContext(context.Background(), "tcp", h+":8080")
+		if len(dialled) == 0 {
+			t.Fatalf("%s: no dial", h)
+		}
+		for _, a := range dialled {
+			if !strings.HasPrefix(a, "127.0.0.1:") && !strings.HasPrefix(a, "[::1]:") {
+				t.Fatalf("%s dialled %s", h, a)
+			}
+		}
+	}
+	if res.total() != 0 {
+		t.Fatalf("localhost was looked up %d time(s)", res.total())
+	}
+	// and without the private-network switch it is refused like any loopback
+	g2, _ := NewGuard(WithResolver(res))
+	if _, err := g2.DialContext(context.Background(), "tcp", "localhost:8080"); err == nil {
+		t.Fatal("localhost dialled without --allow-private-network")
+	}
+}
+
+// The guard and the shared webhook check accept and refuse the same
+// URLs (the review's differential probes).
+func TestSchemeDecisionsAgree(t *testing.T) {
+	g, _ := NewGuard(WithAllowPrivate(true))
+	for _, u := range []string{
+		"HTTPS://example.com/", "HtTp://localhost/", "http://127.0.0.1.evil.com/", "http://localhost.evil.com/", "http://[::1]/",
+		"http://127.1/", "http://0x7f.1/", "http://2130706433/", "http://127.0.0.1@evil.com/", "http://[::1%25lo]/",
+		"http://[fe80::1%25lo]/", "http://localhost./", "http://LOCALHOST/", "http://127.255.255.254/", "http://[::ffff:127.0.0.1]/",
+		"http://[::ffff:7f00:1]/", "http://[0:0:0:0:0:0:0:1]/", "http://[::127.0.0.1]/", "http://0177.0.0.1/", "http://127.0.0.01/",
+		"http://localhost\\@evil.com/", "http://evil.com#@localhost/", "http://evil.com?@localhost/", "http:localhost/", "http:/localhost/",
+		"http:///localhost/", "http://localhost%2eevil.com/", "http://[::1]:80@evil/", "http://foo.localhost/", "http://localhost.localdomain/",
+		"http://127.0.0.1:80:80/", "http://[::1]x/",
+	} {
+		_, gerr := g.CheckURL(u)
+		oerr := CheckOutboundURL(u, false)
+		if (gerr == nil) != (oerr == nil) {
+			t.Errorf("%q: guard err=%v, outbound err=%v", u, gerr, oerr)
+		}
+		// anything the loopback rule lets through is a loopback host
+		if oerr == nil && strings.HasPrefix(strings.ToLower(u), "http:") {
+			pu, _ := url.Parse(u)
+			if !IsLoopbackHost(pu.Hostname()) {
+				t.Errorf("%q accepted over http but %q is not loopback", u, pu.Hostname())
+			}
+		}
+	}
+}
+
+func TestCheckOutboundURLPorts(t *testing.T) {
+	for _, u := range []string{"http://localhost:0/", "https://example.com:0/", "https://example.com:65536/", "http://127.0.0.1:99999/", "https://example.com:-1/", "https://example.com:abc/"} {
+		if err := CheckOutboundURL(u, false); err == nil {
+			t.Errorf("%s accepted", u)
+		}
+	}
+	for _, u := range []string{"http://localhost:1/", "https://example.com:65535/", "http://[::1]:8080/"} {
+		if err := CheckOutboundURL(u, false); err != nil {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+}
+
+func TestWithHostCheckChains(t *testing.T) {
+	deny := func(name string) HostCheck { return &recordingCheck{refuse: name} }
+	ctx := WithHostCheck(WithHostCheck(context.Background(), deny("a.example")), deny("b.example"))
+	hc := hostCheckFrom(ctx)
+	if hc.CheckDial(ctx, "a.example", 443) == nil || hc.CheckDial(ctx, "b.example", 443) == nil {
+		t.Fatal("both checks must apply")
+	}
+	if err := hc.CheckDial(ctx, "c.example", 443); err != nil {
+		t.Fatalf("unlisted: %v", err)
 	}
 }

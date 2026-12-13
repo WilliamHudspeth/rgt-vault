@@ -133,7 +133,7 @@ func TestParityURLs(t *testing.T) {
 	seenDev := map[string]bool{}
 	for _, r := range v.URLs {
 		reg, reached := reachDial(t, Config{AllowPrivateNetwork: r.AllowPrivate, AllowInsecureHTTP: true}, v.FakeDNS)
-		_, _ = reg.Execute(context.Background(), "http_get_with_auth", []byte("tok"), map[string]any{"url": r.URL})
+		_, _ = reg.Execute(context.Background(), "http_get_with_auth", []byte("tok_parity_secret"), map[string]any{"url": r.URL})
 		got := verdict(reached.Load() > 0)
 		want := r.E2E
 		if dev, ok := urlDeviations[r.ID]; ok {

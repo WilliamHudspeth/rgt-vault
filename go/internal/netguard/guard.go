@@ -252,6 +252,21 @@ func (g *Guard) resolve(ctx context.Context, host string) ([]netip.Addr, error) 
 	if strings.ContainsRune(host, '%') {
 		return nil, blocked(ReasonHost, host, "zone identifiers are not allowed")
 	}
+	// RGT-509: "localhost" is let through http:// by NAME (IsLoopbackHost), so
+	// it must mean loopback here too: a resolver or hosts file that maps it to
+	// a public address would otherwise receive the credential in clear text.
+	// It is never looked up.
+	if strings.EqualFold(host, "localhost") {
+		out := make([]netip.Addr, 0, 2)
+		for _, lo := range []string{"127.0.0.1", "::1"} {
+			a := netip.MustParseAddr(lo)
+			if err := checkAddr(a, g.allowPrivate, host); err != nil {
+				return nil, err
+			}
+			out = append(out, a)
+		}
+		return out, nil
+	}
 	res, err := g.resolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		// The resolver error is dropped on purpose: it can quote the name
