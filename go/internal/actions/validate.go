@@ -42,6 +42,7 @@ var deniedHeaders = map[string]string{
 	"transfer-encoding":   "controls message framing",
 	"content-length":      "controls message framing",
 	"upgrade":             "is a hop-by-hop header",
+	"accept-encoding":     "is set by the action (identity): a compressed response cannot be scrubbed",
 	"expect":              "is not allowed",
 	"forwarded":           "could spoof the client address",
 	"x-forwarded-for":     "could spoof the client address",

@@ -157,6 +157,29 @@ func newDestStackEnv(t *testing.T, mode actions.DestinationMode, extra ...func(*
 
 type staticResolver struct{}
 
+// offLoopbackNames resolves a.test and b.test to a private address that is
+// not loopback and routes it to the loopback test servers (what a named host
+// looks like in production: --destinations=warn never relaxes loopback).
+func offLoopbackNames(c *actions.Config) {
+	c.Resolver = offLoopbackResolver{}
+	c.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if host, port, err := net.SplitHostPort(addr); err == nil && host == "10.0.0.7" {
+			addr = net.JoinHostPort("127.0.0.1", port)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+}
+
+type offLoopbackResolver struct{}
+
+func (offLoopbackResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	switch strings.ToLower(strings.TrimSuffix(host, ".")) {
+	case "a.test", "b.test":
+		return []net.IPAddr{{IP: net.ParseIP("10.0.0.7")}}, nil
+	}
+	return nil, errors.New("no such host")
+}
+
 func (staticResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
 	switch strings.ToLower(strings.TrimSuffix(host, ".")) {
 	case "a.test", "b.test":
@@ -305,7 +328,7 @@ func TestStackDestinationsHoneytoken(t *testing.T) {
 // Required tests 15/16 through the stack: warn mode relaxes NO_LIST only,
 // and the start-up lines say so.
 func TestStackDestinationsWarnMode(t *testing.T) {
-	d := newDestStackEnv(t, actions.DestinationsWarn)
+	d := newDestStackEnv(t, actions.DestinationsWarn, offLoopbackNames)
 	if code, m := d.use("coder", "misc", "OTHER", d.aURL("/ok")); code != 200 {
 		t.Fatalf("warn mode, no entry: %d %v", code, m)
 	}
