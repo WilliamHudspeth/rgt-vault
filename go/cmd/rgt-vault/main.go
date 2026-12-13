@@ -31,9 +31,16 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/mcp"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/quietterm"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/servecmd"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
+
+// RGT-554: quietterm's init() set TERM=dumb before bubbletea's init() could query the terminal for its
+// background colour (a 5 s wait on a terminal that never answers). Every import has initialised by the
+// time this init() runs, so TERM goes back to what the user had; the tui command asks for the
+// colour itself.
+func init() { quietterm.Restore() }
 
 // defaultHost is the server URL the client subcommands talk to (decision
 // D6: Python's port, 8765).

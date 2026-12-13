@@ -49,8 +49,11 @@ From v0.4.0 (RGT-535):
   `rgt-vault --db PATH provider keyring restore-previous`: it checks that the current secret does not open the
   vault and the previous one does, then writes the previous secret back. A second rotation is refused while
   an unconfirmed `:prev` entry exists.
-* **One lock per vault.** Everything that writes or removes a vault's keyring entries takes `keyring.lock`, which
-  sits next to `keychain.json` (an OS file lock, freed if the process dies; the file stays):
+* **One lock per vault.** Everything that writes or removes a vault's keyring entries takes the vault's keyring lock
+  (an OS file lock, freed if the process dies; the file stays). It is one file per vault id,
+  `~/.config/rgt-vault/keyring-locks/rgt_vault-master_key-<vault-id>.lock`, so a copy of the vault directory
+  (same vault id, same keyring entries) shares the lock of the original. With the registry disabled there is no
+  such directory and the lock is `keyring.lock` next to `keychain.json`, which a copy does not share:
   * a master rotation takes it before it changes anything (it waits at most 5 s and then fails with "being changed
     by another rgt-vault process") and holds it until the rotation has finished;
   * an ordinary open removes a leftover `:prev` only while it holds the lock (it waits at most 0.5 s; otherwise it
@@ -60,9 +63,15 @@ From v0.4.0 (RGT-535):
 
   So an open, a migrate or a restore that runs while another process rotates the same vault can never remove or
   overwrite the only secret that opens it. Keep the vault directory writable (the vault needs that anyway).
+  An open that lands in the middle of another process's rotation says so ("another rgt-vault process is changing
+  this vault's master secret right now: wait") instead of telling you to run `restore-previous`; that advice comes
+  back only when no process holds the lock.
 * **Own-entry marker.** A vault with its own entry records that in `keyring.own-entry` next to `keychain.json`. If
   its own keyring entry is deleted, it refuses to open and names that entry. It never quietly falls back to the shared
-  entry.
+  entry. A marker that names another vault (a copied directory) or is empty is replaced by the next successful open
+  of a vault that has its own entry, with a warning for the first case.
+* **`restore-previous` output.** When the current secret opens the vault it says "nothing to restore" and, only if a
+  previous secret is still in the keyring (an ordinary open could not take the lock), that it is still kept.
 * **Vault ids and copies.** Entry names use the lower-case vault id (Windows Credential Manager names are
   case-insensitive; vault ids are lower-case UUIDs). A vault directory copied with `cp -r` keeps its vault id, so
   the copy uses the **same** own entry as the original: rotating one locks the other out. Treat a copy as a

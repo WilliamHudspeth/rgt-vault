@@ -29,9 +29,7 @@ mask() {
 }
 
 # rv: run the product's CLI against the demo server.
-# (TERM=dumb: bubbletea, linked into the binary, asks the terminal for its background colour at start-up and
-# waits 5 s if the terminal never answers.)
-rv() { TERM=dumb command rgt-vault --host "$RGT_DEMO_HOST" "$@"; }
+rv() { command rgt-vault --host "$RGT_DEMO_HOST" "$@"; }
 # as WHO ARGS...: the same, with that identity's token file ($DEMO/WHO.token).
 as() { local who=$1; shift; RGT_VAULT_TOKEN_FILE="$DEMO/$who.token" rv "$@"; }
 as_operator() { as operator "$@"; }

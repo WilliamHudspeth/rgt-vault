@@ -22,6 +22,7 @@ type krState struct {
 	restored  int
 	locks     int
 	lockErr   error
+	keepPrev  bool // PreviousSecretKept reports the previous secret
 	// stuckShared: the vault still resolves to the shared entry after migrate.
 	stuckShared bool
 }
@@ -44,6 +45,9 @@ func (f *fakeKR) LockVault() (func(), error) {
 	}
 	f.st.locks++
 	return func() { f.st.locks-- }, nil
+}
+func (f *fakeKR) PreviousSecretKept() (string, bool) {
+	return "fake:prev", len(f.st.prev) > 0 && f.st.keepPrev
 }
 func (f *fakeKR) ShareLock(any)    {}
 func (f *fakeKR) Mode() string     { return f.st.mode }

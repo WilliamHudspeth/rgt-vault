@@ -98,13 +98,17 @@ type KeyringProvider struct {
 	release  func()
 }
 
-// KeyringLockFile is the per-vault lock, beside keychain.json, that
-// serialises everything that writes or removes a vault's keyring entries
+// KeyringLockFile is the per-vault lock that serialises everything that writes or removes a vault's keyring entries
 // across processes: a master rotation (from LockForRotation until it
 // returns), the removal of :prev on open, `provider keyring migrate` and
 // `restore-previous`. It is an flock/LockFileEx lock (secfile.Lock), freed
 // when the process dies; the file itself stays.
 const KeyringLockFile = "keyring.lock"
+
+// KeyringLocksDir, in the per-user config directory beside KeyringRegistryFile, holds the per-vault-id
+// locks that copies of one vault share (see lockPath); KeyringLockFile beside keychain.json is the
+// fallback when the registry is disabled.
+const KeyringLocksDir = "keyring-locks"
 
 // KeyringOwnMarkerFile, beside keychain.json, records that the vault uses
 // its own keyring entry, so a vault whose own entry was deleted fails with
@@ -144,11 +148,30 @@ func OwnAccount(user, vaultID string) string { return user + ":" + strings.ToLow
 // during a master rotation (the keyring's counterpart of <key>.prev).
 func PrevAccount(user, vaultID string) string { return OwnAccount(user, vaultID) + ":prev" }
 
+// lockPath is where the vault's keyring lock lives. The lock must be the same for every directory that
+// holds a copy of the vault (`cp -r`: same vault id, same keyring entries), so it is keyed by service,
+// user and vault id in the per-user config directory (the registry's directory), not by the vault
+// directory. Only with the registry disabled (RegistryPath "-"), or when that directory cannot be
+// created, does it fall back to KeyringLockFile beside keychain.json, which a copy does not share.
 func (p *KeyringProvider) lockPath() string {
 	if p.keychainPath == "" {
 		return ""
 	}
+	if p.vaultID != "" {
+		if rp := p.registryPath(); rp != "" {
+			dir := filepath.Join(filepath.Dir(rp), KeyringLocksDir)
+			if secfile.EnsureDir(dir) == nil {
+				return filepath.Join(dir, lockFileName(p.Service, p.User, p.vaultID))
+			}
+		}
+	}
 	return filepath.Join(filepath.Dir(p.keychainPath), KeyringLockFile)
+}
+
+var lockNameUnsafe = regexp.MustCompile(`[^A-Za-z0-9_-]`)
+
+func lockFileName(service, user, vaultID string) string {
+	return lockNameUnsafe.ReplaceAllString(service+"-"+user, "_") + "-" + strings.ToLower(vaultID) + ".lock"
 }
 
 func (p *KeyringProvider) markerPath() string {
@@ -207,13 +230,46 @@ func (p *KeyringProvider) ShareLock(other any) {
 	}
 }
 
-// recordOwn writes KeyringOwnMarkerFile (best effort).
+// markerVault returns what KeyringOwnMarkerFile holds: the vault id it names ("" when absent, empty or
+// unreadable) and whether the file exists.
+func (p *KeyringProvider) markerVault() (id string, exists bool) {
+	path := p.markerPath()
+	if path == "" {
+		return "", false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", !errors.Is(err, fs.ErrNotExist)
+	}
+	return strings.TrimSpace(string(b)), true
+}
+
+// markerForeignWarning is the warning for a marker that names another vault (a copied vault directory,
+// or a vault.db replaced by another one).
+func (p *KeyringProvider) markerForeignWarning(other string) string {
+	return fmt.Sprintf("WARNING: %s says that vault %s uses its own keyring entry, but this directory holds vault %s "+
+		"(was the directory copied from another vault, or its vault.db replaced?).", p.markerPath(), other, p.vaultID)
+}
+
+// recordOwn writes KeyringOwnMarkerFile (best effort). A marker that is empty (a crash left it half
+// written) or names ANOTHER vault would never protect this one, so it is replaced; the second case
+// also warns, because the directory was probably copied from that other vault.
 func (p *KeyringProvider) recordOwn() {
 	path := p.markerPath()
 	if path == "" {
 		return
 	}
-	if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) == p.vaultID {
+	data := []byte(p.vaultID + "\n")
+	if id, exists := p.markerVault(); exists {
+		if id == p.vaultID {
+			return
+		}
+		if id != "" {
+			p.warn(p.markerForeignWarning(id) + " Replacing the marker: this vault's own entry exists.")
+		}
+		if err := secfile.ReplaceSecret(path, data); err != nil {
+			p.warn(fmt.Sprintf("WARNING: could not repair the own-entry marker of vault %s (%s): %v", p.vaultID, path, err))
+		}
 		return
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -223,7 +279,7 @@ func (p *KeyringProvider) recordOwn() {
 		}
 		return
 	}
-	_, werr := f.WriteString(p.vaultID + "\n")
+	_, werr := f.Write(data)
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}
@@ -234,12 +290,8 @@ func (p *KeyringProvider) recordOwn() {
 
 // recordedOwn reports whether KeyringOwnMarkerFile names vaultID.
 func (p *KeyringProvider) recordedOwn(vaultID string) bool {
-	path := p.markerPath()
-	if path == "" {
-		return false
-	}
-	b, err := os.ReadFile(path)
-	return err == nil && strings.TrimSpace(string(b)) == vaultID
+	id, exists := p.markerVault()
+	return exists && id == vaultID
 }
 
 func (p *KeyringProvider) warn(msg string) {
@@ -304,6 +356,10 @@ func (p *KeyringProvider) BindVault(vaultID string) error {
 				"Refusing to fall back to the shared entry %q/%q, which does not hold this vault's secret. Restore the "+
 				"entry from a backup of the keyring (or the key file you sealed it to); %s records that the vault "+
 				"has its own entry", ErrMasterSecretUnavailable, vaultID, p.Service, own, p.Service, p.User, p.markerPath())
+		}
+		if other, _ := p.markerVault(); other != "" {
+			// A marker for another vault protects nothing here: say so, and use the shared entry.
+			p.warn(p.markerForeignWarning(other) + " This vault has no own entry, so it keeps using the shared one.")
 		}
 		p.mode = modeShared
 	default:
@@ -561,8 +617,44 @@ var confirmKeyringHook func()
 // RotateMasterSecret fail (tests only).
 var prevReadBackHook func() bool
 
+// lockHeldElsewhere reports whether another process holds the vault's keyring lock right now (a master
+// rotation, migrate or restore-previous is running). It never waits.
+func (p *KeyringProvider) lockHeldElsewhere() bool {
+	if p.hasLock() {
+		return false
+	}
+	path := p.lockPath()
+	if path == "" {
+		return false
+	}
+	unlock, err := secfile.TryLock(path, 0)
+	if err == nil {
+		unlock()
+		return false
+	}
+	return errors.Is(err, secfile.ErrLockTimeout)
+}
+
+// PreviousSecretKept reports whether the vault's previous-secret entry (the one an unconfirmed master
+// rotation leaves) exists, and its account. The provider must be bound.
+func (p *KeyringProvider) PreviousSecretKept() (account string, kept bool) {
+	if p.vaultID == "" {
+		return "", false
+	}
+	account = PrevAccount(p.User, p.vaultID)
+	_, err := keyringOwnGet(p.Service, account)
+	return account, err == nil
+}
+
 // RecoveryHint implements vault.MasterRecovery.
 func (p *KeyringProvider) RecoveryHint() string {
+	if p.lockHeldElsewhere() {
+		return fmt.Sprintf("another rgt-vault process is changing this vault's master secret right now (a master-key rotation, "+
+			"`provider keyring migrate` or `restore-previous` holds its keyring lock): wait for it to finish and open the vault "+
+			"again. Only if it keeps failing after that, the previous master secret is kept in the OS keyring (service %q, "+
+			"account %q); stop every process using this vault and run `rgt-vault --db <this vault's vault.db> provider "+
+			"keyring restore-previous`", p.Service, PrevAccount(p.User, p.vaultID))
+	}
 	return fmt.Sprintf("the previous master secret is kept in the OS keyring (service %q, account %q); to go back "+
 		"to it, stop every process using this vault and run `rgt-vault --db <this vault's vault.db> provider keyring "+
 		"restore-previous`", p.Service, PrevAccount(p.User, p.vaultID))
