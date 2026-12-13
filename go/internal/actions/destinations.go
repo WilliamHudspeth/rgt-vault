@@ -34,6 +34,9 @@ const (
 	ReasonNonASCIIHost        = "NON_ASCII_HOST" // load-time only: netguard refuses such URLs first
 	ReasonRedirectOffList     = "REDIRECT_OFF_LIST"
 	ReasonRedirectCrossOrigin = "REDIRECT_CROSS_ORIGIN"
+	// ReasonLoopbackNeedsEntry: warn mode relaxed a secret without an entry,
+	// then the name or the address it resolved to was loopback (RGT-509).
+	ReasonLoopbackNeedsEntry = "LOOPBACK_NEEDS_ENTRY"
 )
 
 // DestinationMode is the serve --destinations switch.
@@ -678,7 +681,7 @@ func (p *DestinationPolicy) authorize(ctx context.Context, action string, u *url
 				return ctx, execErr("Request not sent: the destination audit row could not be written.")
 			}
 			// the relaxation never reaches loopback, by address either
-			return netguard.WithHostCheck(ctx, noLoopback{}), nil
+			return netguard.WithHostCheck(ctx, noLoopback{p: p, use: use, action: action}), nil
 		}
 		return ctx, noListErr(use)
 	}

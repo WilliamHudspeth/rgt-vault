@@ -184,7 +184,7 @@ func TestSecretLengthLimits(t *testing.T) {
 	for _, tc := range []struct {
 		n  int
 		ok bool
-	}{{0, false}, {7, false}, {minScrubSecret - 1, false}, {minScrubSecret, true}, {maxScrubSecret, true}, {maxScrubSecret + 1, false}} {
+	}{{0, false}, {7, false}, {15, false}, {16, true}, {8192, true}, {8193, false}} {
 		_, err := r.Execute(context.Background(), "http_get_with_auth", bytes.Repeat([]byte("k"), tc.n), map[string]any{"url": srv.URL})
 		if (err == nil) != tc.ok {
 			t.Errorf("%d bytes: err=%v", tc.n, err)
@@ -374,6 +374,34 @@ func TestWarnModeNeverRelaxesLoopback(t *testing.T) {
 		}
 		if e.aConns.Load() != before {
 			t.Fatalf("%s: warn mode sent a request to loopback", u)
+		}
+	}
+	// The audit trail is honest: a name that resolves to loopback had its
+	// warn row (outcome=sent, written before the lookup) followed by a refusal
+	// row; a loopback literal has only the refusal.
+	e.mu.Lock()
+	rows := append([]DestinationRefusal(nil), e.audits...)
+	e.mu.Unlock()
+	var sent, refusedLoop, refusedNoList int
+	for _, a := range rows {
+		switch {
+		case a.Reason == ReasonLoopbackNeedsEntry && a.Outcome() == "refused":
+			refusedLoop++
+		case a.Reason == ReasonNoList && a.Outcome() == "sent":
+			sent++
+		case a.Reason == ReasonNoList && a.Outcome() == "refused":
+			refusedNoList++
+		}
+	}
+	// six loopback names are refused before anything (NO_LIST, refused); the
+	// two public names that resolve to loopback are relaxed first (sent) and
+	// withdrawn at the address check (LOOPBACK_NEEDS_ENTRY, refused).
+	if refusedNoList != 6 || sent != 2 || refusedLoop != 2 {
+		t.Fatalf("audit rows: refused NO_LIST=%d sent=%d refused LOOPBACK=%d\n%v", refusedNoList, sent, refusedLoop, rows)
+	}
+	for _, a := range rows {
+		if a.Reason == ReasonLoopbackNeedsEntry && !strings.HasSuffix(a.AuditDetails(), "reason=LOOPBACK_NEEDS_ENTRY mode=warn outcome=refused") {
+			t.Fatalf("refusal row: %s", a.AuditDetails())
 		}
 	}
 	// a named host that resolves off loopback is still relaxed (the temporary behaviour)

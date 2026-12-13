@@ -190,29 +190,46 @@ func (o ownCheck) CheckAddr(_ context.Context, _ string, ip netip.Addr, port int
 
 // noLoopback is installed when --destinations=warn relaxes a secret that has
 // no entry: that relaxation never reaches loopback, by name or by resolved
-// address ("localhost.", a public name with a loopback A record).
-type noLoopback struct{}
+// address ("localhost.", a public name with a loopback A record). The warn
+// row ("outcome=sent") was written before the name was resolved, so a refusal
+// here writes a second row, outcome=refused with its own reason, and its own
+// alert: the trail reads "relaxed, then withdrawn at the address check", not a
+// request that went out.
+type noLoopback struct {
+	p      *DestinationPolicy
+	use    SecretUse
+	action string
+}
 
 var errLoopbackNeedsEntry = &Error{kind: ErrDestinationRefused,
 	msg: "destination refused: a loopback destination needs an explicit destinations: entry (warn mode does not relax it)."}
 
-func (noLoopback) CheckDial(_ context.Context, host string, _ int) error {
+func (n noLoopback) refuse(ctx context.Context, host string, port int) error {
+	dest := scrubberFrom(ctx).label(net.JoinHostPort(strings.ToLower(strings.Trim(host, "[]")), strconv.Itoa(port)))
+	if n.p != nil {
+		_ = n.p.record(ctx, DestinationRefusal{Use: n.use, Action: n.action, Destination: dest,
+			Reason: ReasonLoopbackNeedsEntry, Mode: n.p.mode})
+	}
+	return errLoopbackNeedsEntry
+}
+
+func (n noLoopback) CheckDial(ctx context.Context, host string, port int) error {
 	if netguard.IsLoopbackHost(host) {
-		return errLoopbackNeedsEntry
+		return n.refuse(ctx, host, port)
 	}
 	return nil
 }
 
-func (noLoopback) CheckRedirect(_ context.Context, _, next *url.URL) error {
+func (n noLoopback) CheckRedirect(ctx context.Context, _, next *url.URL) error {
 	if netguard.IsLoopbackHost(next.Hostname()) {
-		return errLoopbackNeedsEntry
+		return n.refuse(ctx, next.Hostname(), portNum(next))
 	}
 	return nil
 }
 
-func (noLoopback) CheckAddr(_ context.Context, _ string, ip netip.Addr, _ int) error {
+func (n noLoopback) CheckAddr(ctx context.Context, host string, ip netip.Addr, port int) error {
 	if ip.Unmap().IsLoopback() {
-		return errLoopbackNeedsEntry
+		return n.refuse(ctx, host, port)
 	}
 	return nil
 }

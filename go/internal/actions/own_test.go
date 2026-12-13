@@ -57,6 +57,7 @@ func TestOwnAddressMatching(t *testing.T) {
 		// a bind to one LAN address
 		{"192.0.2.77:8765", "192.0.2.77", 8765, true, "192.0.2.77", true},
 		{"192.0.2.77:8765", "localhost", 8765, false, "127.0.0.1", false},
+		{"192.0.2.77:8765", "[::ffff:192.0.2.77]", 8765, false, "::ffff:192.0.2.77", true}, // the mapped form of the bound address
 		// a named bind matches that name
 		{"vault.internal:8765", "VAULT.internal.", 8765, true, "10.1.1.1", false},
 	} {
@@ -231,5 +232,29 @@ func TestOwnAddressResolved(t *testing.T) {
 	_, _ = run(t, registry(t, c), "http_get_with_auth", map[string]any{"url": "https://other.example:" + port + "/"})
 	if dialled.Load() == 0 {
 		t.Fatal("a destination that is not the own address was refused")
+	}
+}
+
+// The IPv4-mapped literal of the vault's own bind address is the same socket:
+// only the unmapping in isOwnIP stands between it and the vault.
+func TestOwnAddressMappedLiteralURL(t *testing.T) {
+	var dials atomic.Int64
+	_, port, hits, cfg := ownEnv(t)
+	cfg.OwnAddresses = []string{"192.0.2.77:" + port}
+	cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) { dials.Add(1); return nil, fmt.Errorf("stop") }
+	r := registry(t, cfg)
+	for _, u := range []string{"https://[::ffff:192.0.2.77]:" + port + "/", "https://[::ffff:c000:24d]:" + port + "/", "https://192.0.2.77:" + port + "/"} {
+		_, err := run(t, r, "http_get_with_auth", map[string]any{"url": u})
+		if err == nil || !strings.Contains(err.Error(), "own address") {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	if dials.Load() != 0 || hits.Load() != 0 {
+		t.Fatalf("dials=%d hits=%d", dials.Load(), hits.Load())
+	}
+	// another port is dialled
+	_, _ = run(t, r, "http_get_with_auth", map[string]any{"url": "https://[::ffff:192.0.2.77]:1/"})
+	if dials.Load() == 0 {
+		t.Fatal("a different port was refused")
 	}
 }

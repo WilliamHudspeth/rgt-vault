@@ -232,7 +232,10 @@ schemes, userinfo in the URL, and numeric or IDN host forms are always refused.
   loopback destination: a secret without an entry is refused for `localhost` (also
   `localhost.`), `127.0.0.0/8` and `::1` even in warn mode, and also when a name
   RESOLVES to a loopback address (a public name with a loopback A record): the
-  check runs again on the resolved address, before any connection.
+  check runs again on the resolved address, before any connection. A name that resolves to loopback
+  was relaxed before the lookup, so its trail is a `NO_LIST ... outcome=sent` row
+  followed by a `LOOPBACK_NEEDS_ENTRY ... outcome=refused` row (and an alert for each);
+  a loopback name or literal has only the refused row.
 - `localhost` (with or without a trailing dot) is never looked up in DNS: it means
   `127.0.0.1` and `::1`, so a hosts file or resolver that maps it elsewhere cannot
   receive a clear-text credential.
@@ -274,7 +277,7 @@ occurrence of the leased secret in the response with the fixed marker `[REDACTED
   tells the agent the original size or the offset of the reflected value (a
   `Content-Length`, which is dropped; a body that quotes its own length) can reveal
   it. Chunk boundaries of a streamed body cannot split a match: the
-  body is read whole (up to `MaxResponseBytes` plus a fixed 32 KiB) and scrubbed as one
+  body is read whole (up to `MaxResponseBytes` plus a fixed 64 KiB) and scrubbed as one
   buffer, then cut at the cap, so a secret that straddles the cap is replaced before
   the cut.
 - **No oracle:** nothing about the secret decides where the cut falls, whether the
@@ -303,7 +306,7 @@ occurrence of the leased secret in the response with the fixed marker `[REDACTED
 - **Limits:** this is a net for reflection, not a defence against a hostile
   destination. An upstream that encrypts, reverses, hex-encodes with separators
   (`73:6b:...`), inserts zero-width or non-breaking spaces, pads the secret with more
-  than 32 KiB of whitespace, or splits it across two headers, or sends it somewhere
+  than 64 KiB of whitespace, or splits it across two headers, or sends it somewhere
   else, is not caught; that is what the allow-list is for, so list only hosts you
   trust. The scrub is not constant time and does not try to be: its cost is a fixed
   number of linear passes over a bounded buffer, and the network latency dominates it.
