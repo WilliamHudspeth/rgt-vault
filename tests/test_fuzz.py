@@ -108,7 +108,14 @@ def test_import_vault_only_raises_validation(fuzz_vault, blob):
         pass  # expected, controlled failure
 
 
-@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+# too_slow: on loaded Windows runners input generation for this strategy has been seen to
+# take over a minute (hypothesis FailedHealthCheck), which says nothing about the code
+# under test. The test is about import_data raising ValueError, not generation speed.
+@settings(
+    max_examples=100,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow],
+)
 @given(
     payload=st.dictionaries(
         keys=st.sampled_from(["secrets", "audit_logs", "honeytokens", "vault_id", "junk"]),
