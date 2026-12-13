@@ -43,6 +43,7 @@ Welcome to the RGT Vault documentation. This hub points to the resources for und
   * [Asymmetric tokens](design/asymmetric-tokens.md)
   * [Honey capabilities](design/honey-capabilities.md)
   * [Intent verification and risk scoring](design/intent-verification-risk-scoring.md) (design only, not implemented)
+  * [Actions beyond bearer-token HTTP](design/actions-beyond-bearer.md) (proposal for Will's decision, not implemented)
   * [Go memory hygiene (research)](research/go-memory-hygiene.md)
 
 * **Project**
