@@ -7,7 +7,6 @@ package mcp_test
 import (
 	"context"
 	"io"
-	"log"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -74,7 +73,7 @@ func TestSDKClient_RefusalsCarryTheReason(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	s := rgtmcp.NewServer(srv.URL, agentOnly)
-	s.SetLogger(log.New(io.Discard, "", 0))
+	s.SetLogger(extTestLogger(io.Discard))
 	cs, ctx := sdkSession(t, s)
 
 	t.Run("policy denial", func(t *testing.T) {

@@ -200,8 +200,10 @@ var defaultSensitiveSubstrings = []string{
 
 // Inline value scrubbers for free-form strings, log messages, map keys, and error text.
 var (
-	// PEM private key blocks (single-line or multi-line).
-	rePEMPrivateKey = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*`)
+	// PEM private key blocks (single-line or multi-line, OpenPGP "PRIVATE KEY BLOCK"
+	// included). A BEGIN without its END (the block was cut before it reached the
+	// logger) is redacted to the end of the string.
+	rePEMPrivateKey = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*`)
 	// Authorization, Cookie, Set-Cookie, and X-Api-Key header lines (entire header value to EOL).
 	reAuthHeader = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization|cookie|set-cookie|x-api-key)\s*:\s*([^\r\n]+)`)
 	// Bearer and Basic auth schemes, including Unicode whitespace (NBSP U+00A0, etc.).
@@ -847,17 +849,75 @@ func safeTruncationPrefix(s string, limit int) string {
 			cut--
 		}
 	}
-	kept := s[:cut]
-	if i := strings.LastIndex(kept, "-----BEGIN "); i >= 0 {
-		tail := kept[i:]
-		if strings.Contains(tail, "PRIVATE KEY-----") && !strings.Contains(tail, "-----END ") {
-			kept = kept[:i]
-		}
-	}
-	return kept
+	return s[:dropUnfinishedPEM(s, cut)]
 }
 
+// slowTriggers are the substrings (lower case) without which none of the
+// keyword-driven inline scrubbers can match in an ASCII string: the key=value
+// pattern needs one of its key words, the header, scheme, prose, PEM, otpauth
+// and URL-userinfo patterns their keyword or "://", the known-token pattern its
+// prefix. They are deliberately short and common (a superset is safe; the full
+// scrub then decides).
+var slowTriggers = []string{"pass", "pwd", "pw", "auth", "bearer", "basic", "secret", "token", "cookie", "key",
+	"dek", "kek", "jwt", "session", "totp", "otp", "verification", "recovery", "pin", "x-api", "-----", "://",
+	"vlt_", "rgt_", "sk-", "gh", "github_pat_", "glpat-", "xox", "akia", "eyj", "%20"}
+
+// mayNeedInlineScrub reports whether the keyword-driven inline scrubbers could
+// change s. Non-ASCII strings always may (Unicode case folding, \p{Z} spaces).
+func mayNeedInlineScrub(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	lower := strings.ToLower(s)
+	for _, t := range slowTriggers {
+		if strings.Contains(lower, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasTokenRun reports whether s has a run of at least n characters from the
+// bare-token alphabet (plus '+', '/', '=' when wide): without one no bare
+// 43/44-character token can be in s.
+func hasTokenRun(s string, n int, wide bool) bool {
+	run := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+			(wide && (c == '+' || c == '/' || c == '='))
+		if ok {
+			run++
+			if run >= n {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
+
+// scrubInlineCredentials removes credentials from free text. The regexp passes
+// cost about a microsecond per byte, so a string that cannot match any of them
+// (mayNeedInlineScrub) only gets the bare-token pass.
 func scrubInlineCredentials(s string) string {
+	if !mayNeedInlineScrub(s) {
+		// Only the bare-token passes can still match, and only with a long run.
+		if hasTokenRun(s, 43, false) {
+			s = scrubAssignedBareTokens(s)
+		}
+		if hasTokenRun(s, 43, true) {
+			s = scrubBareVaultTokens(s)
+		}
+		return s
+	}
+	return scrubInlineCredentialsFull(s)
+}
+
+func scrubInlineCredentialsFull(s string) string {
 	s = rePEMPrivateKey.ReplaceAllString(s, RedactedPlaceholder)
 	s = reOTPAuthURI.ReplaceAllString(s, "${1}"+RedactedPlaceholder)
 	s = reURLUserInfo.ReplaceAllString(s, "${1}"+RedactedPlaceholder+"${3}")
@@ -995,6 +1055,7 @@ func scrubBareVaultTokens(s string) string {
 	if len(s) < 43 {
 		return s
 	}
+	s = scrubPaddedTokens(s)
 	idxs := reBareTokenCandidate.FindAllStringIndex(s, -1)
 	if len(idxs) == 0 {
 		return s
@@ -1117,12 +1178,12 @@ func shannonEntropyASCII(s string, freq *[128]int) float64 {
 // U+FEFF), soft hyphen, word joiner, annotation anchors, U+180E, tag characters
 // and private-use code points into visible escape sequences (RGT-415).
 func SanitizeText(s string) string {
+	// CR and LF first, on every path: a line break is what forges a log entry.
+	s = strings.ReplaceAll(s, "\r", `\r`)
+	s = strings.ReplaceAll(s, "\n", `\n`)
 	if isCleanASCII(s) {
 		return s
 	}
-
-	s = strings.ReplaceAll(s, "\r", `\r`)
-	s = strings.ReplaceAll(s, "\n", `\n`)
 
 	var b strings.Builder
 	b.Grow(len(s) + 8)
@@ -1222,4 +1283,23 @@ func isUnsafeUnicodeControl(r rune) bool {
 	default:
 		return false
 	}
+}
+
+// rePaddedToken is a 43-character base64url run followed by '=': the shape of
+// every token the vault issues (base64.URLEncoding of 32 bytes), wherever it
+// sits, whatever surrounds it ("tok.<token>", "<token>.json", "x<token>"). The
+// boundary rules of scrubBareVaultTokens, which keep file paths readable, would
+// let those through. A name or a path segment cannot contain '='.
+var rePaddedToken = regexp.MustCompile(`[A-Za-z0-9_-]{43}=+`)
+
+func scrubPaddedTokens(s string) string {
+	if !strings.Contains(s, "=") {
+		return s
+	}
+	return rePaddedToken.ReplaceAllStringFunc(s, func(m string) string {
+		if looksLikeBareVaultToken(m[:44]) {
+			return RedactedPlaceholder
+		}
+		return m
+	})
 }

@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -183,7 +182,7 @@ func startServer(t *testing.T, args []string, e map[string]string) (addr, tokenP
 	done := make(chan error, 1)
 	go func() {
 		done <- execute(ctx, args, Env{
-			Getenv: env(e), Stdout: out, Logger: log.New(logs, "", 0),
+			Getenv: env(e), Stdout: out, LogOutput: logs,
 			Ready: func(a string) { ready <- a },
 		})
 	}()
@@ -219,8 +218,8 @@ func execute(ctx context.Context, args []string, e Env) error {
 	if e.Stdout == nil {
 		e.Stdout = io.Discard
 	}
-	if e.Logger == nil {
-		e.Logger = log.New(io.Discard, "", 0)
+	if e.LogOutput == nil {
+		e.LogOutput = io.Discard
 	}
 	// The pre-H1 tests here drive the shared token files: they run in the
 	// (explicit) legacy mode. Store-mode tests pass --token-store.
@@ -271,7 +270,7 @@ func TestTokenNeverLoggedOrPrinted(t *testing.T) {
 		}
 	}
 	// Positive control: path and the short id ARE shown.
-	if !strings.Contains(logs.String(), tokenPath) || !strings.Contains(logs.String(), "Token ID: ") {
+	if !strings.Contains(logs.String(), quoted(tokenPath)) || !strings.Contains(logs.String(), "Token ID: ") {
 		t.Errorf("log lacks token path/id:\n%s", logs.String())
 	}
 	if !strings.Contains(out.String(), "id ") || !strings.Contains(out.String(), tokenPath) {
@@ -379,7 +378,7 @@ func TestServerPersistsAcrossRestarts(t *testing.T) {
 		}
 		go func() {
 			done <- execute(ctx, []string{"--port", "0", "--legacy-allow-privileged-routes"}, Env{
-				Getenv: env(e), Stdout: out, Logger: log.New(logs, "", 0), Ready: func(a string) { ready <- a },
+				Getenv: env(e), Stdout: out, LogOutput: logs, Ready: func(a string) { ready <- a },
 				NewProvider: func(string) (vault.MasterProvider, error) { return prov, nil },
 			})
 		}()

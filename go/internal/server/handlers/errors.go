@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -152,9 +152,14 @@ func WriteAppError(w http.ResponseWriter, r *http.Request, status int, typ, deta
 	id := NewIncidentID()
 	method, path := "", ""
 	if r != nil {
-		method, path = LogSafe(r.Method), LogSafe(r.URL.Path)
+		method, path = LogMethod(r.Method), LogPath(r.URL.Path)
 	}
-	log.Printf("WARNING incident=%s status=%d error=%s method=%s path=%s", id, status, typ, method, path)
+	logging.For("http").Warn("request refused",
+		slog.String(logging.FieldIncidentID, id),
+		slog.Int(logging.FieldHTTPStatus, status),
+		slog.String(logging.FieldErrorType, typ),
+		slog.String(logging.FieldHTTPMethod, method),
+		slog.String(logging.FieldHTTPPath, path))
 	WriteErrorWithID(w, id, status, typ, detail)
 	return id
 }
@@ -166,14 +171,21 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	id := NewIncidentID()
 	path := ""
 	if r != nil {
-		path = LogSafe(r.URL.Path)
+		path = LogPath(r.URL.Path)
 	}
 	ae, known := classify(err)
 	if !known {
-		log.Printf("ERROR incident=%s path=%s unexpected handler error: %s", id, path, LogSafe(err.Error()))
+		logging.For("http").Error("unexpected handler error",
+			slog.String(logging.FieldIncidentID, id),
+			slog.String(logging.FieldHTTPPath, path),
+			slog.String("error", LogSafe(err.Error())))
 		ae = newAppError(http.StatusInternalServerError, "InternalError", "internal server error")
 	} else {
-		log.Printf("WARNING incident=%s status=%d error=%s path=%s", id, ae.Code, ae.Type, path)
+		logging.For("http").Warn("request refused",
+			slog.String(logging.FieldIncidentID, id),
+			slog.Int(logging.FieldHTTPStatus, ae.Code),
+			slog.String(logging.FieldErrorType, ae.Type),
+			slog.String(logging.FieldHTTPPath, path))
 	}
 	WriteErrorWithID(w, id, ae.Code, ae.Type, ae.Message)
 }
@@ -181,15 +193,27 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 // maxLogField caps a request-derived value in a log line.
 const maxLogField = 256
 
+// LogPath prepares a request path for a log record: bounded (256 bytes, cut
+// before it is scrubbed), a bearer-token-looking segment removed, control
+// characters encoded.
+func LogPath(p string) string { return LogSafe(logging.SafePath(p)) }
+
+// LogMethod prepares a request method for a log record (a hostile client can
+// send a 16 KB one).
+func LogMethod(m string) string { return LogSafe(logging.Truncate(m, 32)) }
+
 // LogSafe encodes a request-derived string for a single log line: CR, LF
 // and TAB become \r, \n, \t (internal/audit.Sanitize), every other control
 // character (C0, DEL, C1) and invalid UTF-8 becomes \xNN, U+2028/2029, BiDi,
-// zero-width and private-use code points become \uXXXX, and the result is
-// capped at maxLogField bytes (marked with "..."). A client can therefore
-// never forge or split log entries.
+// zero-width and private-use code points become \uXXXX, credentials are
+// scrubbed by the log handler, and the result is capped at maxLogField bytes
+// (marked with "..."). A client can therefore never forge or split log entries.
 func LogSafe(s string) string {
 	s = strings.ReplaceAll(s, "\r", `\r`)
 	s = strings.ReplaceAll(s, "\n", `\n`)
+	// Bound the work first (an attacker-sized value must not cost CPU in the
+	// encoder or in the Redactor that sees the result), cutting at a delimiter.
+	s = logging.Truncate(s, maxLogField)
 	s = audit.Sanitize(s)
 	var b strings.Builder
 	for i := 0; i < len(s); {
@@ -209,13 +233,14 @@ func LogSafe(s string) string {
 			b.WriteString(s[i : i+size])
 		}
 		i += size
-		if b.Len() > maxLogField {
-			out := b.String()
-			for len(out) > maxLogField || !utf8.ValidString(out) {
-				out = out[:len(out)-1]
-			}
-			return out + "..."
-		}
 	}
-	return b.String()
+	out := b.String()
+	if len(out) > maxLogField {
+		out = out[:maxLogField]
+		for !utf8.ValidString(out) {
+			out = out[:len(out)-1]
+		}
+		return out + "..."
+	}
+	return out
 }

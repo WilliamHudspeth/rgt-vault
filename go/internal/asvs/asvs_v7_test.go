@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +32,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers/providerstest"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
@@ -596,9 +596,7 @@ func TestAuditChainTamperDetectionAndUnkeyedLimitation(t *testing.T) {
 func TestRealServerAuthAuthzSeparationInjectionAndErrorSanitization(t *testing.T) {
 	ctx := context.Background()
 	var logBuf bytes.Buffer
-	origOut := log.Writer()
-	log.SetOutput(&logBuf)
-	defer log.SetOutput(origOut)
+	logtest.Install(t, &logBuf)
 
 	const (
 		secretValue = "HTTP_VAULT_SECRET_PAYLOAD_NEVER_LOG_554433"
@@ -874,7 +872,7 @@ func TestRealServerAuthAuthzSeparationInjectionAndErrorSanitization(t *testing.T
 			t.Errorf("HTTP server log leaked %q:\n%s", forbidden, serverLogs)
 		}
 	}
-	if !strings.Contains(serverLogs, "error=ValidationError") {
+	if !strings.Contains(serverLogs, "error_type=ValidationError") {
 		t.Errorf("expected deserialization ValidationError warning in server logs:\n%s", serverLogs)
 	}
 
@@ -986,7 +984,7 @@ func TestDeployLogRotationAndJournaldConfigs(t *testing.T) {
 	if !reflect.DeepEqual(targets, []string{"/var/log/rgt-vault/*.log"}) {
 		t.Errorf("logrotate targets = %v, want [/var/log/rgt-vault/*.log]", targets)
 	}
-	for _, flagDir := range []string{"daily", "compress", "delaycompress", "copytruncate", "missingok", "notifempty"} {
+	for _, flagDir := range []string{"daily", "compress", "delaycompress", "missingok", "notifempty", "sharedscripts"} {
 		if vals, ok := directives[flagDir]; !ok || !reflect.DeepEqual(vals, []string{""}) {
 			t.Errorf("logrotate directive %q = %v (present=%v), want bare directive", flagDir, vals, ok)
 		}
@@ -1010,14 +1008,55 @@ func TestDeployLogRotationAndJournaldConfigs(t *testing.T) {
 		t.Fatalf("logrotate create fields = %v, want [<mode> rgtvault adm]", createFields)
 	}
 	createMode, err := strconv.ParseUint(createFields[0], 8, 32)
-	if err != nil || createMode != 0o640 || createMode&0o027 != 0 {
-		t.Errorf("logrotate create mode = %q (%04o, err=%v), want 0640 (no group-write or world bits)", createFields[0], createMode, err)
+	if err != nil || createMode != 0o600 {
+		t.Errorf("logrotate create mode = %q (%04o, err=%v), want 0600 (the mode the daemon gives its own file)", createFields[0], createMode, err)
 	}
 
-	// The directory is writable by rgtvault, so no root-run script may touch it
-	// (symlink planting) and nothing may signal the daemon (RGT-512).
-	if len(scripts["postrotate"]) != 0 || len(scripts["prerotate"]) != 0 || len(scripts["firstaction"]) != 0 || len(scripts["lastaction"]) != 0 {
-		t.Errorf("logrotate must define no root-run scripts: %v", scripts)
+	// Rotation is rename + create + SIGHUP -> FileWriter.Reopen (RGT-512): no
+	// copytruncate (it loses lines and keeps the open file).
+	if _, ok := directives["copytruncate"]; ok {
+		t.Error("logrotate must not use copytruncate: the daemon reopens its log on SIGHUP")
+	}
+	// The directory is writable by rgtvault, so nothing may chown/chmod or
+	// otherwise touch files there as root (symlink planting). The one postrotate
+	// script may only send SIGHUP to the daemon's own processes.
+	for _, k := range []string{"prerotate", "firstaction", "lastaction", "preremove"} {
+		if len(scripts[k]) != 0 {
+			t.Errorf("logrotate must define no %s script: %v", k, scripts[k])
+		}
+	}
+	post := strings.Join(scripts["postrotate"], "\n")
+	// logrotate runs postrotate as root: it may only signal the daemon through
+	// systemd (no pkill pattern that can silently match nothing), and must report
+	// a failed signal.
+	if !strings.Contains(post, "systemctl kill -s HUP --kill-whom=main") || !strings.Contains(post, "rgt-vault-go.service") || !strings.Contains(post, "rgt-vault-go-file.service") {
+		t.Errorf("logrotate postrotate = %q, want systemctl kill -s HUP --kill-whom=main for both Go units", post)
+	}
+	if !strings.Contains(post, "logger ") {
+		t.Errorf("logrotate postrotate must report a failed signal: %q", post)
+	}
+	for _, bad := range []string{"chown", "chmod", "rm ", "mv ", "cp ", "ln ", "sudo", "kill -9", "-KILL", "-TERM", "pkill", "|| true"} {
+		if strings.Contains(post, bad) {
+			t.Errorf("logrotate postrotate must only send SIGHUP and not hide failures, found %q in %q", bad, post)
+		}
+	}
+	if su := directives["su"]; len(su) != 1 {
+		t.Errorf("logrotate su = %v, want exactly one", su)
+	}
+
+	// 4. The Go units give the daemon its own user-owned log directory.
+	for _, name := range []string{"rgt-vault-go.service", "rgt-vault-go-file.service"} {
+		raw, err := os.ReadFile(filepath.Join(deployDir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		u := parseINI(string(raw))["Service"]
+		if !reflect.DeepEqual(u["LogsDirectory"], []string{"rgt-vault"}) || !reflect.DeepEqual(u["LogsDirectoryMode"], []string{"0750"}) {
+			t.Errorf("%s: LogsDirectory = %v, LogsDirectoryMode = %v, want [rgt-vault] / [0750]", name, u["LogsDirectory"], u["LogsDirectoryMode"])
+		}
+		if !reflect.DeepEqual(extractSystemdPaths(u["ReadWritePaths"]), []string{"/var/lib/rgt-vault"}) {
+			t.Errorf("%s: ReadWritePaths = %v, want exact [/var/lib/rgt-vault] (LogsDirectory= makes its directory writable itself)", name, u["ReadWritePaths"])
+		}
 	}
 }
 

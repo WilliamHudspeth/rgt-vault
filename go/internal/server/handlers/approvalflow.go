@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"sync"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
@@ -88,7 +89,7 @@ func (h *Handlers) auditEvent(r *http.Request, event string, secret sql.NullStri
 	}
 	// A client that hangs up must not cancel the record of a security event.
 	if err := h.Vault.Audit(context.WithoutCancel(r.Context()), event, secret, details, agent); err != nil {
-		log.Printf("ERROR: writing %s audit row: %s", event, LogSafe(err.Error()))
+		logging.For("audit").Error("writing audit row failed", slog.String(logging.FieldEvent, event), slog.String("error", LogSafe(err.Error())))
 	}
 }
 

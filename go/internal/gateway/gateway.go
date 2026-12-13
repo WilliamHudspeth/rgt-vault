@@ -18,7 +18,7 @@ package gateway
 import (
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httputil"
@@ -64,22 +64,20 @@ func (g *Gateway) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if err != nil {
 		// Never echo the presented token; log only the failure class and sanitize
 		// request-derived fields so CR/LF/control bytes cannot forge log lines.
-		log.Printf("gateway: admin auth failed for %s %s from %s: %s",
-			logging.SanitizeText(r.Method),
-			logging.SanitizeText(r.URL.Path),
-			logging.SanitizeText(r.RemoteAddr),
-			authFailure(err),
-		)
+		logging.For("gateway").Warn("admin auth failed",
+			slog.String(logging.FieldHTTPMethod, logging.SanitizeText(logging.Truncate(r.Method, 32))),
+			slog.String(logging.FieldHTTPPath, logging.SanitizeText(logging.SafePath(r.URL.Path))),
+			slog.String("remote_addr", logging.SanitizeText(logging.Truncate(r.RemoteAddr, 64))),
+			slog.String(logging.FieldReason, authFailure(err)))
 		w.Header().Set("WWW-Authenticate", `Bearer realm="rgt-vault-gateway"`)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "operator token required"})
 		return false
 	}
-	log.Printf("gateway: admin %s %s go=%q by token %s",
-		logging.SanitizeText(r.Method),
-		logging.SanitizeText(path.Clean(r.URL.Path)),
-		r.URL.Query().Get("go"),
-		logging.SanitizeText(id),
-	)
+	logging.For("gateway").Info("admin request",
+		slog.String(logging.FieldHTTPMethod, logging.SanitizeText(logging.Truncate(r.Method, 32))),
+		slog.String(logging.FieldHTTPPath, logging.SanitizeText(logging.SafePath(path.Clean(r.URL.Path)))),
+		slog.String("go", logging.SanitizeText(logging.Truncate(r.URL.Query().Get("go"), 64))),
+		slog.String(logging.FieldTokenID, logging.SanitizeText(id)))
 	return true
 }
 
@@ -130,9 +128,9 @@ func NewGateway(pythonURL, goURL string, goPercent int) (*Gateway, error) {
 		g.goFails.Add(1)
 		errMsg := "<nil>"
 		if err != nil {
-			errMsg = logging.SanitizeText(err.Error())
+			errMsg = logging.SanitizeText(logging.Truncate(err.Error(), 512))
 		}
-		log.Printf("gateway: Go backend failure: %s; falling back to Python backend", errMsg)
+		logging.For("gateway").Error("Go backend failure; falling back to Python backend", slog.String("error", errMsg))
 		g.pythonProxy.ServeHTTP(w, r)
 	}
 

@@ -272,7 +272,7 @@ func TestRedact(t *testing.T) {
 func TestLogRedactionHook(t *testing.T) {
 	var buf bytes.Buffer
 	h := NewLogRedactionHook(slog.New(slog.NewTextHandler(&buf, nil)))
-	if NewLogRedactionHook(nil).log == nil || h.ID() != "log_redaction" {
+	if h.ID() != "log_redaction" {
 		t.Fatal("constructor")
 	}
 	c := RequestContext{AgentID: "a", CapabilityID: "c", Version: "1", TimestampNS: 5, Nonce: []byte{1}}

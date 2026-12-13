@@ -194,6 +194,13 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 		Version: buildinfo.String(),
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {
 			rootCtx = cmd.Context()
+			// ArgsRunServe is a guess made before flags are parsed ("serve" as any
+			// argument, e.g. `mcp --agent serve`). Now the command is known: anything
+			// but serve gives back SIGHUP/SIGUSR1/SIGUSR2, which the early capture
+			// would otherwise swallow for the whole run.
+			if cmd.Name() != "serve" {
+				servecmd.StopEarlyCapture()
+			}
 		},
 		Run: func(cmd *cobra.Command, args []string) {
 			_ = cmd.Help()

@@ -104,6 +104,12 @@ static_check() {
     [ -n "$(value Service ReadWritePaths "$f")" ] ||
         fail "$f" "[Service] ReadWritePaths must list the vault state dir (ProtectSystem is read-only otherwise)"
 
+    # A log directory (RGT-512) is owned by the service user and must not be
+    # readable by others or writable by the group.
+    if [ -n "$(value Service LogsDirectory "$f")" ]; then
+        require_value "$f" Service LogsDirectoryMode '0?7[05]0'
+    fi
+
     local execs
     execs="$(values Service ExecStart "$f")"
     if [ -z "$execs" ]; then

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -78,7 +77,7 @@ func capServer(t *testing.T) (*Server, *recordingBackend, *bytes.Buffer) {
 	t.Cleanup(ts.Close)
 	s := NewServer(ts.URL, "agent-bearer-SECRET")
 	logs := &bytes.Buffer{}
-	s.SetLogger(log.New(logs, "", 0))
+	s.SetLogger(testLogger(logs))
 	return s, b, logs
 }
 
@@ -267,7 +266,7 @@ func TestExecuteCapability_ErrorMapping(t *testing.T) {
 					t.Fatalf("credential %q leaked (result %q, log %q)", secret, text, logs.String())
 				}
 			}
-			if !strings.Contains(logs.String(), "execute_capability backend error") {
+			if !strings.Contains(logs.String(), "backend error") || !strings.Contains(logs.String(), "tool=execute_capability") {
 				t.Errorf("backend error not logged: %q", logs.String())
 			}
 		})
@@ -282,7 +281,7 @@ func TestExecuteCapability_Unreachable_BadResponse(t *testing.T) {
 	}
 
 	dead := NewServer("http://127.0.0.1:1", "agent-bearer-SECRET")
-	dead.SetLogger(log.New(logs, "", 0))
+	dead.SetLogger(testLogger(logs))
 	for _, tool := range []string{"execute_capability", "list_capabilities"} {
 		text, isErr := dead.callTool(tool, map[string]any{"capability": "a", "capability_token": testCapToken})
 		if !isErr || text != "backend unreachable" {

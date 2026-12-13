@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,7 +37,7 @@ const (
 func TestMain(m *testing.M) {
 	if os.Getenv("RGT_MCP_E2E_CHILD") == "1" {
 		s := rgtmcp.NewServer(os.Getenv("RGT_MCP_E2E_BACKEND"), os.Getenv("RGT_MCP_E2E_TOKEN"))
-		s.SetLogger(log.New(os.Stderr, "", 0))
+		s.SetLogger(extTestLogger(os.Stderr))
 		if err := s.Serve(os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -256,11 +255,11 @@ func TestSDKClient_InProcessPipes(t *testing.T) {
 	var logBuf bytes.Buffer
 	var logMu sync.Mutex
 	s := rgtmcp.NewServer(backend.URL, testToken)
-	s.SetLogger(log.New(writerFunc(func(p []byte) (int, error) {
+	s.SetLogger(extTestLogger(writerFunc(func(p []byte) (int, error) {
 		logMu.Lock()
 		defer logMu.Unlock()
 		return logBuf.Write(p)
-	}), "", 0))
+	})))
 
 	clientToServerR, clientToServerW := io.Pipe()
 	serverToClientR, serverToClientW := io.Pipe()

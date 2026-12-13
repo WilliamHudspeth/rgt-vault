@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -574,7 +573,7 @@ func TestCallTool_BackendErrorsSanitizedAndUnreachable(t *testing.T) {
 	defer ts.Close()
 	s := newTestServer(ts)
 	var logBuf strings.Builder
-	s.SetLogger(log.New(&logBuf, "", 0))
+	s.SetLogger(testLogger(&logBuf))
 
 	args := map[string]any{"namespace": "ns", "name": "n", "action": "a"}
 	for _, tool := range []string{"list_secrets", "lease_secret", "revoke_secret", "execute_secret"} {
@@ -815,7 +814,7 @@ func TestBackendError_DetailIsSanitised(t *testing.T) {
 			}))
 			defer ts.Close()
 			s := newTestServer(ts)
-			s.SetLogger(log.New(io.Discard, "", 0))
+			s.SetLogger(testLogger(io.Discard))
 			text, isErr := s.callTool("execute_secret", map[string]any{"namespace": "ns", "name": "n", "action": "a"})
 			if !isErr || text != c.want {
 				t.Fatalf("got (%q, %v)\nwant %q", text, isErr, c.want)
@@ -850,7 +849,7 @@ func TestApprovalWaitDeadline(t *testing.T) {
 	}))
 	defer slow.Close()
 	s = newTestServer(slow)
-	s.SetLogger(log.New(io.Discard, "", 0))
+	s.SetLogger(testLogger(io.Discard))
 	args := map[string]any{"namespace": "ns", "name": "n", "action": "a"}
 	s.SetApprovalWait(50 * time.Millisecond)
 	if text, isErr := s.callTool("execute_secret", args); !isErr || text != "timed out waiting for the vault (the request may still be pending approval)" {

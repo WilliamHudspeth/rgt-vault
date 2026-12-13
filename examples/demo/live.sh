@@ -130,7 +130,10 @@ ok "serve.log carries a HONEY_CAPABILITY_TRIGGERED security event (agent intern-
 pause
 
 step "4:10  The operator revokes the bot. Its next call fails. No restart."
-INTERN_ID=$(as operator token list | awk '$2 == "intern-bot" { print $1; exit }')
+# Capture first, then read the copy: `producer | awk ... exit` under pipefail is a race (awk exits at the
+# first match, the producer may still be writing and dies of SIGPIPE: exit 141).
+TOKENS=$(as operator token list)
+INTERN_ID=$(awk '$2 == "intern-bot" { print $1; exit }' <<<"$TOKENS")
 [ -n "$INTERN_ID" ] || die "no intern-bot token id"
 cmd operator ok "revoke" token revoke "$INTERN_ID"
 cmd intern-bot fail "revoked token" use AWS_ROOT_PRODUCTION --namespace aws --action echo --purpose explore

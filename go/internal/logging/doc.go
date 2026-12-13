@@ -15,5 +15,8 @@
 //     separators, and BiDi override characters) so untrusted inputs cannot
 //     forge log lines or hijack operator terminals.
 //
-// Other packages (server, CLI, MCP) adopt this package in batches G9/G10.
+// Adoption (RGT-512): `rgt-vault serve` builds a logger from this package (text on
+// stderr, plus JSON lines in a FileWriter with --log-file), installs it as the
+// slog default, and the runtime packages log through For/AsLogf, so every line
+// passes the Redactor. SIGHUP reopens the file (FileWriter.Reopen).
 package logging

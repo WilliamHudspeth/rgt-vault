@@ -4,12 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
 	"sync"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
@@ -80,7 +80,7 @@ func newFreezeController(h hooks.Hook, v *vault.Vault, b *approval.Broker, n app
 	if n == nil {
 		n = approval.LogNotifier{}
 	}
-	return &FreezeController{hook: h, vault: v, broker: b, notifier: n, logf: log.Printf, interval: interval,
+	return &FreezeController{hook: h, vault: v, broker: b, notifier: n, logf: logging.AsLogf(nil), interval: interval,
 		stop: make(chan struct{}), done: make(chan struct{})}
 }
 

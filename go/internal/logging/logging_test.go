@@ -661,7 +661,7 @@ func TestFileWriterLifecyclePermissionsSymlinkAndReopen(t *testing.T) {
 		t.Fatal("expected error for blank file path")
 	}
 
-	base := t.TempDir()
+	base := safeTempDir(t)
 	logDir := filepath.Join(base, "sub")
 	logPath := filepath.Join(logDir, "vault.log")
 
@@ -873,7 +873,7 @@ func TestHelpersContextTokenHashIncidentIDAndHTTPMiddleware(t *testing.T) {
 }
 
 func TestConcurrentLoggingAndReopenUnderRace(t *testing.T) {
-	logPath := filepath.Join(t.TempDir(), "concurrent.log")
+	logPath := filepath.Join(safeTempDir(t), "concurrent.log")
 	logger, closer, err := NewWithCloser(WithFile(logPath), WithLevelString("debug"))
 	if err != nil {
 		t.Fatal(err)

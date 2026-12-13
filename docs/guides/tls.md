@@ -64,7 +64,7 @@ copy the key to e.g. `/etc/rgt-vault/tls/server.key`, `chown rgtvault:rgtvault`,
 The daemon reloads certificate, key and client-CA files **without dropping connections**: established connections keep
 running; new handshakes use the new certificate (`tls.Config.GetCertificate`).
 
-- `kill -HUP $(pidof rgt-vault)` or `systemctl reload rgt-vault-go` reloads immediately. With no `--tls-cert`, SIGHUP is ignored and logged.
+- `kill -HUP $(pidof rgt-vault)` or `systemctl reload rgt-vault-go` reloads immediately. The same SIGHUP also reopens the log file when `--log-file` is used ([Logging](logging.md)). With neither `--tls-cert` nor `--log-file`, SIGHUP is ignored and logged.
 - Independently the files are checked every `--tls-reload-interval` (modification time and size).
 - A certificate that is not yet valid (NotBefore in the future) is retried on every poll until its window opens, and reported once.
 - If the new material is invalid (key mismatch, expired, key permissions, unreadable) the **old certificate keeps being served** and the error is logged. A running certificate that expires is logged once as an `ERROR`.
