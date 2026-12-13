@@ -65,6 +65,9 @@ changelog:
 
 release:
   draft: true
+  # `auto` marks a release as a pre-release only when the tag has a suffix (v0.4.0-rc1).
+  # A plain v0.4.0 tag during the security preview must be marked pre-release by hand in
+  # the draft (or set this to `true`) before it is published.
   prerelease: auto
   footer: |
     Security preview: not yet recommended for production secret storage. What is and is not guaranteed:

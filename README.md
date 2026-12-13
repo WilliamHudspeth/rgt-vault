@@ -26,8 +26,8 @@ encrypted SQLite store, an HTTP server on loopback, a CLI, an MCP bridge and a t
 
 ## Quick start
 
-You need Go 1.26+ (the version in [`go/go.mod`](go/go.mod)), a bash or zsh shell, and port 8765 free on
-`127.0.0.1`. Build the binary:
+You need Go 1.26+ (the version in [`go/go.mod`](go/go.mod)), a bash shell (the one CI tests), and port 8765
+free on `127.0.0.1`. Build the binary:
 
 ```bash
 git clone https://github.com/WilliamHudspeth/rgt-vault.git
@@ -165,11 +165,11 @@ scope it can:
 | Call | What happens |
 |---|---|
 | `rgt-vault actions` | Lists the registered actions. |
-| `rgt-vault use SECRET --action echo` | Diagnostic: confirms the lease worked; never returns the secret. |
-| `use ... --action http_get_with_auth --param url=...` | The vault `GET`s the URL with the secret as a Bearer token and returns status, headers and body. |
-| `use ... --action http_post_with_auth` | The same with `POST` (`url`, `body`, `headers`). |
-| `use ... --action openai_chat` | `POST`s to an OpenAI-compatible `/v1/chat/completions` endpoint with the secret as the Bearer token. |
-| `set`, `list` | Store a secret; list names (never values). |
+| `rgt-vault use SECRET --namespace NS --action echo --purpose WHY` | Diagnostic: confirms the lease worked; never returns the secret. (`use` always needs `--purpose`, which is audited.) |
+| `use ... --action http_get_with_auth --purpose WHY --param url=...` | The vault `GET`s the URL with the secret as a Bearer token and returns status, headers and body. |
+| `use ... --action http_post_with_auth --purpose WHY --param url=... --param body=...` | The same with `POST` (`url`, `body`, `headers`). |
+| `use ... --action openai_chat --purpose WHY --params-json FILE` | `POST`s to an OpenAI-compatible `/v1/chat/completions` endpoint with the secret as the Bearer token. `messages` is not a string, so it goes in a JSON file (`--param` values are always strings). |
+| `set` (overwrites an existing secret), `revoke` (soft-delete), `list`, `fingerprint`, `simulate` | Any secret in a namespace the policy allows. Writes and deletes need no approval unless the server runs with `--require-approval-for` (below). |
 | `lease` scope (separate, opt-in) | `rgt-vault get` and the MCP tool `lease_secret` **return the plaintext**. Give it to a human or a trusted tool, not to an agent you want to keep away from the secret. |
 
 That is four built-in actions: three HTTP actions and the diagnostic `echo`. The HTTP actions require an
@@ -193,23 +193,28 @@ The honest version, in full, is [Trust boundary](docs/concepts/trust-boundary.md
 
 **What the vault enforces**
 
-- **The agent never receives the secret through `use`.** The server unseals it in a buffer it wipes, runs
-  the action and returns only the result. A token without the `lease` scope cannot read plaintext over HTTP
+- **The agent never receives the secret through `use`.** The server unseals it in the vault's own buffer,
+  which it wipes (copies made for the HTTP header are not wiped), runs the action and returns only the result. A token without the `lease` scope cannot read plaintext over HTTP
   or MCP.
 - **Where a secret may be sent is default-closed.** `destinations:` in the policy file binds each secret to
   the hosts it may go to. A host that is not listed, and a secret with no entry at all, are refused (HTTP
-  403 `DestinationRefusedError`) before any DNS lookup or connection; the dial and every redirect hop are
-  re-checked and a hop to another origin is refused. `serve --destinations=warn` is a temporary migration
-  mode that relaxes this for secrets with no entry. Details: [policies](docs/guides/policies.md).
+  403 `DestinationRefusedError`) before any DNS lookup or connection, and the dial is re-checked. The server
+  does not follow redirects. This holds only for a per-agent token without the `lease` or `operator` scope,
+  with `--legacy-shared-token` off and `--destinations=enforce` (the default); `serve --destinations=warn` is
+  a temporary migration mode that sends secrets with no entry anywhere. Details:
+  [policies](docs/guides/policies.md).
 - **Policy is default-deny** (agent, namespace, purpose, action); an explicit `deny` wins. The policy is
   read at start-up. The server's `ttl` rule key is ignored.
-- **Approval can be required**, per server (`serve --require-approval`) and with a TOTP second factor per
+- **Approval can be required**, per server (`serve --require-approval`, which gates unseals only; add
+  `--require-approval-for set,revoke,rotate` to gate writes and deletes) and with a TOTP second factor per
   secret (`set --require-2fa`). The approver must be a different token than the requester. If nobody
   answers, the request is denied when the timeout ends.
 - **A kill switch.** `serve --freeze-file PATH` (or `SIGUSR1`) makes every vault operation and agent call
   answer `503 VaultFrozen` on the next request, and pending approvals are denied; the operator can still read
   and verify the audit log. There is no HTTP or MCP endpoint that unfreezes, so an agent cannot lift it through
-  the vault. [How it works](docs/concepts/security-model.md#kill-switch-freeze).
+  the vault. Run agents as a different OS user: whoever can delete the freeze file lifts the freeze.
+  `SIGUSR1`/`SIGUSR2` are Unix-only and a restart clears them; use the file for a durable freeze.
+  [How it works](docs/concepts/security-model.md#kill-switch-freeze).
 - **Honeytokens and honey capabilities.** Decoy names nobody legitimate asks for; touching one is refused and
   raises a critical audit row and security event.
 
@@ -233,8 +238,10 @@ The honest version, in full, is [Trust boundary](docs/concepts/trust-boundary.md
   sent to a listed host can do whatever its scopes allow there, and a listed host that reflects headers can
   hand the secret back in the response. An allowed agent, purpose and host is allowed: the vault does not
   judge intent.
-- **The approval prompt shows who, which secret and why, not the destination** (tracked as RGT-543). The
-  destination list is what stops a bad URL, not the human.
+- **The approval prompt shows who, which secret and why, not the destination** (showing it is not yet
+  implemented). The destination list is what stops a bad URL, not the human.
+- **Rollback is not detected.** Restoring a matched old `vault.db` and `keychain.json` pair (a backup) is
+  not noticed: their key epochs agree. Only a stale `keychain.json` next to a current database fails closed.
 - **The `file` master-key provider is weaker than the TPM or the OS keyring at rest**: anyone who can read the
   key file and the vault can open it. Use it for CI, containers and demos, or deliver it as an encrypted
   systemd credential.
@@ -273,14 +280,16 @@ which has the dates, hosts and caveats):
 | Platform | `keyring` (OS keyring) | `file` (key file, `0600`) | `platform` (hardware or OS sealing) |
 |---|---|---|---|
 | **Linux desktop** | CI only (real gnome-keyring on ubuntu-24.04) | CI only | not applicable |
-| **Linux server** (systemd) | does not work: no Secret Service | **verified**, as a systemd encrypted credential (host key, and sealed to a TPM 2.0 on one host) | **TPM 2.0 verified** on one host (`deploy/verify-linux-service.sh`) |
+| **Linux server** (systemd) | does not work: no Secret Service | **verified** only as a systemd encrypted credential (host key, and sealed to a TPM 2.0 on one host); a plain `0600` key file is CI only | **TPM 2.0 verified** on one host (`deploy/verify-linux-service.sh`) |
 | **Windows desktop** | reported working (Credential Manager); CI only | CI only | **DPAPI verified** on a Windows 11 VM |
 | **Windows service** (SYSTEM task) | does not work: no logon session | CI only | **DPAPI verified**, survives a reboot ([guide](docs/guides/windows-service.md)) |
 | **macOS** | **unverified** (live Keychain tests hang on hosted runners, RGT-507) | CI only | **unverified** (`provider seal macos` has never run on a Mac) |
 
 "Verified" means someone ran the product by hand on that platform; "CI only" means the automated tests pass
 on that OS's GitHub runner; "unverified" means neither. The quickstart and the demo kit are run in CI on Linux
-only. If `init` says there is no OS keyring, set `RGT_VAULT_PROVIDER=file` as in the quick start.
+only. If `init` says there is no OS keyring, set `RGT_VAULT_PROVIDER=file` as in the quick start. The file provider
+refuses a key directory (or home directory) that other users can write to; `init` prints the `chmod 700 ...`
+to run (for your home directory: `chmod go-w "$HOME"`), then run it again.
 
 ## Documentation
 

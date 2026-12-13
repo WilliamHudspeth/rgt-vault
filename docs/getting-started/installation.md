@@ -7,9 +7,13 @@ Here are several ways to get the `rgt-vault` CLI.
 > **Release downloads:** see the v0.4.0 release notes for the current download links. Until that
 > release is published, build from source (below).
 
-Download the latest release tarball and its checksums:
+Download a release tarball and its checksums. The URLs are pinned to a tag (`VERSION`): `releases/latest`
+skips pre-releases, so it would not find v0.4.0, which is a pre-release. Use the tag of the release you want:
 
 ```bash
+# The release tag to install (see the Releases page)
+VERSION=v0.4.0
+
 # Determine your OS and architecture
 OS=$(uname -s)   # returns "Linux" or "Darwin" — matches artifact naming exactly
 case $(uname -m) in
@@ -19,8 +23,8 @@ case $(uname -m) in
 esac
 
 # Download tarball and checksums
-curl -L -o rgt-vault.tar.gz "https://github.com/WilliamHudspeth/rgt-vault/releases/latest/download/rgt-vault-go_${OS}_${ARCH}.tar.gz"
-curl -L -o checksums.txt "https://github.com/WilliamHudspeth/rgt-vault/releases/latest/download/checksums.txt"
+curl -L -o rgt-vault.tar.gz "https://github.com/WilliamHudspeth/rgt-vault/releases/download/${VERSION}/rgt-vault-go_${OS}_${ARCH}.tar.gz"
+curl -L -o checksums.txt "https://github.com/WilliamHudspeth/rgt-vault/releases/download/${VERSION}/checksums.txt"
 
 # Verify the SHA-256 hash (on macOS use `shasum -a 256`)
 sha256sum --check <(grep "rgt-vault-go_${OS}_${ARCH}.tar.gz" checksums.txt)
@@ -42,14 +46,6 @@ Release artifact names follow the pattern `rgt-vault-go_<OS>_<Arch>.tar.gz`, e.g
 - `rgt-vault-go_Windows_x86_64.zip`
 
 The checksum file is always named `checksums.txt`.
-
-## Homebrew (macOS/Linux)
-
-Coming with the signed release you can install via Homebrew (a tap will be announced):
-
-```bash
-brew install rgt-vault
-```
 
 ## From source
 

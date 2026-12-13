@@ -55,8 +55,8 @@ An agent allowed to *use* a secret chooses the URL of `http_get_with_auth`,
 secret to the hosts it may be sent to (`destinations:` in the policy file, see
 [policies](../guides/policies.md#destinations-where-a-secret-may-be-sent-go-server-v040)
 and [the design](../design/destinations.md)). A destination that is not listed
-is refused (403) before any DNS lookup or connection. The dial and every
-redirect hop are re-checked, and a hop to another origin is refused. A secret
+is refused (403) before any DNS lookup or connection, and the dial is
+re-checked. The server does not follow redirects. A secret
 with no entry is refused by default. Each refusal is audited
 (`DESTINATION_REFUSED`) and raised as a security event. netguard's https-only
 rule, address-range policy and resolve-once dialling (the DNS rebinding
@@ -120,7 +120,7 @@ What it does not cover:
 | Compromised agent reads a honeytoken | Blocked + critical audit event |
 | Compromised agent mass-reads secrets | Throttled by rate limiter + logged |
 | Attacker edits a ciphertext row | GCM auth fails on read |
-| Attacker tampers with an audit row | `verify_audit_chain()` returns False |
+| Attacker edits an audit row without rewriting the chain | `verify_audit_chain()` / `rgt-vault verify-audit` fails (`TAMPERED`). Not detected: an attacker who can write the database rewrites the chain (the hashes are unkeyed) or drops the newest rows, because the chain head is not anchored outside the database |
 | Attacker brute-forces capability tokens | Per-agent failed-verification cap (100/hr) locks the agent out; `CAPABILITY_DENIED` audit event (RGT-277) |
 | Attacker points a provider/client at a cloud-metadata URL | SSRF guard rejects link-local/metadata IPs (169.254.0.0/16, fe80::/10); non-loopback needs explicit opt-in (RGT-109 Python, RGT-197 Go) |
 | Attacker with root on the host | Game over (out of scope) |

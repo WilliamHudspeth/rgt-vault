@@ -39,7 +39,7 @@
 # Usage: scripts/quickstart-check.sh [--keep] [--dump DIR]
 #   RGT_VAULT_BIN=/path/to/rgt-vault   use this binary instead of building one
 #   QS_DOC=/path/to/quickstart.md      check another copy of the full quickstart
-#   QS_README=/path/to/README.md    check another copy of the README
+#   QS_README=/path/to/README.md       check another copy of the README
 #   --keep                             keep the temp directory (it is printed)
 #   --dump DIR                         write each block's raw output to DIR/quickstart-N.out
 set -euo pipefail
