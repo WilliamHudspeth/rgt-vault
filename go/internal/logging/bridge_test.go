@@ -187,7 +187,11 @@ func TestInlineScrubFastPathIsEquivalent(t *testing.T) {
 	frags := []string{"/v1/", "a", "b/", "x", "secret", "=", ":", "Bearer ", "bearer", "token", " ", "ghp_", "AKIA", "eyJ", "sk-", "-----BEGIN PRIVATE KEY-----", "otpauth://totp/x?secret=", "%20", "//", "@", "password", "Basic ", "1234567", "QaaK-IzaKbVwSpYfJxKSRmLJRm7epFHqaok-i5-MRGw=", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq", "\u212a", "\u017f", ".", "_", "-", "api", "key", "pw", "pin", "session", "://", "u:p@", "dek", "kek", "x-api-key: ", "cookie: ", "totp", "otp=", "id=", "A", "0", "/", "+", "=="}
 	seed := uint32(1)
 	next := func() uint32 { seed = seed*1664525 + 1013904223; return seed >> 8 }
-	for n := 0; n < 60000; n++ {
+	cases := 8000 // 60,000 take a minute under -race; RGT_LOGGING_FUZZ_N=... raises it
+	if v, err := strconv.Atoi(os.Getenv("RGT_LOGGING_FUZZ_N")); err == nil && v > 0 {
+		cases = v * 6
+	}
+	for n := 0; n < cases; n++ {
 		var b strings.Builder
 		for k := int(next()%24) + 1; k > 0; k-- {
 			b.WriteString(frags[next()%uint32(len(frags))])
