@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
 // RGT-552 follow-ups of the PR #75 review.
@@ -19,6 +21,7 @@ func providerIn(t *testing.T, registry string) (*KeyringProvider, string, *[]str
 	var w []string
 	p := NewKeyringProvider("", "")
 	p.RegistryPath = registry
+	p.LockTimeout, p.ConfirmLockTimeout = 100*time.Millisecond, 50*time.Millisecond
 	p.Warn = func(s string) { w = append(w, s) }
 	p.BindVaultPath(filepath.Join(dir, "keychain.json"))
 	if err := p.BindVault(testVaultID); err != nil {
@@ -66,7 +69,6 @@ func TestKeyringRotateRequiresTheLock(t *testing.T) {
 func TestKeyringLockIsSharedByCopiesOfAVault(t *testing.T) {
 	f := useFakeKeyring(t)
 	f.own[ownKey()] = enc(seq32())
-	t.Cleanup(SetKeyringLockTimeouts(100*time.Millisecond, 50*time.Millisecond))
 	reg := registryIn(t)
 	orig, _, _ := providerIn(t, reg)
 	cp, _, _ := providerIn(t, reg) // another directory, same vault id
@@ -87,8 +89,8 @@ func TestKeyringLockIsSharedByCopiesOfAVault(t *testing.T) {
 	}
 	u2()
 	// The lock is in the user config directory, not in the vault directory.
-	if !strings.HasPrefix(cp.lockPath(), filepath.Dir(reg)) || filepath.Base(filepath.Dir(cp.lockPath())) != KeyringLocksDir {
-		t.Fatalf("lock path %s is not under %s", cp.lockPath(), filepath.Dir(reg))
+	if lp := cp.perVaultLockPath(); !strings.HasPrefix(lp, filepath.Dir(reg)) || filepath.Base(filepath.Dir(lp)) != KeyringLocksDir {
+		t.Fatalf("lock path %s is not under %s", lp, filepath.Dir(reg))
 	}
 	// A different vault id has its own lock.
 	other := NewKeyringProvider("", "")
@@ -114,8 +116,8 @@ func TestKeyringLockFallsBackBesideKeychainWithoutRegistry(t *testing.T) {
 	f := useFakeKeyring(t)
 	f.own[ownKey()] = enc(seq32())
 	p, dir, _ := providerIn(t, "-")
-	if got, want := p.lockPath(), filepath.Join(dir, KeyringLockFile); got != want {
-		t.Fatalf("lock path %s, want %s", got, want)
+	if got, want := p.lockFiles(), []string{filepath.Join(dir, KeyringLockFile)}; len(got) != 1 || got[0] != want[0] {
+		t.Fatalf("lock files %v, want %v", got, want)
 	}
 }
 
@@ -231,4 +233,172 @@ func TestKeyringPreviousSecretKept(t *testing.T) {
 	if _, kept := unbound.PreviousSecretKept(); kept {
 		t.Fatal("an unbound provider has no :prev")
 	}
+}
+
+// B1: a build that locks only <vault dir>/keyring.lock (every build before the per-vault-id lock) must
+// still exclude this one, in both directions: the legacy lock is taken first, then the per-vault-id lock.
+func TestKeyringLockExcludesOlderBuildsAndTakesLocksInOrder(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(seq32())
+	reg := registryIn(t)
+	p, dir, w := providerIn(t, reg)
+	legacy := filepath.Join(dir, KeyringLockFile)
+	old, err := secfile.TryLock(legacy, time.Second) // an older build rotating this vault
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An ordinary open must not remove :prev while the older build holds its lock.
+	f.own[prevKey()] = enc(seq32())
+	if err := p.ConfirmMasterSecret(testVaultID, seq32()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.own[prevKey()]; !ok {
+		t.Fatal("an open removed :prev while an older build held <vault dir>/keyring.lock")
+	}
+	if len(*w) == 0 || !strings.Contains((*w)[len(*w)-1], "keeping the previous master secret") {
+		t.Fatalf("warnings %q", *w)
+	}
+	if _, err := p.LockVault(); !errors.Is(err, ErrKeyringBusy) {
+		t.Fatalf("LockVault under an older build's lock: %v", err)
+	}
+	if h := p.RecoveryHint(); !strings.HasPrefix(h, "another rgt-vault process") {
+		t.Fatalf("hint %q", h)
+	}
+	old()
+	// The other direction: while this build holds the pair, an older build cannot take its one lock.
+	unlock, err := p.LockVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, err := secfile.TryLock(legacy, 50*time.Millisecond); err == nil {
+		u()
+		t.Fatal("an older build took <vault dir>/keyring.lock while a rotation held the vault's lock")
+	}
+	unlock()
+	// Order and cleanup: when the second lock is held elsewhere, the first one is not left taken.
+	per, err := secfile.TryLock(p.perVaultLockPath(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.LockVault(); !errors.Is(err, ErrKeyringBusy) {
+		t.Fatalf("per-vault lock held: %v", err)
+	}
+	if u, err := secfile.TryLock(legacy, time.Second); err != nil {
+		t.Fatalf("a failed LockVault left the legacy lock taken: %v", err)
+	} else {
+		u()
+	}
+	per()
+}
+
+// B2: a config directory that fails the secret-file checks (group-writable) disables the per-vault-id
+// lock; that is said once, and the legacy lock still works.
+func TestKeyringLockDirRejectedWarnsOnce(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(seq32())
+	cfg := secureDir(t)
+	if err := os.Chmod(cfg, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if secfile.EnsureDir(filepath.Join(cfg, KeyringLocksDir)) == nil {
+		t.Skip("this platform accepts a group-writable directory")
+	}
+	p, dir, w := providerIn(t, filepath.Join(cfg, KeyringRegistryFile))
+	for i := 0; i < 3; i++ {
+		u, err := p.LockVault()
+		if err != nil {
+			t.Fatal(err)
+		}
+		u()
+	}
+	if len(*w) != 1 || !strings.Contains((*w)[0], "does not share the lock") || !strings.Contains((*w)[0], KeyringLocksDir) {
+		t.Fatalf("warnings %q", *w)
+	}
+	if files := p.lockFiles(); len(files) != 1 || files[0] != filepath.Join(dir, KeyringLockFile) {
+		t.Fatalf("lock files %v", files)
+	}
+}
+
+// B3: a group-writable vault directory does not stop the marker from being repaired, and the warning
+// about a foreign marker is not repeated on every open.
+func TestKeyringMarkerRepairedInGroupWritableVaultDir(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(seq32())
+	p, dir, w := providerIn(t, "-")
+	if err := os.Chmod(dir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, KeyringOwnMarkerFile)
+	if err := os.WriteFile(marker, []byte("some-other-vault\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ConfirmMasterSecret(testVaultID, seq32()); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(marker); strings.TrimSpace(string(b)) != testVaultID {
+		t.Fatalf("marker not repaired: %q (warnings %q)", b, *w)
+	}
+	if len(*w) != 1 {
+		t.Fatalf("warnings %q", *w)
+	}
+	q := NewKeyringProvider("", "")
+	q.RegistryPath = "-"
+	var w2 []string
+	q.Warn = func(s string) { w2 = append(w2, s) }
+	q.BindVaultPath(filepath.Join(dir, "keychain.json"))
+	if err := q.BindVault(testVaultID); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.ConfirmMasterSecret(testVaultID, seq32()); err != nil || len(w2) != 0 {
+		t.Fatalf("the next open warned again: %v %q", err, w2)
+	}
+	if left, _ := filepath.Glob(marker + ".tmp-*"); len(left) != 0 {
+		t.Fatalf("temp files left: %v", left)
+	}
+}
+
+// B4: asking for the recovery hint (it probes the lock) creates no lock file and no directory.
+func TestKeyringRecoveryHintProbeCreatesNothing(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(seq32())
+	reg := registryIn(t)
+	p, dir, _ := providerIn(t, reg)
+	_ = p.RecoveryHint()
+	if _, err := os.Lstat(filepath.Join(dir, KeyringLockFile)); err == nil {
+		t.Fatal("the probe created keyring.lock beside keychain.json")
+	}
+	if _, err := os.Lstat(filepath.Dir(reg)); err == nil {
+		t.Fatal("the probe created the config directory")
+	}
+}
+
+// The order is fixed (legacy lock, then per-vault-id lock): a process waiting for the legacy lock must
+// not already hold the per-vault-id one.
+func TestKeyringLockWaitsForTheLegacyLockBeforeTakingTheSecond(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(seq32())
+	p, dir, _ := providerIn(t, registryIn(t))
+	p.LockTimeout = 5 * time.Second
+	old, err := secfile.TryLock(filepath.Join(dir, KeyringLockFile), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type res struct {
+		unlock func()
+		err    error
+	}
+	done := make(chan res, 1)
+	go func() { u, err := p.LockVault(); done <- res{u, err} }()
+	time.Sleep(150 * time.Millisecond) // LockVault is now waiting on the legacy lock
+	probe, err := secfile.TryLock(p.perVaultLockPath(), 0)
+	if err != nil {
+		t.Fatalf("the per-vault-id lock is held while LockVault still waits for the legacy lock: %v", err)
+	}
+	probe()
+	old()
+	r := <-done
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	r.unlock()
 }

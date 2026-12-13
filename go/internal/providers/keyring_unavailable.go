@@ -69,7 +69,7 @@ func KeyringBackendName() string {
 // Probe checks that the keyring can be reached (a missing entry is fine: a
 // new vault creates it). An unreachable keyring wraps [ErrKeyringUnavailable].
 func (p *KeyringProvider) Probe() error {
-	_, err := keyringGet(p.Service, p.User)
+	_, err := p.kGet(p.Service, p.User)
 	if err == nil || errors.Is(err, errKeyNotFound) {
 		return nil
 	}

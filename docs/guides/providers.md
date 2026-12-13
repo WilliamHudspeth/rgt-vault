@@ -49,11 +49,14 @@ From v0.4.0 (RGT-535):
   `rgt-vault --db PATH provider keyring restore-previous`: it checks that the current secret does not open the
   vault and the previous one does, then writes the previous secret back. A second rotation is refused while
   an unconfirmed `:prev` entry exists.
-* **One lock per vault.** Everything that writes or removes a vault's keyring entries takes the vault's keyring lock
-  (an OS file lock, freed if the process dies; the file stays). It is one file per vault id,
-  `~/.config/rgt-vault/keyring-locks/rgt_vault-master_key-<vault-id>.lock`, so a copy of the vault directory
-  (same vault id, same keyring entries) shares the lock of the original. With the registry disabled there is no
-  such directory and the lock is `keyring.lock` next to `keychain.json`, which a copy does not share:
+* **One lock per vault.** Everything that writes or removes a vault's keyring entries takes the vault's keyring
+  lock (an OS file lock, freed if the process dies). It is two files, always taken in this order and released
+  together: first `keyring.lock` next to `keychain.json` (the lock earlier builds used, so an older build still
+  excludes this one), then
+  `~/.config/rgt-vault/keyring-locks/rgt_vault-master_key-<vault-id>.lock`, which a `cp -r` copy of the vault
+  directory (same vault id, same keyring entries) shares with the original. The second file is skipped, with one
+  warning, when the registry is disabled or `~/.config/rgt-vault` fails the secret-file checks (for example mode
+  0775); a copy then no longer shares the lock. Lock files are never removed; a stale one is harmless.
   * a master rotation takes it before it changes anything (it waits at most 5 s and then fails with "being changed
     by another rgt-vault process") and holds it until the rotation has finished;
   * an ordinary open removes a leftover `:prev` only while it holds the lock (it waits at most 0.5 s; otherwise it
@@ -69,7 +72,8 @@ From v0.4.0 (RGT-535):
 * **Own-entry marker.** A vault with its own entry records that in `keyring.own-entry` next to `keychain.json`. If
   its own keyring entry is deleted, it refuses to open and names that entry. It never quietly falls back to the shared
   entry. A marker that names another vault (a copied directory) or is empty is replaced by the next successful open
-  of a vault that has its own entry, with a warning for the first case.
+  of a vault that has its own entry, with a warning for the first case (the write needs no more than the vault
+  directory itself does).
 * **`restore-previous` output.** When the current secret opens the vault it says "nothing to restore" and, only if a
   previous secret is still in the keyring (an ordinary open could not take the lock), that it is still kept.
 * **Vault ids and copies.** Entry names use the lower-case vault id (Windows Credential Manager names are

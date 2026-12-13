@@ -25,7 +25,7 @@ type memKeyring struct {
 	shared, own map[string]string
 }
 
-func (m *memKeyring) backend() providers.KeyringBackend {
+func (m *memKeyring) backend() *providers.KeyringBackend {
 	get := func(mp map[string]string) func(string, string) (string, error) {
 		return func(svc, acct string) (string, error) {
 			m.mu.Lock()
@@ -45,7 +45,7 @@ func (m *memKeyring) backend() providers.KeyringBackend {
 			return nil
 		}
 	}
-	return providers.KeyringBackend{
+	return &providers.KeyringBackend{
 		Get: get(m.shared), Set: set(m.shared), OwnGet: get(m.own), OwnSet: set(m.own),
 		OwnDelete: func(svc, acct string) error {
 			m.mu.Lock()
@@ -135,6 +135,8 @@ func (r *realKR) warnings() []string {
 func (r *realKR) newProv() *providers.KeyringProvider {
 	p := providers.NewKeyringProvider("", "")
 	p.RegistryPath = r.registry
+	p.Backend = r.mem.backend()
+	p.LockTimeout, p.ConfirmLockTimeout = 150*time.Millisecond, 100*time.Millisecond
 	p.Warn = func(s string) { r.mu.Lock(); r.warns = append(r.warns, s); r.mu.Unlock() }
 	return p
 }
@@ -149,8 +151,6 @@ func newRealKR(t *testing.T, shared bool) *realKR {
 	}
 	r := &realKR{vaultEnv: e, mem: &memKeyring{shared: map[string]string{}, own: map[string]string{}},
 		registry: filepath.Join(e.dir, "config", providers.KeyringRegistryFile)}
-	t.Cleanup(providers.SetKeyringBackend(r.mem.backend()))
-	t.Cleanup(providers.SetKeyringLockTimeouts(150*time.Millisecond, 100*time.Millisecond))
 	if err := os.MkdirAll(filepath.Dir(e.db), 0o700); err != nil {
 		t.Fatal(err)
 	}

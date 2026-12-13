@@ -165,7 +165,7 @@ func (p *KeyringProvider) otherSharedVaults() ([]string, string, error) {
 				continue // that vault is gone
 			}
 		}
-		if _, err := keyringOwnGet(p.Service, OwnAccount(p.User, id)); err == nil {
+		if _, err := p.kOwnGet(p.Service, OwnAccount(p.User, id)); err == nil {
 			continue // it was migrated to its own entry
 		}
 		desc := id

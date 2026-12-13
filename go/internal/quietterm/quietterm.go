@@ -14,12 +14,24 @@
 //
 // Why this orders correctly: the Go spec initialises packages one at a time, each time taking the
 // first package, sorted by import path, whose imports are all initialised. This package imports only
-// "os", and its path sorts before "github.com/charmbracelet/..." ('W' < 'c'), so it runs as soon as
-// os is ready, before bubbletea, lipgloss or termenv. If the module path is ever renamed so that it no
-// longer sorts first, the pty test in cmd/rgt-vault (TestNonTUICommandsStartFastOnSilentTerminal)
-// fails; do not "fix" it by loosening the test.
+// "os", so it is ready as soon as os is, long before bubbletea (which needs lipgloss, termenv and
+// dozens of other packages first), and its path sorts early. The operative conditions are exactly
+// those two: it imports nothing but os, and no TUI library sorts before it among the packages that
+// are ready at that moment. (An earlier version of this comment said the module path has to sort
+// before "github.com/charmbracelet"; that is not required in practice: a renamed module path was
+// observed to work.) Do not add imports to this package.
 //
-// The TUI itself still wants the terminal's real background colour: use DetectBackground() before
+// The guard is TestQuietTermInitializesBeforeTheTUILibraries in cmd/rgt-vault: it builds the binary and
+// reads GODEBUG=inittrace=1, so it needs no terminal, no timing and runs on every platform. The pty test
+// TestNonTUICommandsStartFastOnSilentTerminal checks the user-visible result on Linux.
+//
+// Importing this package anywhere else leaves TERM=dumb for the WHOLE process (every child process
+// inherits it, and the TUI would run without colours) unless the importer calls Restore() from its own
+// init(), which runs after all of its imports. cmd/rgt-vault is the only importer.
+//
+// bubbletea v2 has no init() query; once the module moves to it this package can be deleted.
+//
+// The TUI itself still wants the terminal's real background colour: use tui.DetectBackground() before
 // starting the Bubble Tea program.
 package quietterm
 

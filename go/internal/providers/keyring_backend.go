@@ -2,11 +2,11 @@ package providers
 
 import "time"
 
-// KeyringBackend is the set of OS keyring operations a KeyringProvider uses. The real backend of each
-// OS is installed by default; SetKeyringBackend replaces it so that tests of other packages (the CLI
-// drives the real provider) can run against an in-memory keyring. Get and Set address the shared entry
-// the way Python keyring does; OwnGet, OwnSet and OwnDelete address the per-vault entries. A missing
-// entry is reported as ErrKeyringEntryNotFound.
+// KeyringBackend is the set of OS keyring operations a KeyringProvider uses. A provider whose Backend
+// field is nil uses the OS keyring; a non-nil Backend replaces it, per provider (the CLI tests drive the
+// real provider over an in-memory keyring this way, with no process-wide state). Get and Set address the
+// shared entry the way Python keyring does; OwnGet, OwnSet and OwnDelete address the per-vault entries.
+// A missing entry is reported as ErrKeyringEntryNotFound. A nil function keeps the OS implementation.
 type KeyringBackend struct {
 	Get       func(service, user string) (string, error)
 	Set       func(service, user, value string) error
@@ -18,33 +18,53 @@ type KeyringBackend struct {
 // ErrKeyringEntryNotFound is what a KeyringBackend returns for "no such entry".
 var ErrKeyringEntryNotFound = errKeyNotFound
 
-// SetKeyringBackend installs b (a nil function keeps the current one) and returns the function that
-// puts the previous backend back. It is for tests; the process default is the OS keyring.
-func SetKeyringBackend(b KeyringBackend) (restore func()) {
-	g, s, og, os_, od := keyringGet, keyringSet, keyringOwnGet, keyringOwnSet, keyringOwnDelete
-	if b.Get != nil {
-		keyringGet = b.Get
+func (p *KeyringProvider) kGet(service, user string) (string, error) {
+	if p.Backend != nil && p.Backend.Get != nil {
+		return p.Backend.Get(service, user)
 	}
-	if b.Set != nil {
-		keyringSet = b.Set
-	}
-	if b.OwnGet != nil {
-		keyringOwnGet = b.OwnGet
-	}
-	if b.OwnSet != nil {
-		keyringOwnSet = b.OwnSet
-	}
-	if b.OwnDelete != nil {
-		keyringOwnDelete = b.OwnDelete
-	}
-	return func() { keyringGet, keyringSet, keyringOwnGet, keyringOwnSet, keyringOwnDelete = g, s, og, os_, od }
+	return keyringGet(service, user)
 }
 
-// SetKeyringLockTimeouts shortens the waits for the vault's keyring lock (rotate: a rotation, migrate or
-// restore; confirm: an ordinary open) and returns the function that puts the previous ones back. It is
-// for tests.
-func SetKeyringLockTimeouts(rotate, confirm time.Duration) (restore func()) {
-	a, b := keyringLockTimeout, keyringConfirmLockTimeout
-	keyringLockTimeout, keyringConfirmLockTimeout = rotate, confirm
-	return func() { keyringLockTimeout, keyringConfirmLockTimeout = a, b }
+func (p *KeyringProvider) kSet(service, user, v string) error {
+	if p.Backend != nil && p.Backend.Set != nil {
+		return p.Backend.Set(service, user, v)
+	}
+	return keyringSet(service, user, v)
+}
+
+func (p *KeyringProvider) kOwnGet(service, account string) (string, error) {
+	if p.Backend != nil && p.Backend.OwnGet != nil {
+		return p.Backend.OwnGet(service, account)
+	}
+	return keyringOwnGet(service, account)
+}
+
+func (p *KeyringProvider) kOwnSet(service, account, v string) error {
+	if p.Backend != nil && p.Backend.OwnSet != nil {
+		return p.Backend.OwnSet(service, account, v)
+	}
+	return keyringOwnSet(service, account, v)
+}
+
+func (p *KeyringProvider) kOwnDelete(service, account string) error {
+	if p.Backend != nil && p.Backend.OwnDelete != nil {
+		return p.Backend.OwnDelete(service, account)
+	}
+	return keyringOwnDelete(service, account)
+}
+
+// lockTimeout is how long a rotation, migrate or restore waits for the vault's keyring lock.
+func (p *KeyringProvider) lockTimeout() time.Duration {
+	if p.LockTimeout > 0 {
+		return p.LockTimeout
+	}
+	return keyringLockTimeout
+}
+
+// confirmLockTimeout is how long an ordinary open waits for it before it keeps :prev.
+func (p *KeyringProvider) confirmLockTimeout() time.Duration {
+	if p.ConfirmLockTimeout > 0 {
+		return p.ConfirmLockTimeout
+	}
+	return keyringConfirmLockTimeout
 }

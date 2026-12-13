@@ -131,7 +131,7 @@ func (r *rotator) resume(t *testing.T) int {
 // (it cannot take the vault's lock), the rotator then dies after switching
 // the entry, and restore-previous brings the vault back.
 func TestKeyringRaceOpenDuringRotationKeepsPrev(t *testing.T) {
-	t.Cleanup(providers.SetKeyringLockTimeouts(300*time.Millisecond, 100*time.Millisecond))
+	providers.SetKeyringLockTimeouts(t, 300*time.Millisecond, 100*time.Millisecond)
 	e := newKREnv(t)
 	d, id := e.newVault("v", "value")
 	r := startRotator(t, e.root, "die-after-active")
@@ -168,7 +168,7 @@ func TestKeyringRaceOpenDuringRotationKeepsPrev(t *testing.T) {
 // the lock) and changes nothing; the rotation then completes and the vault
 // opens with the new secret.
 func TestKeyringRaceRestoreDuringRotationFailsFast(t *testing.T) {
-	t.Cleanup(providers.SetKeyringLockTimeouts(300*time.Millisecond, 100*time.Millisecond))
+	providers.SetKeyringLockTimeouts(t, 300*time.Millisecond, 100*time.Millisecond)
 	e := newKREnv(t)
 	d, id := e.newVault("v", "value")
 	r := startRotator(t, e.root, "pause-after-active")
@@ -200,7 +200,7 @@ func TestKeyringRaceRestoreDuringRotationFailsFast(t *testing.T) {
 // rotation has finished, the current secret opens the vault, nothing is
 // restored.
 func TestKeyringRaceRestoreRechecksUnderLock(t *testing.T) {
-	t.Cleanup(providers.SetKeyringLockTimeouts(20*time.Second, 100*time.Millisecond))
+	providers.SetKeyringLockTimeouts(t, 20*time.Second, 100*time.Millisecond)
 	e := newKREnv(t)
 	d, id := e.newVault("v", "value")
 	r := startRotator(t, e.root, "pause-after-active")
@@ -239,7 +239,7 @@ func TestKeyringRaceRestoreRechecksUnderLock(t *testing.T) {
 // same vault fails fast and copies nothing; after the rotation, migrate
 // copies the new shared secret and the vault opens with its own entry.
 func TestKeyringRaceMigrateDuringSharedRotation(t *testing.T) {
-	t.Cleanup(providers.SetKeyringLockTimeouts(300*time.Millisecond, 100*time.Millisecond))
+	providers.SetKeyringLockTimeouts(t, 300*time.Millisecond, 100*time.Millisecond)
 	e := newKREnv(t)
 	d, id := e.newLegacyVault("v", "value")
 	r := startRotator(t, e.root, "pause-after-prev")
