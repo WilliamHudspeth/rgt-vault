@@ -344,7 +344,9 @@ func capabilityVerifier(o StackOptions) (captoken.TokenVerifier, string, error) 
 	}
 	// Capability tokens are single-use by default: the guard remembers each
 	// token id until the token expires (batch H2, RGT-338).
-	return captoken.NewReplayGuard(inner), desc, nil
+	// RGT-510: one agent cannot fill the cache (per-agent quota), and the
+	// operator is told when an agent hits its quota or the cache passes 75 %.
+	return captoken.NewReplayGuard(inner, captoken.WithReplayObserver(replayAlerter(o.Notifier))), desc, nil
 }
 
 // OpenStack opens the vault described by o, with the built-in actions and

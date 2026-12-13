@@ -31,6 +31,13 @@ type pendingRequest struct {
 	// Empty for a plain lease, set, rotate and revoke.
 	UseAction   string `json:"use_action,omitempty"`
 	Destination string `json:"destination,omitempty"`
+	// RequesterTokenID and RequesterAgent (RGT-510): the authenticated
+	// identity that made the request (the agent name above is what the
+	// request states; in legacy shared-token mode it is self-asserted).
+	// ExpiresIn is the seconds left before the request is auto-denied.
+	RequesterTokenID string   `json:"requester_token_id,omitempty"`
+	RequesterAgent   string   `json:"requester_agent,omitempty"`
+	ExpiresIn        *float64 `json:"expires_in,omitempty"`
 	// Decoy: the secret named is a honeytoken. Shown to the operator only;
 	// the agent that asked sees nothing different (RGT-548).
 	Decoy bool `json:"decoy,omitempty"`
@@ -151,9 +158,14 @@ func (c *cli) onlyPending(verb string, stderr io.Writer) (pendingRequest, error)
 	if r.Require2FA {
 		twoFA = "yes (you will be asked for the code)"
 	}
-	fmt.Fprintf(stderr, "Request %s\n  agent:        %s\n  secret:       %s/%s\n  action:       %s\n",
-		safeText(r.ID, maxIDCol), safeText(r.Agent, maxNameCol), safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol),
-		safeText(r.Action, maxNameCol))
+	fmt.Fprintf(stderr, "Request %s\n  agent:        %s\n", safeText(r.ID, maxIDCol), safeText(r.Agent, maxNameCol))
+	// RGT-510: who really made it (token id and identity from the server's
+	// authentication, not the name the request states).
+	if r.RequesterTokenID != "" {
+		fmt.Fprintf(stderr, "  requested by: token %s (agent %s)\n", safeText(r.RequesterTokenID, maxNameCol), safeText(r.RequesterAgent, maxNameCol))
+	}
+	fmt.Fprintf(stderr, "  secret:       %s/%s\n  action:       %s\n",
+		safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol), safeText(r.Action, maxNameCol))
 	// RGT-543: where the secret will be sent, as the server validated it.
 	if r.UseAction != "" {
 		fmt.Fprintf(stderr, "  runs:         %s\n", safeText(r.UseAction, maxNameCol))
@@ -169,6 +181,9 @@ func (c *cli) onlyPending(verb string, stderr io.Writer) (pendingRequest, error)
 	}
 	fmt.Fprintf(stderr, "  purpose:      %s\n  2FA:          %s\n  waiting:      %s\n",
 		safeText(r.Purpose, maxDescCol), twoFA, waiting)
+	if r.ExpiresIn != nil {
+		fmt.Fprintf(stderr, "  expires in:   %s (then it is denied)\n", (time.Duration(*r.ExpiresIn) * time.Second).String())
+	}
 	if r.DecoyUnknown {
 		fmt.Fprintln(stderr, "  DECOY?:       the server could not check whether this name is a honeytoken; treat it with suspicion")
 	}

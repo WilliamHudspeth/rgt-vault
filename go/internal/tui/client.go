@@ -302,6 +302,12 @@ type PendingRequest struct {
 	// for a request made through an action; empty otherwise.
 	UseAction   string `json:"use_action,omitempty"`
 	Destination string `json:"destination,omitempty"`
+	// RequesterTokenID and RequesterAgent (RGT-510): the authenticated
+	// identity that made the request; ExpiresIn the seconds left before it is
+	// auto-denied.
+	RequesterTokenID string   `json:"requester_token_id,omitempty"`
+	RequesterAgent   string   `json:"requester_agent,omitempty"`
+	ExpiresIn        *float64 `json:"expires_in,omitempty"`
 	// Decoy: the secret is a honeytoken (shown to the operator only).
 	Decoy bool `json:"decoy,omitempty"`
 	// DecoyUnknown: the server could not check (shown as DECOY?).

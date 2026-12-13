@@ -253,11 +253,16 @@ schemes, userinfo in the URL, and numeric or IDN host forms are always refused.
   `NewBuiltinRegistry`.
 - `Config.MaxResponseBytes` is limited to 64 MiB (`MaxResponseBytesLimit`): the
   response is held and scrubbed in memory.
-- **Webhook URLs: a validator exists, wiring is not done yet.**
-  `netguard.CheckOutboundURL(url, allowInsecure)` is the check (https, or http to
-  loopback, no userinfo, valid port). Nothing calls it yet: `hooks.NewWebhookHook`
-  and `hooks.NewEventWebhook` still accept http to any host. The wiring is tracked
-  in RGT-509, which stays open.
+- **Webhook URLs follow the same rule.** `netguard.CheckOutboundURL(url,
+  allowInsecure)` (https, or http to loopback, no userinfo, the guard's host and
+  port rules) is applied by `hooks.NewWebhookHook` (`hook: webhook` config,
+  `webhook.url`), `hooks.NewEventWebhook` (`serve --security-webhook-url`,
+  `RGT_VAULT_SECURITY_WEBHOOK_URL`, the CLI's token and enrolment alerts) and the
+  config validation in `hooks/config.go`, so a bad URL stops the server at start-up
+  with an error naming the setting. The override for plain `http://` to another host
+  is explicit: `--security-webhook-allow-insecure-http`
+  (`RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP=1` for the CLI),
+  `webhook.allow_insecure_http: true`. It is independent of `allow_remote`.
 
 ### Responses are scrubbed of the secret (RGT-542)
 

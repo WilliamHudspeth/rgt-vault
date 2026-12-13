@@ -385,6 +385,25 @@ func TestCLISecurityWebhookFailuresAreWarningsOnly(t *testing.T) {
 	if code != 0 || !strings.Contains(stderr, envSecurityWebhook) {
 		t.Fatalf("invalid URL: %d %q", code, stderr)
 	}
+	// RGT-509: plain http to a non-loopback host is refused: warning naming the
+	// variable and the override, nothing sent, no failure, URL never printed.
+	t.Setenv(envSecurityWebhook, "http://hooks.example.com/services/tok_SECRETPATH")
+	code, _, stderr = runCLI(t, "", append(dbArgs, "token", "mint", "--agent", "a2")...)
+	if code != 0 || !strings.Contains(stderr, envSecurityWebhook) || !strings.Contains(stderr, envSecurityWebhookInsecure) ||
+		strings.Contains(stderr, "SECRETPATH") {
+		t.Fatalf("plain http to a remote host: %d %q", code, stderr)
+	}
+	// The explicit override reaches delivery (which then fails on the name:
+	// the scheme refusal is gone).
+	t.Setenv(envSecurityWebhook, "http://hooks.invalid/services/tok_SECRETPATH") // NXDOMAIN: fails fast
+	t.Setenv(envSecurityWebhookInsecure, "1")
+	t.Setenv(envSecurityWebhookAllow, "1")
+	code, _, stderr = runCLI(t, "", append(dbArgs, "token", "mint", "--agent", "a3")...)
+	if code != 0 || strings.Contains(stderr, "refusing scheme") || strings.Contains(stderr, "SECRETPATH") {
+		t.Fatalf("override: %d %q", code, stderr)
+	}
+	t.Setenv(envSecurityWebhookInsecure, "")
+	t.Setenv(envSecurityWebhookAllow, "")
 	// A dead endpoint: warning, no failure, and the URL (it may hold a key) is not printed.
 	t.Setenv(envSecurityWebhook, "http://127.0.0.1:1/hook?key=SECRETKEY")
 	code, _, stderr = runCLI(t, "", append(dbArgs, "token", "mint", "--agent", "b")...)

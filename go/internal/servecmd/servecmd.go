@@ -102,6 +102,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/netguard"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
@@ -312,6 +313,10 @@ type Flags struct {
 	// the audit row and the log line every event always gets.
 	SecurityWebhookURL         string
 	SecurityWebhookAllowRemote bool
+	// SecurityWebhookAllowInsecureHTTP permits a plain http:// security
+	// webhook URL to a non-loopback host (RGT-509). Default: https, or http
+	// to loopback only.
+	SecurityWebhookAllowInsecureHTTP bool
 }
 
 // config is the resolved server configuration.
@@ -351,6 +356,8 @@ type config struct {
 	gatedOps           []approval.GatedOp
 	securityWebhook    string
 	securityWebhookRem bool
+	// securityWebhookInsecure: plain http:// to a non-loopback host (RGT-509).
+	securityWebhookInsecure bool
 }
 
 // approvalActive reports whether an approval broker will run: reads
@@ -467,6 +474,19 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 	cfg.securityWebhookRem = f.SecurityWebhookAllowRemote
 	if cfg.securityWebhookRem && cfg.securityWebhook == "" {
 		return config{}, errors.New("--security-webhook-allow-remote needs --security-webhook-url")
+	}
+	cfg.securityWebhookInsecure = f.SecurityWebhookAllowInsecureHTTP || getenv("RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP") == "1"
+	if cfg.securityWebhookInsecure && cfg.securityWebhook == "" {
+		return config{}, errors.New("--security-webhook-allow-insecure-http needs --security-webhook-url (or RGT_VAULT_SECURITY_WEBHOOK_URL)")
+	}
+	if cfg.securityWebhook != "" {
+		// RGT-509: refuse a plain-http non-loopback URL at startup, naming the
+		// setting, rather than failing later or posting events in clear text.
+		// The error never contains the URL (it may carry a token).
+		if err := netguard.CheckOutboundURL(cfg.securityWebhook, cfg.securityWebhookInsecure); err != nil {
+			return config{}, fmt.Errorf("--security-webhook-url / RGT_VAULT_SECURITY_WEBHOOK_URL: %w; use an https:// URL, or http:// to localhost, "+
+				"or pass --security-webhook-allow-insecure-http (RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP=1) to accept an unencrypted channel", err)
+		}
 	}
 	if err := cfg.tls.Validate(); err != nil {
 		return config{}, err
@@ -597,8 +617,9 @@ func NewCommand(env Env, vf *VaultFlags) *cobra.Command {
 	fs.StringVar(&f.TOTPSecretFile, "totp-secret-file", "", "base32 TOTP secret for 2FA approvals (env RGT_VAULT_TOTP_SECRET_FILE; see enroll-2fa)")
 	fs.DurationVar(&f.ApprovalTimeout, "approval-timeout", DefaultApprovalTimeout, "how long an approval request waits before it is denied")
 	fs.StringVar(&f.RequireApprovalFor, "require-approval-for", "", "also require live operator approval for these operations: comma list of set, rotate, revoke or all (env RGT_VAULT_REQUIRE_APPROVAL_FOR; default none; the approver must be another token than the requester)")
-	fs.StringVar(&f.SecurityWebhookURL, "security-webhook-url", "", "DEPRECATED, use env RGT_VAULT_SECURITY_WEBHOOK_URL: POST approval security events (bad/replayed TOTP codes, lockouts, self-approval) to this http(s) URL ( loopback only unless --security-webhook-allow-remote)")
+	fs.StringVar(&f.SecurityWebhookURL, "security-webhook-url", "", "DEPRECATED, use env RGT_VAULT_SECURITY_WEBHOOK_URL: POST approval security events (bad/replayed TOTP codes, lockouts, self-approval) to this https URL (http only to localhost; loopback only unless --security-webhook-allow-remote)")
 	fs.BoolVar(&f.SecurityWebhookAllowRemote, "security-webhook-allow-remote", false, "let the security webhook reach a non-loopback host")
+	fs.BoolVar(&f.SecurityWebhookAllowInsecureHTTP, "security-webhook-allow-insecure-http", false, "permit a plain http:// security webhook URL to a non-loopback host (unencrypted; default: https, or http to loopback only)")
 	// The URL may carry a credential and a command-line flag is visible in
 	// `ps`: the environment variable is the supported way.
 	_ = fs.MarkDeprecated("security-webhook-url", "put the URL in the environment variable RGT_VAULT_SECURITY_WEBHOOK_URL: a command line is visible to other users in `ps`")
@@ -852,7 +873,11 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	// Approval security events always reach the log; a webhook is optional.
 	var notifier approval.Notifier = approval.LogNotifier{Logger: logger.With(slog.String(logging.FieldComponent, "approval"))}
 	if cfg.securityWebhook != "" {
-		wh, err := hooks.NewEventWebhook(cfg.securityWebhook, cfg.securityWebhookRem)
+		if cfg.securityWebhookInsecure {
+			logf("WARNING: --security-webhook-allow-insecure-http: security events go over plain HTTP; anyone on the path can read or drop them")
+		}
+		wh, err := hooks.NewEventWebhook(cfg.securityWebhook, cfg.securityWebhookRem,
+			hooks.WithEventAllowInsecureHTTP(cfg.securityWebhookInsecure))
 		if err != nil {
 			return err
 		}

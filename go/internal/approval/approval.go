@@ -62,6 +62,10 @@ type Request struct {
 	Require2FA  bool
 	RequestID   string
 	CreatedAt   time.Time
+	// ExpiresAt is when the request is auto-denied if nobody decides (set by
+	// Submit from the broker's timeout; the operator sees the time left,
+	// RGT-510). Zero for a request that was never submitted.
+	ExpiresAt time.Time
 	// Requester is the authenticated identity that made the request (set by
 	// Consult from the context, see WithRequester). The broker refuses to
 	// let it approve its own request.
@@ -446,7 +450,9 @@ func (b *Broker) Submit(req Request) (*Ticket, error) {
 		return nil, ErrTooManyPending
 	}
 	b.seq++
-	p := &pending{req: req, seq: b.seq, deadline: time.Now().Add(b.timeout), done: make(chan struct{})}
+	deadline := time.Now().Add(b.timeout)
+	req.ExpiresAt = deadline
+	p := &pending{req: req, seq: b.seq, deadline: deadline, done: make(chan struct{})}
 	b.pending[req.RequestID] = p
 	return &Ticket{b: b, p: p}, nil
 }

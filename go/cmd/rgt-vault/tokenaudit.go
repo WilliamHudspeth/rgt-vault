@@ -30,10 +30,14 @@ const (
 const (
 	envSecurityWebhook      = "RGT_VAULT_SECURITY_WEBHOOK_URL"
 	envSecurityWebhookAllow = "RGT_VAULT_SECURITY_WEBHOOK_ALLOW_REMOTE"
+	// envSecurityWebhookInsecure=1 permits plain http:// to a non-loopback
+	// host (RGT-509).
+	envSecurityWebhookInsecure = "RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP"
 )
 
 // notifyWebhook sends the event to $RGT_VAULT_SECURITY_WEBHOOK_URL when it is
-// set (loopback only unless $RGT_VAULT_SECURITY_WEBHOOK_ALLOW_REMOTE=1) and
+// set (https, or http to localhost; loopback only unless
+// $RGT_VAULT_SECURITY_WEBHOOK_ALLOW_REMOTE=1) and
 // waits for the answer, because the process exits right after. A delivery
 // problem is a warning on stderr: the audit row and the terminal warning
 // already exist, and a dead webhook must not block an operator.
@@ -42,9 +46,11 @@ func notifyWebhook(ctx context.Context, stderr io.Writer, kind approval.EventKin
 	if raw == "" {
 		return
 	}
-	wh, err := hooks.NewEventWebhook(raw, os.Getenv(envSecurityWebhookAllow) == "1")
+	wh, err := hooks.NewEventWebhook(raw, os.Getenv(envSecurityWebhookAllow) == "1",
+		hooks.WithEventAllowInsecureHTTP(os.Getenv(envSecurityWebhookInsecure) == "1"))
 	if err != nil {
-		fmt.Fprintf(stderr, "WARNING: %s: %v\n", envSecurityWebhook, err)
+		fmt.Fprintf(stderr, "WARNING: %s: %v; use an https:// URL, or http:// to localhost, or set %s=1 (unencrypted)\n",
+			envSecurityWebhook, err, envSecurityWebhookInsecure)
 		return
 	}
 	if ctx == nil {

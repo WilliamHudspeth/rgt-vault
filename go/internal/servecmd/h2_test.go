@@ -73,9 +73,69 @@ func TestSecurityWebhookFlags(t *testing.T) {
 	}
 }
 
+// RGT-509: a plain-http security webhook to a non-loopback host stops the
+// server at startup, with an error that names the flag and the way out and
+// never prints the URL (it may carry a token).
+func TestSecurityWebhookSchemePolicy(t *testing.T) {
+	home := map[string]string{"HOME": t.TempDir()}
+	for _, raw := range []string{
+		"http://hooks.example.com/services/tok_SECRETPATH",
+		"ftp://hooks.example.com/tok_SECRETPATH",
+		"https://user:tok_SECRETPATH@hooks.example.com/x",
+		"hooks.example.com/tok_SECRETPATH",
+	} {
+		_, err := parse(flagsOf(func(f *Flags) { f.SecurityWebhookURL = raw; f.SecurityWebhookAllowRemote = true }), env(home))
+		if err == nil {
+			t.Errorf("flag: %q accepted", raw)
+			continue
+		}
+		if strings.Contains(err.Error(), "SECRETPATH") {
+			t.Errorf("flag: error echoes the URL: %v", err)
+		}
+		if !strings.Contains(err.Error(), "--security-webhook-url") {
+			t.Errorf("flag: error does not name the flag: %v", err)
+		}
+		e := map[string]string{"HOME": home["HOME"], "RGT_VAULT_SECURITY_WEBHOOK_URL": raw}
+		if _, err = parse(flagsOf(nil), env(e)); err == nil {
+			t.Errorf("env: %q accepted", raw)
+		}
+	}
+	_, err := parse(flagsOf(func(f *Flags) { f.SecurityWebhookURL = "http://hooks.example.com/x" }), env(home))
+	if err == nil || !strings.Contains(err.Error(), "--security-webhook-allow-insecure-http") || !strings.Contains(err.Error(), "https://") {
+		t.Fatalf("error is not actionable: %v", err)
+	}
+	// https and loopback http are fine; the override admits plain http only.
+	for _, ok := range []string{"https://hooks.example.com/x", "http://127.0.0.1:9/x", "http://localhost/x", "http://[::1]:9/x"} {
+		if _, err := parse(flagsOf(func(f *Flags) { f.SecurityWebhookURL = ok }), env(home)); err != nil {
+			t.Errorf("%q refused: %v", ok, err)
+		}
+	}
+	cfg, err := parse(flagsOf(func(f *Flags) {
+		f.SecurityWebhookURL = "http://hooks.example.com/x"
+		f.SecurityWebhookAllowInsecureHTTP = true
+	}), env(home))
+	if err != nil || !cfg.securityWebhookInsecure {
+		t.Fatalf("override flag: %+v %v", cfg, err)
+	}
+	e := map[string]string{"HOME": home["HOME"], "RGT_VAULT_SECURITY_WEBHOOK_URL": "http://hooks.example.com/x",
+		"RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP": "1"}
+	if cfg, err = parse(flagsOf(nil), env(e)); err != nil || !cfg.securityWebhookInsecure {
+		t.Fatalf("override env: %+v %v", cfg, err)
+	}
+	if _, err = parse(flagsOf(func(f *Flags) {
+		f.SecurityWebhookURL = "ftp://hooks.example.com/x"
+		f.SecurityWebhookAllowInsecureHTTP = true
+	}), env(home)); err == nil {
+		t.Fatal("the override admitted ftp")
+	}
+	if _, err = parse(flagsOf(func(f *Flags) { f.SecurityWebhookAllowInsecureHTTP = true }), env(home)); err == nil {
+		t.Fatal("--security-webhook-allow-insecure-http without a URL accepted")
+	}
+}
+
 func TestH2FlagsRegistered(t *testing.T) {
 	cmd := NewCommand(Env{}, nil)
-	for _, name := range []string{"require-approval-for", "security-webhook-url", "security-webhook-allow-remote"} {
+	for _, name := range []string{"require-approval-for", "security-webhook-url", "security-webhook-allow-remote", "security-webhook-allow-insecure-http"} {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Errorf("flag --%s missing", name)
 		}

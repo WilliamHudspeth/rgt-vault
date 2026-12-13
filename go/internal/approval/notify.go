@@ -44,6 +44,11 @@ const (
 	// up the delivery slots a lockout alert needs; the event webhook gives it
 	// a budget of its own.
 	EventHoneytoken EventKind = "HONEYTOKEN_TRIGGERED"
+	// EventReplayPressure: the capability-token replay cache is filling up, or
+	// one agent hit its quota in it (RGT-510). Not Critical(): a flooder
+	// raises it, so it uses the ordinary delivery budget, and the cache
+	// itself rate-limits it to one event per kind and agent per minute.
+	EventReplayPressure EventKind = "CAPABILITY_REPLAY_PRESSURE"
 )
 
 // Critical reports whether the event is one a flood of ordinary events must
