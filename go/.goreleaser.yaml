@@ -14,7 +14,9 @@ builds:
     flags:
       - -trimpath
       - -buildmode=pie
-    # Reproducible: file times and the embedded date come from the commit, not the wall clock.
+    # Reproducible: the binary's file time and the embedded build date come from the commit, not
+    # the wall clock (the archives are checked by building twice and comparing, see
+    # docs/development/releasing.md). The SBOMs are not reproducible: they carry a timestamp and a UUID.
     mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - linux
@@ -27,7 +29,7 @@ builds:
       - -s -w
       - -X github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo.version={{.Version}}
       - -X github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo.commit={{.Commit}}
-      - -X github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo.date={{.Date}}
+      - -X github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo.date={{.CommitDate}}
       - -X github.com/WilliamHudspeth/rgt-vault/go/internal/buildinfo.dirty={{.IsGitDirty}}
 
 archives:
@@ -38,6 +40,19 @@ archives:
       {{- else if eq .Arch "386" }}i386
       {{- else }}{{ .Arch }}{{ end }}
     formats: [tar.gz]
+    # Every file in the archive has the commit's time and root ownership; the licence travels with the binary (go/LICENSE is a copy of the root LICENSE; the release gate checks they are equal).
+    builds_info:
+      owner: root
+      group: root
+      mtime: "{{ .CommitDate }}"
+    files:
+      - src: LICENSE
+        dst: LICENSE
+        info:
+          owner: root
+          group: root
+          mode: 0644
+          mtime: "{{ .CommitDate }}"
     format_overrides:
       - goos: windows
         formats: [zip]
@@ -90,7 +105,7 @@ release:
 
     **There is no v0.3.0 release.** The only earlier Go release was an unpublished draft from 2026-06-24 built from
     an in-memory stub server that lost every secret on restart. It was deleted and never shipped; the `v0.3.0` git
-    tag is left in the history and is not a supported release. This is the first published Go release.
+    tag is left in the history and is not a supported release. The first published Go release is v0.4.0.
 
     **The Python implementation is end-of-life** (2026-11-26): it is frozen and gets no further releases or fixes.
     See the [migration guide](https://github.com/WilliamHudspeth/rgt-vault/blob/{{ .Tag }}/docs/guides/migration-python-to-go.md).

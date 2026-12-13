@@ -2,19 +2,30 @@ name: Release
 
 # Cutting a release is a human act: docs/development/releasing.md has the exact steps.
 #
-# TAGS. The Go module lives in the go/ subdirectory, so `go install ...@v0.4.0` needs the tag
-# `go/v0.4.0` as well as the `v0.4.0` that GoReleaser and the GitHub release use. The person
-# cutting the release pushes both tags to the same commit:
+# TAGS. The person cutting the release pushes ONLY the release tag:
 #
-#     git push origin v0.4.0 go/v0.4.0
+#     git push origin v0.4.0
 #
-# Only `v<digit>...` tags trigger this workflow. `go/v0.4.0` does not match the pattern (it does
-# not start with `v`, and `*` does not cross `/`), so the pair of tags gives ONE run and ONE
-# release. The `gate` job then insists that `go/<tag>` exists and points at the same commit, so
-# a release without a working `go install` cannot be published by mistake.
+# This workflow builds that tag and creates a DRAFT pre-release (go/.goreleaser.yaml). A person
+# reads the draft, and only then pushes the second tag, `go/v0.4.0`, and publishes the draft:
 #
-# The workflow only ever creates a DRAFT, marked pre-release (go/.goreleaser.yaml). A person
-# reads it and publishes it; publishing triggers install-check.yml against the real release.
+#     git push origin go/v0.4.0
+#
+# Why the go/ tag comes last. The Go module lives in go/, so `go install ...@v0.4.0` needs the
+# tag `go/v0.4.0`. A go/ tag makes that Go version public and PERMANENT the moment anyone
+# (or `@latest`, or the module proxy) looks at it, and GitHub's "pre-release" flag means nothing
+# to Go. So it must not exist before the gate below has passed and the draft has been read.
+# `go/v0.4.0` does not trigger this workflow (the pattern below needs a leading `v`, and `*`
+# does not cross `/`), so the pair of tags gives ONE run and ONE release. If go/<tag> already
+# exists when the run starts it must sit on the same commit.
+#
+# Publishing the release starts install-check.yml, which runs the install page's commands
+# (including `go install` through the real module proxy) against the published release.
+#
+# This gate protects commits that contain this file. Pushing a tag on an OLDER commit runs that
+# commit's (ungated) release.yml. The real protection is a tag ruleset limiting who can create
+# `v*` and `go/v*` tags and blocking their deletion and force-push: docs/development/releasing.md,
+# "One-time settings".
 on:
   push:
     tags:
@@ -33,18 +44,21 @@ concurrency:
 
 env:
   # Pinned tool versions. Bump them in their own pull request, not in a release.
+  # GoReleaser and syft are fetched by version from their GitHub releases (not verified by a
+  # signature here: no cosign is installed). The actions are pinned by commit SHA.
   GORELEASER_VERSION: v2.20.6
   SYFT_VERSION: v1.57.2
   GOVULNCHECK_VERSION: v1.11.0
 
 jobs:
   gate:
-    name: gate (tag, vet, race tests, govulncheck)
+    name: gate (tag, checks, vet, race tests, govulncheck)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
-      checks: read   # to read the check runs of the tagged commit
+      actions: read    # the workflow runs of the tagged commit
+      statuses: read   # its commit statuses
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
@@ -52,60 +66,33 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0   # all history and all tags: the checks below need them
+          persist-credentials: false
 
-      - name: Check the tag
+      - name: Check the tag (shape, master, go/ tag)
         id: tag
         env:
           REF_TYPE: ${{ github.ref_type }}
           TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          [ "$REF_TYPE" = tag ] || { echo "::error::this workflow releases a tag; run it with a tag (v0.4.0), not '$TAG'"; exit 1; }
-          if ! [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
-            echo "::error::'$TAG' is not vX.Y.Z or vX.Y.Z-rcN"; exit 1
-          fi
-          commit=$(git rev-parse "refs/tags/${TAG}^{commit}")
-          [ "$commit" = "$GITHUB_SHA" ] || { echo "::error::tag $TAG is ${commit}, the run is for ${GITHUB_SHA}: the tag moved"; exit 1; }
-          # The go install tag: same name with the go/ prefix, on the same commit.
-          if ! gotag=$(git rev-parse --verify --quiet "refs/tags/go/${TAG}^{commit}"); then
-            echo "::error::tag go/${TAG} is missing. 'go install ...@${TAG}' needs it. Push it (git push origin go/${TAG}) and re-run this workflow on ${TAG}."
-            exit 1
-          fi
-          [ "$gotag" = "$commit" ] || { echo "::error::go/${TAG} (${gotag}) and ${TAG} (${commit}) point at different commits"; exit 1; }
-          # Releases come from master only.
-          git fetch --no-tags origin master
-          git merge-base --is-ancestor "$commit" origin/master || { echo "::error::${TAG} (${commit}) is not on master"; exit 1; }
-          echo "tag=${TAG}" >>"$GITHUB_OUTPUT"
-          echo "Releasing ${TAG} at ${commit} (go/${TAG} is on the same commit)."
+        run: scripts/release-gate.sh tag
 
-      - name: Refuse a commit whose other checks failed
+      - name: Check the commit is green (latest run of every workflow, required workflows present)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          failed=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=100" \
-            --jq '.check_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name')
-          if [ -n "$failed" ]; then
-            echo "::error::checks failed on ${GITHUB_SHA}: ${failed//$'\n'/, }"; exit 1
-          fi
-          echo "no failed check runs on ${GITHUB_SHA}"
+        run: scripts/release-gate.sh checks
 
       - name: Check the installation page pins the version being released
         env:
           TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          set -euo pipefail
-          pinned=$(scripts/install-check.sh --print-tag)
-          echo "installation.md pins ${pinned}; releasing ${TAG}"
-          # A release candidate (v0.4.0-rc1) leads to the final version (v0.4.0) the page pins.
-          base=${TAG%%-rc*}
-          [ "$pinned" = "$base" ] || { echo "::error::installation.md pins ${pinned} but ${base} is being released: update the page first"; exit 1; }
+        run: scripts/release-gate.sh pinned
+
+      - name: go/LICENSE is the root LICENSE
+        run: cmp LICENSE go/LICENSE
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
+          cache: false   # a release never restores a cache written by another workflow
 
       - name: go mod tidy leaves go.mod and go.sum unchanged
         working-directory: go
@@ -131,23 +118,38 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: write   # create the draft release and upload the assets
+      contents: write   # create the draft release and upload the assets: nothing else runs in this job
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0   # GoReleaser builds the changelog from the history
+          persist-credentials: false   # GoReleaser uses GITHUB_TOKEN from the environment
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
+          cache: false   # a release never restores a cache written by another workflow
 
       - name: Install syft (for the SBOMs)
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
         with:
           syft-version: ${{ env.SYFT_VERSION }}
+
+      - name: Check the tags did not move while the gate ran
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: scripts/release-gate.sh tag-moved
+
+      - name: Where the changelog starts
+        id: prev
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: |
+          prev=$(scripts/release-gate.sh previous-tag)
+          echo "changelog from '${prev}' to ${TAG}"
+          echo "tag=${prev}" >>"$GITHUB_OUTPUT"
 
       - name: GoReleaser (draft pre-release)
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de  # v7.3.0
@@ -158,27 +160,69 @@ jobs:
           workdir: go
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # The repository holds two tags on the release commit (vX.Y.Z and go/vX.Y.Z). Name the
-          # one that is the release, so GoReleaser never picks go/vX.Y.Z or an older tag.
+          # The release commit may carry two tags (vX.Y.Z and go/vX.Y.Z). Name the one that is the
+          # release, so GoReleaser never picks go/vX.Y.Z or an older tag, and say where the
+          # changelog starts (a final release lists everything since the last FINAL tag).
           GORELEASER_CURRENT_TAG: ${{ needs.gate.outputs.tag }}
+          GORELEASER_PREVIOUS_TAG: ${{ steps.prev.outputs.tag }}
 
-      - name: Run the documented install commands against what was just built
-        env:
-          TAG: ${{ needs.gate.outputs.tag }}
-        run: scripts/install-check.sh --dist go/dist --tag "$TAG"
-
-      - name: Summary
+      - name: Publish the checksums in the run summary and keep the build for the install check
         env:
           TAG: ${{ needs.gate.outputs.tag }}
         run: |
           {
             echo "### ${TAG} drafted"
             echo
-            echo "A **draft pre-release** was created. Nothing is public yet. Next:"
+            echo "A **draft pre-release** was created. Nothing is public yet. Next (docs/development/releasing.md):"
             echo
-            echo "1. Open the draft, check the six archives, \`checksums.txt\` and the SBOMs, and the notes."
-            echo "2. Publish it (keep **Set as a pre-release** ticked). That runs the install check against the published release."
-            echo "3. Do not announce the release until the 'install-check' run for ${TAG} is green."
+            echo "1. Wait for the \`install-check (dist)\` job of this run to go green; open the draft and read it."
+            echo "2. Push the Go module tag: \`git push origin go/${TAG}\`."
+            echo "3. Publish the draft (keep **Set as a pre-release** ticked). That runs install-check.yml on the published release."
             echo
-            echo "Steps and rollback: docs/development/releasing.md"
+            echo "SHA-256 of every file in the release (compare with the draft's \`checksums.txt\`):"
+            echo
+            echo '```text'
+            cat go/dist/checksums.txt
+            echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the build for the install check
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist
+          path: |
+            go/dist/*.tar.gz
+            go/dist/*.zip
+            go/dist/*.sbom.json
+            go/dist/checksums.txt
+          retention-days: 7
+          if-no-files-found: error
+
+  # The install page's commands, run against the files GoReleaser just built (not against
+  # GitHub): no write token in this job.
+  install-check:
+    name: install-check (dist)
+    needs: [gate, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Run the documented install commands against the build
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: scripts/install-check.sh --dist dist --tag "$TAG"

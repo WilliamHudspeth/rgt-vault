@@ -48,35 +48,34 @@ VERSION=0.4.0
 BASE="https://github.com/WilliamHudspeth/rgt-vault/releases/download/v${VERSION}"
 INSTALL_DIR="$HOME/.local/bin"
 
-# Pick the archive for this machine.
-case "$(uname -s)" in
-  Linux)  OS=Linux ;;
-  Darwin) OS=Darwin ;;
-  *) echo "no release archive for $(uname -s); use the Windows steps or build from source" >&2; exit 1 ;;
+# Pick the archive for this machine (ARCHIVE stays empty on a platform with no release archive).
+ARCHIVE=""
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64 | Linux-amd64)    ARCHIVE="rgt-vault-go_Linux_x86_64.tar.gz" ;;
+  Linux-aarch64 | Linux-arm64)   ARCHIVE="rgt-vault-go_Linux_arm64.tar.gz" ;;
+  Darwin-x86_64)                 ARCHIVE="rgt-vault-go_Darwin_x86_64.tar.gz" ;;
+  Darwin-arm64 | Darwin-aarch64) ARCHIVE="rgt-vault-go_Darwin_arm64.tar.gz" ;;
+  *) echo "no release archive for $(uname -s) $(uname -m): use the Windows steps or build from source" >&2 ;;
 esac
-case "$(uname -m)" in
-  x86_64 | amd64)  ARCH=x86_64 ;;
-  aarch64 | arm64) ARCH=arm64 ;;
-  *) echo "no release archive for $(uname -m); build from source" >&2; exit 1 ;;
-esac
-ARCHIVE="rgt-vault-go_${OS}_${ARCH}.tar.gz"
-
-# Download the archive and the checksum file.
-curl -fsSLO "${BASE}/${ARCHIVE}"
-curl -fsSLO "${BASE}/checksums.txt"
-
-# Verify the SHA-256. This must print "<archive>: OK"; anything else: stop and do not run the file.
 if command -v sha256sum >/dev/null 2>&1; then SUM="sha256sum"; else SUM="shasum -a 256"; fi
-grep " ${ARCHIVE}\$" checksums.txt | $SUM --check -
 
-# Install it (no root needed; for a system-wide install use: sudo install -m 0755 rgt-vault /usr/local/bin/).
-tar -xzf "${ARCHIVE}" rgt-vault
-mkdir -p "${INSTALL_DIR}"
-install -m 0755 rgt-vault "${INSTALL_DIR}/rgt-vault"
-"${INSTALL_DIR}/rgt-vault" version
+# Download the archive and the checksum file, verify the SHA-256, and install ONLY if it matches.
+# (Nothing below runs after a failed download or a failed check, also when you paste this into a
+# shell without `set -e`.)
+if [ -n "$ARCHIVE" ] \
+   && curl -fsSLO "${BASE}/${ARCHIVE}" \
+   && curl -fsSLO "${BASE}/checksums.txt" \
+   && grep " ${ARCHIVE}\$" checksums.txt | $SUM --check -; then
+  tar -xzf "${ARCHIVE}" rgt-vault
+  mkdir -p "${INSTALL_DIR}"
+  install -m 0755 rgt-vault "${INSTALL_DIR}/rgt-vault"   # system-wide instead: sudo install -m 0755 rgt-vault /usr/local/bin/
+  "${INSTALL_DIR}/rgt-vault" version
+else
+  echo "download or checksum check failed: nothing was installed" >&2
+fi
 ```
 
-Expected: a line `rgt-vault-go_Linux_x86_64.tar.gz: OK` (your archive's name) from the check, and from the last command one line
+Expected: a line `rgt-vault-go_Linux_x86_64.tar.gz: OK` (your archive's name) from the check (otherwise the block prints `nothing was installed` and stops), and from the last command one line
 with the version, the commit and the build date:
 
 ```text
@@ -90,7 +89,6 @@ quarantined, so it runs, but a copy fetched with a browser needs `xattr -d com.a
 ### Windows (PowerShell)
 
 ```powershell install-check
-$ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"   # the progress bar makes Invoke-WebRequest very slow in Windows PowerShell
 $Version = "0.4.0"
 $Base = "https://github.com/WilliamHudspeth/rgt-vault/releases/download/v$Version"
@@ -103,16 +101,18 @@ $Archive = "rgt-vault-go_Windows_$Arch.zip"
 Invoke-WebRequest "$Base/$Archive" -OutFile $Archive
 Invoke-WebRequest "$Base/checksums.txt" -OutFile checksums.txt
 
-# Verify the SHA-256; this throws if it does not match.
+# Verify the SHA-256 and install ONLY if it matches (nothing below runs after a failed download or
+# check, also when you paste this line by line into a console).
 $expected = ((Get-Content checksums.txt | Where-Object { $_ -match (" " + [regex]::Escape($Archive) + "$") }) -split "\s+")[0]
 $actual = (Get-FileHash $Archive -Algorithm SHA256).Hash.ToLower()
-if (-not $expected -or $actual -ne $expected) { throw "checksum mismatch for $Archive : do not run it" }
-
-# Install it. Add the directory to your PATH to run `rgt-vault` from anywhere.
-Expand-Archive $Archive -DestinationPath rgt-vault-unpacked -Force
-New-Item -ItemType Directory -Force $InstallDir | Out-Null
-Copy-Item rgt-vault-unpacked\rgt-vault.exe "$InstallDir\rgt-vault.exe" -Force
-& "$InstallDir\rgt-vault.exe" version
+if ($expected -and $actual -eq $expected) {
+  Expand-Archive $Archive -DestinationPath rgt-vault-unpacked -Force
+  New-Item -ItemType Directory -Force $InstallDir | Out-Null
+  Copy-Item rgt-vault-unpacked\rgt-vault.exe "$InstallDir\rgt-vault.exe" -Force
+  & "$InstallDir\rgt-vault.exe" version      # add $InstallDir to your PATH to run `rgt-vault` from anywhere
+} else {
+  Write-Error "download or checksum check failed for ${Archive}: nothing was installed"
+}
 ```
 
 Windows SmartScreen may warn about the unsigned executable. The Windows install steps above and the
@@ -133,8 +133,14 @@ syft convert rgt-vault-go_Linux_x86_64.tar.gz.sbom.json -o table
 
 Needs Go 1.26.12 or newer (the version in [`go/go.mod`](../../go/go.mod); Go 1.21+ downloads the right
 toolchain by itself). The module is `github.com/WilliamHudspeth/rgt-vault/go`, a subdirectory of the
-repository, so the version you ask for is the tag `go/v0.4.0` (the release process pushes it next to
-`v0.4.0`). Name the version: `@latest` finds no release while there is only a pre-release.
+repository, so the version you ask for is the tag `go/v0.4.0`. The maintainer pushes that tag after
+reading the release draft and just before publishing the release, so `go install` works from the moment
+the release is public.
+
+**Always name the version.** GitHub's "pre-release" flag means nothing to Go: `@latest` resolves to the
+newest `go/` tag, a release candidate (`v0.4.0-rc1`) included when there is no final version yet. A
+`go/` tag is permanent: the Go module proxy keeps every version it has served, so a bad version can only
+be withdrawn with a `retract` directive in a later one (see [releasing](../development/releasing.md#rollback-and-yanking-a-release)).
 
 ```bash install-check-go
 go install github.com/WilliamHudspeth/rgt-vault/go/cmd/rgt-vault@v0.4.0
@@ -144,8 +150,7 @@ rgt-vault version
 `go install` puts the binary in `$(go env GOBIN)`, or `$(go env GOPATH)/bin` (usually `~/go/bin`) if
 `GOBIN` is not set; make sure that directory is on your `PATH`. It prints `rgt-vault version 0.4.0 (commit none, built unknown)`:
 a module-proxy build carries the version but not the commit and date that the release archives
-stamp in. The Go module proxy and checksum database record `v0.4.0` permanently, which is one more
-reason a published tag is never moved (see [releasing](../development/releasing.md)).
+stamp in.
 
 ## From source
 
@@ -166,8 +171,8 @@ uncommitted changes, `dirty`. To build exactly a release: `git checkout v0.4.0` 
 Tracked in RGT-163, not done yet:
 
 - **No signatures.** The release archives and `checksums.txt` are not signed (no cosign signature, no
-  provenance or SBOM attestation). Verify the checksum, and compare it with the one printed in the
-  release notes or the workflow run if the source of the download matters to you.
+  provenance or SBOM attestation). Verify the checksum, and if the source of the download matters to you
+  compare `checksums.txt` with the copy printed in the release notes and in the release workflow run's summary.
 - **No macOS notarization and no Windows code signing.**
 - **No Homebrew formula, winget package, apt repository or container image.** `brew install rgt-vault`
   does not work.

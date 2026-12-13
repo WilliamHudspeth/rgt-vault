@@ -102,7 +102,7 @@ ps_block=$(block "powershell install-check")
 [ -n "$ps_block" ] || die "$DOC has no 'powershell install-check' block"
 
 DOC_VERSION=$(printf '%s\n' "$unix_block" | sed -n 's/^VERSION=//p' | head -n1 | tr -d '"')
-version_re='^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'
+version_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc[1-9])?$'
 [[ $DOC_VERSION =~ $version_re ]] || die "the VERSION= line of the bash block is not a version: '$DOC_VERSION'"
 # The three blocks must pin the same version.
 printf '%s\n' "$go_block" | grep -q -F "/go/cmd/rgt-vault@v${DOC_VERSION}" ||
@@ -125,20 +125,36 @@ VERSION=$DOC_VERSION
 if [ -n "$TAG" ]; then
   [[ $TAG == v* ]] || die "a tag looks like v0.4.0-rc1, got '$TAG'"
   VERSION=${TAG#v}
-  [[ $VERSION =~ $version_re ]] || die "'$TAG' is not vX.Y.Z or vX.Y.Z-rcN"
+  [[ $VERSION =~ $version_re ]] || die "'$TAG' is not vX.Y.Z or vX.Y.Z-rcN (N is 1 to 9)"
 fi
 note "checking the installation page's commands for v${VERSION} (page pins v${DOC_VERSION}), mode ${MODE}, platform ${PLATFORM}"
 
 WORK=$(mktemp -d)
-SERVER_PID=
+SERVER_PIDS=()
 cleanup() {
   rc=$?
-  [ -z "$SERVER_PID" ] || kill "$SERVER_PID" 2>/dev/null || true
+  for pid in ${SERVER_PIDS[@]+"${SERVER_PIDS[@]}"}; do kill "$pid" 2>/dev/null || true; done
   chmod -R u+w "$WORK" 2>/dev/null || true
   rm -rf "$WORK"
   exit "$rc"
 }
 trap cleanup EXIT
+
+# serve DIR: serve DIR on a free loopback port; the URL is left in SERVED_URL.
+SERVED_URL=
+serve() {
+  local dir=$1 py port
+  py=$(command -v python3 || command -v python) || die "python3 is needed to serve a dist directory"
+  port=$("$py" -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+  (cd "$dir" && exec "$py" -I -m http.server "$port" --bind 127.0.0.1 >"$WORK/http-$port.log" 2>&1) &
+  SERVER_PIDS+=("$!")
+  for _ in $(seq 1 50); do
+    curl -fsS -o /dev/null "http://127.0.0.1:${port}/checksums.txt" 2>/dev/null && break
+    sleep 0.2
+  done
+  curl -fsS -o /dev/null "http://127.0.0.1:${port}/checksums.txt" || die "the local file server did not start"
+  SERVED_URL="http://127.0.0.1:${port}"
+}
 
 # --- dist mode: check the artifacts, then serve them ---------------------------------------
 
@@ -166,18 +182,18 @@ if [ "$MODE" = dist ]; then
   [ "$n" -eq 6 ] || die "expected six archives, found $n"
   note "dist ok: six archives, six SBOMs, checksums.txt"
 
-  # Serve the directory on a free loopback port.
-  PY=$(command -v python3 || command -v python) || die "python3 is needed to serve the dist directory"
-  PORT=$("$PY" -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
-  (cd "$DIST" && exec "$PY" -I -m http.server "$PORT" --bind 127.0.0.1 >"$WORK/http.log" 2>&1) &
-  SERVER_PID=$!
-  for _ in $(seq 1 50); do
-    curl -fsS -o /dev/null "http://127.0.0.1:${PORT}/checksums.txt" 2>/dev/null && break
-    sleep 0.2
-  done
-  curl -fsS -o /dev/null "http://127.0.0.1:${PORT}/checksums.txt" || die "the local file server did not start"
-  BASE_URL="http://127.0.0.1:${PORT}"
+  serve "$DIST"
+  BASE_URL=$SERVED_URL
 fi
+
+# tampered_serve: serve a copy of the dist directory in which every archive has an extra byte, and
+# leave its URL in SERVED_URL. checksums.txt is the original, so every checksum check must fail.
+tampered_serve() {
+  mkdir -p "$WORK/dist-tampered"
+  cp "$DIST"/checksums.txt "$DIST"/*.tar.gz "$DIST"/*.zip "$WORK/dist-tampered/"
+  for f in "$WORK"/dist-tampered/*.tar.gz "$WORK"/dist-tampered/*.zip; do printf x >>"$f"; done
+  serve "$WORK/dist-tampered"
+}
 
 check_version_output() { # OUTPUT-FILE LABEL
   grep -q -E "^rgt-vault version ${VERSION//./\\.} \(commit " "$1" || {
@@ -199,13 +215,23 @@ if [ "$PLATFORM" = unix ]; then
     { cat "$WORK/archive.out" >&2; die "the documented archive install failed"; }
   cat "$WORK/archive.out"
   check_version_output "$WORK/archive.out" "archive install"
-  # The block verified the checksum; prove the verification can fail: flip a byte and re-check.
-  archive=$(ls "$WORK"/run/rgt-vault-go_*.tar.gz)
-  printf 'x' >>"$archive"
-  if (cd "$WORK/run" && grep " $(basename "$archive")\$" checksums.txt | { sha256sum --check - 2>/dev/null || shasum -a 256 --check - 2>/dev/null; }) >/dev/null 2>&1; then
-    die "a tampered archive still passes the documented checksum command"
+  note "archive install ok"
+  if [ "$MODE" = dist ]; then
+    # Negative test: every archive is corrupted; the documented block, pasted into a plain shell
+    # (NO set -e, NO pipefail), must install nothing and say so.
+    tampered_serve
+    printf '%s\n' "$unix_block" >"$WORK/tampered.sh"
+    subst "$WORK/tampered.sh" "VERSION=" "VERSION=\"${VERSION}\""
+    subst "$WORK/tampered.sh" "INSTALL_DIR=" "INSTALL_DIR=\"${WORK}/bin-tampered\""
+    subst "$WORK/tampered.sh" "BASE=" "BASE=\"${SERVED_URL}\""
+    mkdir -p "$WORK/run-tampered"
+    (cd "$WORK/run-tampered" && HOME="$WORK/home" bash "$WORK/tampered.sh") >"$WORK/tampered.out" 2>&1 || true
+    cat "$WORK/tampered.out"
+    grep -q "nothing was installed" "$WORK/tampered.out" || die "tampered archive: the block did not say 'nothing was installed'"
+    [ ! -e "$WORK/bin-tampered/rgt-vault" ] || die "tampered archive: the binary was installed"
+    [ ! -e "$WORK/run-tampered/rgt-vault" ] || die "tampered archive: the block unpacked it"
+    note "a tampered archive is refused by the documented block, run without set -e"
   fi
-  note "archive install ok (and a tampered archive fails the checksum)"
 else
   command -v pwsh >/dev/null 2>&1 || die "--platform windows needs pwsh"
   printf '%s\n' "$ps_block" >"$WORK/archive.ps1"
@@ -222,6 +248,21 @@ else
   cat "$WORK/archive.out"
   check_version_output "$WORK/archive.out" "PowerShell install"
   note "PowerShell install ok"
+  if [ "$MODE" = dist ]; then
+    tampered_serve
+    cp "$WORK/archive.ps1" "$WORK/tampered.ps1"
+    # shellcheck disable=SC2016
+    subst "$WORK/tampered.ps1" '$InstallDir = ' "\$InstallDir = \"${WINWORK}/bin-tampered\""
+    # shellcheck disable=SC2016
+    subst "$WORK/tampered.ps1" '$Base = ' "\$Base = \"${SERVED_URL}\""
+    mkdir -p "$WORK/run-tampered"
+    (cd "$WORK/run-tampered" && pwsh -NoProfile -NonInteractive -File "$(cygpath -m "$WORK/tampered.ps1" 2>/dev/null || echo "$WORK/tampered.ps1")") >"$WORK/tampered.out" 2>&1 || true
+    cat "$WORK/tampered.out"
+    grep -q "nothing was installed" "$WORK/tampered.out" || die "tampered archive: the PowerShell block did not say 'nothing was installed'"
+    [ ! -e "$WORK/bin-tampered/rgt-vault.exe" ] || die "tampered archive: the binary was installed"
+    [ ! -d "$WORK/run-tampered/rgt-vault-unpacked" ] || die "tampered archive: the block unpacked it"
+    note "a tampered archive is refused by the documented PowerShell block"
+  fi
 fi
 
 # --- go install ----------------------------------------------------------------------------
