@@ -367,69 +367,34 @@ jobs:
       - name: Diagnose security(1) on the hosted runner
         continue-on-error: true
         run: |
+          set +e
           to() { perl -e 'alarm shift; exec @ARGV' "$@"; echo "   -> rc=$?"; }
-          sw_vers
-          id
-          echo "default:"; security default-keychain || true
-          echo "list:"; security list-keychains || true
-          ls -la ~/Library/Keychains/ || true
+          snap() { echo "-- ps:"; ps -axo pid,etime,stat,command | grep -i "SecurityAgent\|security -i\|/usr/bin/security\|osascript\|coreauth" | grep -v grep | cut -c1-150; }
           KC="$RUNNER_TEMP/rgt-diag.keychain-db"
-          security create-keychain -p pw "$KC"; echo "create rc=$?"
-          security set-keychain-settings -lut 3600 "$KC"; echo "settings rc=$?"
-          security unlock-keychain -p pw "$KC"; echo "unlock rc=$?"
-          security show-keychain-info "$KC"
-          echo "== A: direct add, explicit keychain, stdin /dev/null"
-          to 20 security add-generic-password -s rgt-diag-a -a acct -w secretvalue -U "$KC" </dev/null
-          to 20 security find-generic-password -s rgt-diag-a -a acct -w "$KC" </dev/null
-          echo "== B: security -i via pipe, explicit keychain, no -T"
-          printf 'add-generic-password -s rgt-diag-b -a acct -w secretvalue %s\n' "$KC" | to 20 security -i
-          echo "== C: security -i via pipe, explicit keychain, with -T"
-          printf 'add-generic-password -s rgt-diag-c -a acct -w secretvalue -T /usr/bin/security %s\n' "$KC" | to 20 security -i
-          echo "== D: direct add with -T, explicit keychain"
-          to 20 security add-generic-password -s rgt-diag-d -a acct -w secretvalue -T /usr/bin/security "$KC" </dev/null
-          echo "== E: security -i via pipe, default keychain (no path)"
-          printf 'add-generic-password -s rgt-diag-e -a acct -w secretvalue\n' | to 20 security -i
-          echo "== F: direct add, default keychain"
-          to 20 security add-generic-password -s rgt-diag-f -a acct -w secretvalue </dev/null
-          echo "== G: find of item added by -i (C) and of D"
-          to 20 security find-generic-password -s rgt-diag-c -a acct -w "$KC" </dev/null
-          to 20 security find-generic-password -s rgt-diag-d -a acct -w "$KC" </dev/null
-          echo "== H: -i pipe, default (login) keychain, WITH -T, stderr to /dev/null (what the Go code does)"
-          printf 'add-generic-password -s rgt-diag-h -a acct -w secretvalue -T /usr/bin/security\n' | to 20 security -i 2>/dev/null
-          echo "== I: same, stderr visible"
-          printf 'add-generic-password -s rgt-diag-i -a acct -w secretvalue -T /usr/bin/security\n' | to 20 security -i
-          echo "== J: -i pipe, default keychain, -U, no -T, stderr to /dev/null"
-          printf 'add-generic-password -U -s rgt-diag-j -a acct -w secretvalue\n' | to 20 security -i 2>/dev/null
-          echo "== K: direct add with -T into the login keychain"
-          to 20 security add-generic-password -s rgt-diag-k -a acct -w secretvalue -T /usr/bin/security </dev/null
-          echo "== L: -i pipe, temp keychain, -U -T, stderr to /dev/null"
-          printf 'add-generic-password -U -s rgt-diag-l -a acct -w secretvalue -T /usr/bin/security %s\n' "$KC" | to 20 security -i 2>/dev/null
-          echo "== M: stdin from a file instead of a pipe (default keychain, -T)"
-          printf 'add-generic-password -s rgt-diag-m -a acct -w secretvalue -T /usr/bin/security\n' > "$RUNNER_TEMP/cmd.txt"
-          to 20 security -i < "$RUNNER_TEMP/cmd.txt"
-          echo "######## UPDATE (-U on an existing item) ########"
-          snap() { echo "-- processes:"; ps -axo pid,etime,stat,command | grep -i "secur\|keychain\|SecAgent" | grep -v grep | head -20; }
-          # N1: temp keychain, no -T: add, then -U again (via -i, as the Go code does)
-          printf 'add-generic-password -s rgt-up-1 -a acct -w first %s\n' "$KC" | to 20 security -i
-          printf 'add-generic-password -U -s rgt-up-1 -a acct -w second %s\n' "$KC" | to 20 security -i; snap
-          to 20 security find-generic-password -s rgt-up-1 -a acct -w "$KC"
-          # N2: temp keychain, -T on both
-          printf 'add-generic-password -s rgt-up-2 -a acct -w first -T /usr/bin/security %s\n' "$KC" | to 20 security -i
-          printf 'add-generic-password -U -s rgt-up-2 -a acct -w second -T /usr/bin/security %s\n' "$KC" | to 20 security -i; snap
-          # N3: login keychain (default), -T on both: what the Go test does
-          printf 'add-generic-password -s rgt-up-3 -a acct -w first -T /usr/bin/security\n' | to 20 security -i
-          printf 'add-generic-password -U -s rgt-up-3 -a acct -w second -T /usr/bin/security\n' | to 20 security -i; snap
-          # N4: direct (no -i) update, temp keychain
-          to 20 security add-generic-password -s rgt-up-4 -a acct -w first "$KC" </dev/null
-          to 20 security add-generic-password -U -s rgt-up-4 -a acct -w second "$KC" </dev/null; snap
-          # N5: delete, then add (an update without -U)
-          to 20 security add-generic-password -s rgt-up-5 -a acct -w first -T /usr/bin/security "$KC" </dev/null
-          to 20 security delete-generic-password -s rgt-up-5 -a acct "$KC" </dev/null
-          to 20 security add-generic-password -s rgt-up-5 -a acct -w second -T /usr/bin/security "$KC" </dev/null
-          to 20 security find-generic-password -s rgt-up-5 -a acct -w "$KC" </dev/null
-          # N6: -U on a NEW item in the login keychain, with -T (the TestLiveKeyring first call)
-          printf 'add-generic-password -U -s rgt-up-6 -a acct -w first -T /usr/bin/security\n' | to 20 security -i; snap
-          security delete-keychain "$KC" || true
+          security create-keychain -p pw "$KC"; security set-keychain-settings -lut 3600 "$KC"; security unlock-keychain -p pw "$KC"
+          add()  { printf 'add-generic-password %s\n' "$*" | to 20 security -i; }
+          echo "#### P3: login keychain, no -T: add, -U update, find"
+          add -s rgt-p3 -a acct -w first
+          add -U -s rgt-p3 -a acct -w second
+          to 20 security find-generic-password -s rgt-p3 -a acct -w </dev/null
+          echo "#### P5: temp keychain, no -T: add, -U update, find"
+          add -s rgt-p5 -a acct -w first "$KC"
+          add -U -s rgt-p5 -a acct -w second "$KC"
+          to 20 security find-generic-password -s rgt-p5 -a acct -w "$KC" </dev/null
+          echo "#### P2: login keychain, -T: add (new)"
+          add -s rgt-p2 -a acct -w first -T /usr/bin/security
+          echo "#### P1: login keychain, -U -T: new item"
+          add -U -s rgt-p1 -a acct -w first -T /usr/bin/security; snap
+          echo "#### P1b: login keychain, -U -T: UPDATE of the item P2 made"
+          add -U -s rgt-p2 -a acct -w second -T /usr/bin/security; snap
+          echo "#### P4: temp keychain, -T: add, then -U -T update"
+          add -s rgt-p4 -a acct -w first -T /usr/bin/security "$KC"
+          add -U -s rgt-p4 -a acct -w second -T /usr/bin/security "$KC"; snap
+          echo "#### P7: after the above, plain add into the login keychain again"
+          add -s rgt-p7 -a acct -w first
+          echo "#### log of the security daemons"
+          log show --last 6m --style compact --predicate 'process == "securityd" OR process == "SecurityAgent" OR process == "security" OR process == "authd"' 2>&1 | tail -40 | cut -c1-260
+          security delete-keychain "$KC"
       - name: Live keychain tests as they are today
         continue-on-error: true
         working-directory: go
