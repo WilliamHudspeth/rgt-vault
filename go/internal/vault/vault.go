@@ -195,6 +195,7 @@ func Open(ctx context.Context, cfg Config) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
+	reportSchemaRepairs(ctx, st, policy.HashPolicy(cfg.PolicyYAML))
 	aux, err := openAux(st.Path())
 	if err != nil {
 		_ = st.Close()

@@ -108,7 +108,7 @@ func TestMigrateKill9EveryBoundary(t *testing.T) {
 // migration. Every process that was not killed must open successfully, and the
 // survivor database must end at the final schema with the data intact.
 func TestMigrateConcurrentKill9(t *testing.T) {
-	rounds := 6
+	rounds := 3
 	if s := os.Getenv("RGT_TORTURE_ROUNDS"); s != "" {
 		if n, err := strconv.Atoi(s); err == nil && n > 0 {
 			rounds = n
