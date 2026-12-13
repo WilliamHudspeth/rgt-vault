@@ -106,8 +106,53 @@ func (h *Handlers) fail(w http.ResponseWriter, r *http.Request, err error) {
 	writeError(w, r, err)
 }
 
-// maxFrozenBodyPeek bounds the body read for the honeytoken record below.
-const maxFrozenBodyPeek = 64 << 10
+// maxFrozenBodyScan bounds the bytes read from a request body to find the
+// secret name for the honeytoken record below. The server's own body limit
+// (1 MiB by default) applies first; this is only a second bound. The whole
+// body is scanned, not a prefix: JSON field order is the caller's choice, and
+// a large "value" before "name" must not hide the name.
+const maxFrozenBodyScan = 8 << 20
+
+// scanTopLevel reads the top-level members of a JSON object and returns the
+// string values of the wanted keys (the last one wins, as in encoding/json;
+// a wanted key whose value is not a string is absent). It streams: members it
+// does not want are skipped as they are read, so field order and size do not
+// matter. A malformed or truncated body yields what was read before the fault.
+func scanTopLevel(body io.Reader, want ...string) map[string]string {
+	out := map[string]string{}
+	if body == nil {
+		return out
+	}
+	dec := json.NewDecoder(io.LimitReader(body, maxFrozenBodyScan))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return out
+	}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return out
+		}
+		key, _ := kt.(string)
+		wanted := false
+		for _, w := range want {
+			wanted = wanted || w == key
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return out
+		}
+		if !wanted {
+			continue
+		}
+		var str string
+		if json.Unmarshal(v, &str) == nil {
+			out[key] = str
+		} else {
+			delete(out, key)
+		}
+	}
+	return out
+}
 
 // recordFrozenHoneytoken keeps the honeytoken tripwire working during a
 // freeze (review M-3): the vault refuses a frozen request before its own
@@ -124,28 +169,24 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 	agent, purpose := p.Agent, ""
 	var ns, name string
 	if r.Method == http.MethodPost && strings.TrimSuffix(r.URL.Path, "/") == "/v1/secrets" {
-		// set (RGT-548): the name is in the body.
-		var body struct {
-			Name      *string `json:"name"`
-			Namespace *string `json:"namespace"`
-			Agent     *string `json:"agent"`
-			Purpose   *string `json:"purpose"`
-		}
-		if r.Body != nil {
-			_ = json.NewDecoder(io.LimitReader(r.Body, maxFrozenBodyPeek)).Decode(&body)
-		}
-		if body.Name == nil {
+		// set (RGT-548): the name is in the body, wherever the caller put it.
+		body := scanTopLevel(r.Body, "name", "namespace", "agent", "purpose")
+		nm, ok := body["name"]
+		if !ok {
 			return
 		}
-		ns, name = vault.DefaultNamespace, *body.Name
-		if body.Namespace != nil {
-			ns = *body.Namespace
+		ns, name = vault.DefaultNamespace, nm
+		if v, ok := body["namespace"]; ok {
+			ns = v
 		}
-		if p.Legacy && body.Agent != nil {
-			agent = *body.Agent
+		if p.Legacy { // the handler's subject: the claimed agent, else "cli"
+			agent = "cli"
+			if v, ok := body["agent"]; ok {
+				agent = v
+			}
 		}
-		if body.Purpose != nil && *body.Purpose != "" {
-			purpose = *body.Purpose
+		if v := body["purpose"]; v != "" {
+			purpose = v
 		} else {
 			purpose = "write"
 		}
@@ -157,7 +198,10 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 		parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
 		switch {
 		case r.Method == http.MethodGet && len(parts) == 2:
-			agent, purpose = vault.SystemAgent, "fingerprint"
+			purpose = "fingerprint"
+			if agent == "" { // the legacy shared token has no caller identity
+				agent = vault.SystemAgent
+			}
 		case r.Method == http.MethodPost && len(parts) == 3 && parts[2] == "revoke":
 			// RGT-548: the agent is ?agent= (legacy: self-asserted), else the token's.
 			purpose = "revoke"
@@ -168,18 +212,20 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 				}
 			}
 		case r.Method == http.MethodPost && len(parts) == 3 && (parts[2] == "use" || parts[2] == "lease"):
-			var body struct {
-				Agent   *string `json:"agent"`
-				Purpose *string `json:"purpose"`
+			body := scanTopLevel(r.Body, "agent", "purpose")
+			if p.Legacy { // the handler's subject: the claimed agent; lease defaults to "cli"
+				v, claimed := body["agent"]
+				switch {
+				case claimed:
+					agent = v
+				case parts[2] == "lease":
+					agent = "cli"
+				default:
+					return // use without an agent is a 422 before any vault call, not a touch
+				}
 			}
-			if r.Body != nil {
-				_ = json.NewDecoder(io.LimitReader(r.Body, maxFrozenBodyPeek)).Decode(&body)
-			}
-			if p.Legacy && body.Agent != nil {
-				agent = *body.Agent // legacy: the self-asserted subject, as the handler would use
-			}
-			if body.Purpose != nil {
-				purpose = *body.Purpose
+			if v, ok := body["purpose"]; ok {
+				purpose = v
 			} else if parts[2] == "lease" {
 				purpose = LeasePurposeDefault
 			}
@@ -226,7 +272,7 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 	if err != nil {
 		detail += "; the audit row could not be written"
 	}
-	h.notify(ctx, approval.Event{Kind: approval.EventKind("HONEYTOKEN_TRIGGERED"), Agent: agent,
+	h.notify(ctx, approval.Event{Kind: approval.EventHoneytoken, Agent: agent,
 		Detail: detail + suppressedSuffix(suppressed), Time: time.Now()})
 }
 

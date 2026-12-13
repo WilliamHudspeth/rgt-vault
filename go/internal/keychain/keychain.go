@@ -553,18 +553,28 @@ func atomicWrite(path string, data []byte) error {
 	return nil
 }
 
+// linkFile is os.Link; a seam for the test of the no-hard-link fallback.
+var linkFile = os.Link
+
 // atomicWriteNew is atomicWrite that fails with ErrKeychainExists instead of
-// replacing path. The complete temp file is hard-linked to path (link(2)
-// fails with EEXIST if path exists, atomically), so the file is never
-// visible half-written. On a filesystem without hard links it falls back to
-// an O_EXCL create of path itself.
+// replacing path. The complete, fsynced temp file is hard-linked to path
+// (link(2) fails with EEXIST if path exists, atomically), so path is never
+// visible half-written.
+//
+// On a filesystem without hard links (FAT, some network filesystems) the
+// same temp file is renamed onto path instead, after checking that path is
+// absent. The file still appears complete or not at all, but that check and
+// the rename are not one atomic step: the fallback is safe only while no one
+// else can create path in between, which the vault guarantees by holding its
+// per-vault init lock around Create. A crash mid-way leaves, at worst, a
+// stray temp file next to an absent keychain.json, never a torn keychain.json.
 func atomicWriteNew(path string, data []byte) error {
 	tmpName, err := writeTemp(path, data)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(tmpName) }()
-	err = os.Link(tmpName, path)
+	err = linkFile(tmpName, path)
 	switch {
 	case err == nil:
 		syncDir(filepath.Dir(path))
@@ -572,25 +582,13 @@ func atomicWriteNew(path string, data []byte) error {
 	case errors.Is(err, fs.ErrExist):
 		return fmt.Errorf("%w: %s", ErrKeychainExists, path)
 	}
-	// No hard links here (FAT, some network filesystems): O_EXCL still makes
-	// the creation exclusive; only a crash mid-write can leave a short file.
-	f, oerr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
-	if oerr != nil {
-		if errors.Is(oerr, fs.ErrExist) {
-			return fmt.Errorf("%w: %s", ErrKeychainExists, path)
-		}
-		return fmt.Errorf("keychain: create keychain file: %w (link: %v)", oerr, err)
+	if _, lerr := os.Lstat(path); lerr == nil {
+		return fmt.Errorf("%w: %s", ErrKeychainExists, path)
+	} else if !errors.Is(lerr, fs.ErrNotExist) {
+		return fmt.Errorf("keychain: check keychain file: %w (link: %v)", lerr, err)
 	}
-	_, werr := f.Write(data)
-	if werr == nil {
-		werr = f.Sync()
-	}
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
-		_ = os.Remove(path)
-		return fmt.Errorf("keychain: write keychain file: %w", werr)
+	if rerr := os.Rename(tmpName, path); rerr != nil {
+		return fmt.Errorf("keychain: create keychain file: %w (link: %v)", rerr, err)
 	}
 	syncDir(filepath.Dir(path))
 	return nil

@@ -179,8 +179,13 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 	// An approved decoy set is still refused (nothing can be stored under a
 	// decoy's name) and an approved decoy revoke is a no-op. The operator
 	// sees the entry flagged as a decoy in `requests list` (ListRequests).
-	// A lookup error changes nothing: the vault surfaces it.
-	if hit, err := h.Vault.IsHoneytoken(ctx, namespace, name); err == nil && hit && (op == approval.OpSet || op == approval.OpRevoke) {
+	// A failed lookup is logged and the request goes on as for any name (the
+	// vault looks again when the approved operation runs, and refuses with
+	// its own error if it still cannot); it never silently skips the check.
+	hit, err := h.Vault.IsHoneytoken(ctx, namespace, name)
+	if err != nil {
+		log.Printf("WARNING: honeytoken lookup before approval of %s failed, the vault checks again when it runs: %s", op, LogSafe(err.Error()))
+	} else if hit && (op == approval.OpSet || op == approval.OpRevoke) {
 		trip := purpose
 		if trip == "" {
 			trip = "revoke"
@@ -188,10 +193,19 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 				trip = "write"
 			}
 		}
-		if _, err := h.Vault.RecordHoneytokenAccess(context.WithoutCancel(ctx), namespace, name, agent, trip); err != nil {
-			log.Printf("WARNING: honeytoken check before approval failed: %s", LogSafe(err.Error()))
+		// The mark that stops the vault from tripping a second time is set
+		// only once the row is really written: a failed write is retried once
+		// and, if it still fails, left to the vault to write when (and if) the
+		// approved operation runs.
+		_, rerr := h.Vault.RecordHoneytokenAccess(context.WithoutCancel(ctx), namespace, name, agent, trip)
+		if rerr != nil {
+			_, rerr = h.Vault.RecordHoneytokenAccess(context.WithoutCancel(ctx), namespace, name, agent, trip)
 		}
-		ctx = vault.WithHoneytokenRecorded(ctx)
+		if rerr != nil {
+			log.Printf("ERROR: the HONEYTOKEN_TRIGGERED row for %s of a decoy could not be written before approval: %s", op, LogSafe(rerr.Error()))
+		} else {
+			ctx = vault.WithHoneytokenRecorded(ctx)
+		}
 	}
 	req := approval.NewRequest(agent, namespace, name, purpose,
 		approval.WithAction(string(op)), approval.With2FA(require2FA))

@@ -26,6 +26,8 @@ type pendingRequest struct {
 	// Decoy: the secret named is a honeytoken. Shown to the operator only;
 	// the agent that asked sees nothing different (RGT-548).
 	Decoy bool `json:"decoy,omitempty"`
+	// DecoyUnknown: the server could not tell (shown as DECOY? to the operator).
+	DecoyUnknown bool `json:"decoy_unknown,omitempty"`
 }
 
 func (c *cli) fetchRequests() ([]pendingRequest, error) {
@@ -76,8 +78,11 @@ func (c *cli) runRequestsListTo(reqs []pendingRequest) error {
 			safeText(r.ID, maxIDCol), safeText(r.Agent, maxNameCol),
 			safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol),
 			safeText(r.Action, maxNameCol), safeText(r.Purpose, maxDescCol), twoFA, created)
-		if r.Decoy {
+		switch {
+		case r.Decoy:
 			fmt.Fprint(c.stdout, "\tDECOY")
+		case r.DecoyUnknown:
+			fmt.Fprint(c.stdout, "\tDECOY?")
 		}
 		fmt.Fprintln(c.stdout)
 	}
@@ -125,6 +130,9 @@ func (c *cli) onlyPending(verb string, stderr io.Writer) (pendingRequest, error)
 		"  destination:  not part of the request (the server checks the secret's destination list when the action runs)\n",
 		safeText(r.ID, maxIDCol), safeText(r.Agent, maxNameCol), safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol),
 		safeText(r.Action, maxNameCol), safeText(r.Purpose, maxDescCol), twoFA, waiting)
+	if r.DecoyUnknown {
+		fmt.Fprintln(stderr, "  DECOY?:       the server could not check whether this name is a honeytoken; treat it with suspicion")
+	}
 	if r.Decoy {
 		fmt.Fprintln(stderr, "  DECOY:        this name is a honeytoken (the alarm has already been raised); approving cannot store or revoke anything")
 	}

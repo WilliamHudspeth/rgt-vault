@@ -14,7 +14,11 @@ import (
 // client never sees the vault's "Honeytoken access detected: ns/name".
 func TestClassifyNeverNamesAHoneytoken(t *testing.T) {
 	err := fmt.Errorf("Honeytoken access detected: prod/decoy: %w", vault.ErrHoneytoken)
+	before := HoneytokenBackstopHits()
 	ae, ok := classify(err)
+	if HoneytokenBackstopHits() != before+1 {
+		t.Fatal("the backstop did not count itself")
+	}
 	if !ok || ae.Code != http.StatusForbidden || ae.Type != "PolicyDeniedError" {
 		t.Fatalf("classify = %+v, %v", ae, ok)
 	}

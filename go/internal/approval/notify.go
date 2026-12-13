@@ -35,6 +35,11 @@ const (
 	// EventHoneyCapability: a honey (decoy) capability was invoked or probed
 	// (RGT-30, internal/honeycap). Critical.
 	EventHoneyCapability EventKind = "HONEY_CAPABILITY_TRIGGERED"
+	// EventHoneytoken: a honeytoken (decoy secret) was touched (RGT-548).
+	// Not Critical(): an attacker can raise it at will, so it must never use
+	// up the delivery slots a lockout alert needs; the event webhook gives it
+	// a budget of its own.
+	EventHoneytoken EventKind = "HONEYTOKEN_TRIGGERED"
 )
 
 // Critical reports whether the event is one a flood of ordinary events must

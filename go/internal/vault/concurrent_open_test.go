@@ -8,6 +8,7 @@ package vault
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/keychain"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers/providerstest"
 )
 
@@ -291,7 +293,7 @@ func TestFirstOpenerLosesRaceAfterWinnerStoredASecret(t *testing.T) {
 			KDFParams: testParams, RateLimit: 1_000_000}
 	}
 	var won bool
-	testKeychainSeenMissing = func(string) {
+	hook := func(string) {
 		if won {
 			return
 		}
@@ -307,14 +309,42 @@ func TestFirstOpenerLosesRaceAfterWinnerStoredASecret(t *testing.T) {
 			t.Errorf("winner set: %v", err)
 		}
 	}
-	defer func() { testKeychainSeenMissing = nil }()
+	loserCfg := cfg()
+	loserCfg.testKeychainSeenMissing = hook // only the loser has the hook; the winner opens plainly
 
-	loser, err := Open(context.Background(), cfg())
+	loser, err := Open(context.Background(), loserCfg)
 	if err != nil {
 		t.Fatalf("the late opener failed: %v", err)
 	}
 	defer func() { _ = loser.Close() }()
 	if got, err := get(t, loser, "ns", concurrentName(0), 0); err != nil || got != concurrentValue(0) {
 		t.Fatalf("the late opener cannot read the winner's secret: %q, %v", got, err)
+	}
+}
+
+// A truncated keychain.json next to an empty database is not taken for "no
+// keychain yet": Open refuses it (ErrInvalidKeychain) and leaves the file as
+// it found it (PR #88 review).
+func TestOpenRefusesATruncatedKeychain(t *testing.T) {
+	key := bytes.Repeat([]byte{0x3e}, 32)
+	dir := filepath.Join(t.TempDir(), "v")
+	cfg := Config{DBPath: filepath.Join(dir, "vault.db"), Provider: providerstest.NewMemoryFixed(key),
+		PolicyYAML: allowAllPolicy, KDFParams: testParams}
+	v, err := Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kc := v.KeychainPath()
+	_ = v.Close()
+	raw, _ := os.ReadFile(kc)
+	torn := raw[:len(raw)/2]
+	if err := os.WriteFile(kc, torn, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(context.Background(), cfg); !errors.Is(err, keychain.ErrInvalidKeychain) {
+		t.Fatalf("Open with a truncated keychain: %v, want ErrInvalidKeychain", err)
+	}
+	if after, _ := os.ReadFile(kc); !bytes.Equal(after, torn) {
+		t.Fatal("Open changed the truncated keychain.json")
 	}
 }

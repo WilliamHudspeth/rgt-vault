@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
@@ -141,6 +142,35 @@ func (v *Vault) RecordHoneytokenAccess(ctx context.Context, namespace, name, age
 		return nil
 	})
 	return hit, err
+}
+
+// AuditUnlessHoneytoken writes exactly one audit row for a refused request
+// that names (namespace, name): HONEYTOKEN_TRIGGERED (with the alert) when the
+// name is a honeytoken, otherwise the row event describes (secretName,
+// details, agentID). It makes one honeytoken lookup and one write either way,
+// so the refusal of a decoy takes what the refusal of any name takes (a
+// second row for decoys only was a timing tell, RGT-548 review). agent and
+// purpose go into the HONEYTOKEN_TRIGGERED row and the alert. It reports
+// whether the name is a decoy.
+func (v *Vault) AuditUnlessHoneytoken(ctx context.Context, namespace, name, agent, purpose, event string,
+	secretName sql.NullString, details string, agentID sql.NullString) (decoy bool, err error) {
+	valid := validateParams(pNamespace(namespace), pName(name)) == nil
+	err = v.withR(func() error {
+		if valid {
+			hit, err := v.store.IsHoneytoken(ctx, namespace, name)
+			if err != nil {
+				return err
+			}
+			if hit {
+				decoy = true
+				return v.recordTrip(ctx, namespace, name, agent, purpose, 0, 0)
+			}
+		}
+		return v.store.LogAudit(context.WithoutCancel(ctx), store.AuditEvent{
+			Action: event, SecretName: secretName, Details: details, PolicyHash: v.policyHash, AgentID: agentID,
+		})
+	})
+	return decoy, err
 }
 
 // IsHoneytoken reports, read-only, whether (namespace, name) is a

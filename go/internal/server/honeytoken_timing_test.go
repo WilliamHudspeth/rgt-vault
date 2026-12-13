@@ -8,12 +8,37 @@ package server
 // single-threshold guess from one sample (50% = no information).
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 )
+
+// timingN reads RGT_TIMING_N (pairs per case), refusing a value that is not a
+// positive integer instead of measuring nothing.
+func timingN(t *testing.T, def int) int {
+	t.Helper()
+	s := os.Getenv("RGT_TIMING_N")
+	if s == "" {
+		return def
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 2 {
+		t.Fatalf("RGT_TIMING_N=%q: want an integer >= 2", s)
+	}
+	return n
+}
 
 func bestGuessAccuracy(a, b []time.Duration) float64 {
 	type s struct {
@@ -62,10 +87,7 @@ func TestHoneytokenTimingMeasurement(t *testing.T) {
 	if os.Getenv("RGT_TIMING") == "" {
 		t.Skip("measurement only: set RGT_TIMING=1")
 	}
-	n := 5000
-	if s := os.Getenv("RGT_TIMING_N"); s != "" {
-		n, _ = strconv.Atoi(s)
-	}
+	n := timingN(t, 5000)
 	e := newEnv(t, envOpts{policy: honeyPolicy, rateLimit: 1_000_000})
 	for _, ns := range []string{"locked", "open"} {
 		if err := e.stack.Vault.AddHoneytoken(t.Context(), ns, "decoy"); err != nil {
@@ -91,6 +113,113 @@ func TestHoneytokenTimingMeasurement(t *testing.T) {
 			}
 			t.Logf("%-12s %-36s decoy %v  plain %v  best single-shot guess %.1f%%",
 				rt.name, c.label, median(dd), median(pp), 100*bestGuessAccuracy(dd, pp))
+		}
+	}
+}
+
+// timingLimit is the best single-guess accuracy above which the test fails.
+// Quiet machine measurements are 51-56% (the review's flaw was 93%); the limit
+// leaves room for the noise of a loaded CI machine running many packages.
+const timingLimit = 0.65
+
+// RGT-555 review (MED-1): the same question over a real HTTP server, with a
+// per-agent token (which is what exposed the extra audit write on the
+// fingerprint route's own ABAC refusal; the legacy shared token skips that
+// check), in a namespace the agent may use and in one it may not, for every
+// route that takes a name. A single request must not tell a decoy from a
+// missing name or a plain denial better than a clearly-above-chance guess.
+// RGT_TIMING_N pairs per case (default 1500, strictly interleaved).
+func TestHoneytokenTimingOverHTTPPerAgentToken(t *testing.T) {
+	n := timingN(t, 1000)
+	f := newFreezeEnv(t, false, nil, func(o *StackOptions) {
+		o.PolicyFile = writeFile(t, filepath.Join(t.TempDir(), "p.yaml"),
+			"rules:\n  - {effect: allow, agent: \"*\", namespace: open, purpose: \"*\", action: \"*\"}\n")
+		o.RateLimit = 100_000_000
+	})
+	for _, ns := range []string{"locked", "open"} {
+		if err := f.stack.Vault.AddHoneytoken(t.Context(), ns, "decoy"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tok, _, err := f.store.Mint(auth.MintOptions{Agent: "alice", Scopes: []auth.Scope{auth.ScopeAgent, auth.ScopeLease}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(f.h)
+	defer srv.Close()
+	client := srv.Client()
+	do := func(method, path string, body any) int {
+		var rd io.Reader = http.NoBody
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rd = bytes.NewReader(raw)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, rd)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	routes := []struct {
+		name string
+		call func(ns, name string) int
+	}{
+		{"lease", func(ns, name string) int {
+			return do("POST", "/v1/secrets/"+ns+"/"+name+"/lease", map[string]any{"purpose": "p"})
+		}},
+		{"use", func(ns, name string) int {
+			return do("POST", "/v1/secrets/"+ns+"/"+name+"/use", map[string]any{"action": "echo", "purpose": "p"})
+		}},
+		{"revoke", func(ns, name string) int { return do("POST", "/v1/secrets/"+ns+"/"+name+"/revoke", nil) }},
+		{"fingerprint", func(ns, name string) int { return do("GET", "/v1/secrets/"+ns+"/"+name, nil) }},
+		{"set", func(ns, name string) int {
+			return do("POST", "/v1/secrets", map[string]any{"name": name, "value": "x", "namespace": ns, "purpose": "p"})
+		}},
+	}
+	measure := func(call func(ns, name string) int, ns string, n int) float64 {
+		var dd, pp []time.Duration
+		for i := 0; i < 100; i++ { // warm-up
+			call(ns, "decoy")
+			call(ns, fmt.Sprintf("m%d", i%7))
+		}
+		for i := 0; i < n; i++ {
+			for k := 0; k < 2; k++ {
+				s := time.Now()
+				if (k == 0) == (i%2 == 0) {
+					call(ns, "decoy")
+					dd = append(dd, time.Since(s))
+				} else {
+					call(ns, "missing")
+					pp = append(pp, time.Since(s))
+				}
+			}
+		}
+		return bestGuessAccuracy(dd, pp)
+	}
+	only := os.Getenv("RGT_TIMING_ROUTES") // e.g. "revoke,fingerprint"
+	for _, rt := range routes {
+		if only != "" && !strings.Contains(only, rt.name) {
+			continue
+		}
+		for _, c := range []struct{ label, ns string }{{"allowed", "open"}, {"denied", "locked"}} {
+			if rt.name == "set" && c.ns == "open" {
+				continue // by design: a set cannot pretend (refused vs stored)
+			}
+			acc := measure(rt.call, c.ns, n)
+			if acc >= timingLimit { // noise on a busy machine: once more, with more samples
+				acc = measure(rt.call, c.ns, 2*n)
+			}
+			t.Logf("HTTP per-agent %-11s %-7s best single-shot guess %.1f%%", rt.name, c.label, 100*acc)
+			if acc >= timingLimit {
+				t.Errorf("%s in the %s namespace: a decoy is told from a plain name by its timing, %.1f%% of single guesses", rt.name, c.label, 100*acc)
+			}
 		}
 	}
 }

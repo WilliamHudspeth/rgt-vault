@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
@@ -62,6 +63,8 @@ type envOpts struct {
 	approvalTTL int // seconds
 	// destinations is the serve --destinations mode (zero = enforce).
 	destinations actions.DestinationMode
+	// freezeFile, when set, gives the stack a kill switch watching that file.
+	freezeFile string
 }
 
 type testEnv struct {
@@ -107,6 +110,8 @@ func newEnv(t *testing.T, o envOpts) *testEnv {
 		RateLimit:       o.rateLimit,
 		KDFParams:       testKDF,
 		Destinations:    o.destinations,
+		FreezeFile:      o.freezeFile,
+		FreezePoll:      10 * time.Millisecond,
 	}
 	if so.MasterProvider == nil {
 		so.MasterProvider = providerstest.NewMemory()
@@ -153,6 +158,9 @@ func newEnv(t *testing.T, o envOpts) *testEnv {
 		Vault: stack.Vault, AgentTokens: agentStore, LegacyPrivilegedRoutes: true, Broker: stack.Broker,
 		Actions: stack.Actions, Capabilities: stack.Capabilities,
 		MaxBodyBytes: o.maxBody, AllowedOrigins: o.origins,
+	}
+	if o.freezeFile != "" {
+		cfg.Freeze = stack.Freeze
 	}
 	if o.operator {
 		opStore, opTok := newToken(t, filepath.Join(dir, "operator.token"))

@@ -181,7 +181,10 @@ const (
 	// (version 0: the newest ACTIVE version).
 	LookupSecret LookupKind = iota + 1
 	// LookupRevoke runs the UPDATE RevokeSecret runs for a name with no
-	// ACTIVE version: it matches nothing and changes nothing.
+	// ACTIVE version: it matches nothing and changes nothing. The condition is
+	// `version < 0`, not a constant `0`, so that the statement is planned and run
+	// like the real one (a constant-false UPDATE is skipped outright, and its
+	// speed told a decoy apart under the race detector).
 	LookupRevoke
 )
 
@@ -195,7 +198,7 @@ func (s *Store) LogAuditWithLookup(ctx context.Context, ev AuditEvent, kind Look
 		switch kind {
 		case LookupRevoke:
 			if _, err := tx.ExecContext(ctx,
-				"UPDATE secrets SET status = 'REVOKED' WHERE namespace = ? AND name = ? AND status = 'ACTIVE' AND 0",
+				"UPDATE secrets SET status = 'REVOKED' WHERE namespace = ? AND name = ? AND status = 'ACTIVE' AND version < 0",
 				namespace, name); err != nil {
 				return err
 			}

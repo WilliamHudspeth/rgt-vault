@@ -24,10 +24,16 @@ import (
 // (approval.EventHoneyCapability): they are Critical, but an attacker can
 // raise them at will, so they must never use up the slots a lockout or
 // self-approval alert needs.
+// maxHoneytokenInFlight is a FOURTH budget, only for honeytoken touches
+// (approval.EventHoneytoken): not Critical either, so a decoy-touch flood
+// cannot crowd out a lockout alert, and not shared with the honey
+// capabilities, so neither flood drops the other's alert, nor is the alert
+// dropped behind ordinary events.
 const (
-	maxEventsInFlight   = 8
-	maxCriticalInFlight = 4
-	maxHoneyInFlight    = 2
+	maxEventsInFlight     = 8
+	maxCriticalInFlight   = 4
+	maxHoneyInFlight      = 2
+	maxHoneytokenInFlight = 2
 )
 
 // EventWebhook is an approval.Notifier that POSTs each security event to a
@@ -50,6 +56,7 @@ type EventWebhook struct {
 	sem      chan struct{}
 	critSem  chan struct{}
 	honeySem chan struct{}
+	tokenSem chan struct{}
 	logf     func(format string, args ...any)
 	// done is signalled after each delivery attempt (tests).
 	done chan struct{}
@@ -77,7 +84,7 @@ func NewEventWebhook(rawURL string, allowRemote bool, opts ...EventWebhookOption
 		return nil, errors.New("security webhook url must be an absolute http(s) URL")
 	}
 	w := &EventWebhook{url: rawURL, timeout: DefaultWebhookTimeout, sem: make(chan struct{}, maxEventsInFlight), critSem: make(chan struct{}, maxCriticalInFlight),
-		honeySem: make(chan struct{}, maxHoneyInFlight), logf: log.Printf}
+		honeySem: make(chan struct{}, maxHoneyInFlight), tokenSem: make(chan struct{}, maxHoneytokenInFlight), logf: log.Printf}
 	for _, o := range opts {
 		o(w)
 	}
@@ -112,6 +119,8 @@ func (w *EventWebhook) Notify(_ context.Context, e approval.Event) {
 	switch {
 	case e.Kind == approval.EventHoneyCapability:
 		sem = w.honeySem
+	case e.Kind == approval.EventHoneytoken:
+		sem = w.tokenSem
 	case e.Kind.Critical():
 		sem = w.critSem
 	}

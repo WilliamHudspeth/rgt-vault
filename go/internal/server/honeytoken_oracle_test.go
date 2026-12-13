@@ -7,16 +7,22 @@ package server
 // tripped by every one of those routes, not only by the reads.
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
 
@@ -93,6 +99,12 @@ func TestHoneytokenAnswersLikeMissingOrDeniedOnEveryRoute(t *testing.T) {
 	for _, rt := range honeyRoutes() {
 		t.Run(rt.name, func(t *testing.T) {
 			e := newEnv(t, envOpts{policy: honeyPolicy})
+			backstop := handlers.HoneytokenBackstopHits()
+			defer func() {
+				if n := handlers.HoneytokenBackstopHits() - backstop; n != 0 {
+					t.Errorf("%s: %d honeytoken refusals reached the generic error mapping (a route must answer its own)", rt.name, n)
+				}
+			}()
 			trips := func() int { return countRows(e.auditRows(""), "HONEYTOKEN_TRIGGERED") }
 
 			// References: a name nobody registered, in the denied and in the
@@ -391,5 +403,251 @@ func TestHoneytokenRaisesASecurityEvent(t *testing.T) {
 	}
 	if n := f.h2Env.notes.count("HONEYTOKEN_TRIGGERED"); n != 1 {
 		t.Fatalf("the freeze gate's own event: %d, want 1", n)
+	}
+}
+
+// RGT-548 review (LOW-1): a fingerprint probe is attributed to the caller:
+// two agents touching the same decoy in one window are two alerts and two rows,
+// each naming its own agent (they were both "system", and coalesced into one).
+func TestFingerprintOfDecoyIsAttributedToTheCaller(t *testing.T) {
+	f := newFreezeEnv(t, false, nil, nil)
+	if err := f.stack.Vault.AddHoneytoken(t.Context(), "prod", "decoy"); err != nil {
+		t.Fatal(err)
+	}
+	bob, _, err := f.store.Mint(auth.MintOptions{Agent: "bob", Scopes: []auth.Scope{auth.ScopeAgent}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.do("GET", "/v1/secrets/prod/decoy", f.alice, nil)
+	f.do("GET", "/v1/secrets/prod/decoy", bob, nil)
+	f.notes.mu.Lock()
+	evs := append([]approval.Event(nil), f.notes.events...)
+	f.notes.mu.Unlock()
+	if len(evs) != 2 || evs[0].Agent != "alice" || evs[1].Agent != "bob" {
+		t.Fatalf("events: %+v", evs)
+	}
+	rows := f.rows("HONEYTOKEN_TRIGGERED")
+	if len(rows) != 2 || !strings.Contains(rows[0].details, `"agent": "alice"`) || !strings.Contains(rows[1].details, `"agent": "bob"`) {
+		t.Fatalf("rows: %+v", rows)
+	}
+}
+
+// The alerter's table is bounded (review LOW-3): with a caller that can claim
+// any number of agent names, every touch is still alerted, none of them scans
+// a full table, and the same agent and decoy inside one window are coalesced
+// with the count reported on the next touch after the window.
+func TestHoneytokenAlerterIsBounded(t *testing.T) {
+	var events []approval.Event
+	now := time.Unix(1_700_000_000, 0)
+	a := newHoneytokenAlerterAt(approval.NotifierFunc(func(_ context.Context, e approval.Event) { events = append(events, e) }),
+		func() time.Time { return now })
+	trip := func(agent string) {
+		a(context.Background(), vault.HoneytokenTrip{Namespace: "ns", Name: "decoy", Agent: agent, Purpose: "p"})
+	}
+	// Coalescing and the suppressed count.
+	trip("alice")
+	trip("alice")
+	trip("alice")
+	if len(events) != 1 {
+		t.Fatalf("events in one window: %d, want 1", len(events))
+	}
+	now = now.Add(honeytokenAlertWindow + time.Second)
+	trip("alice")
+	if len(events) != 2 || !strings.Contains(events[1].Detail, "2 more suppressed") {
+		t.Fatalf("after the window: %+v", events)
+	}
+	// 40,000 distinct agents in one window: all alerted, and fast (the table
+	// was swept on every touch once full: 10 s for this loop).
+	events = events[:0]
+	start := time.Now()
+	for i := 0; i < 40000; i++ {
+		trip("agent-" + strconv.Itoa(i) + strings.Repeat("x", 100))
+	}
+	if el := time.Since(start); el > 3*time.Second {
+		t.Errorf("40,000 distinct agents took %v", el)
+	}
+	if len(events) != 40000 {
+		t.Errorf("events: %d, want one per distinct agent", len(events))
+	}
+	// The table did not keep growing: a key remembered early is still
+	// coalesced, one that arrived after the table was full was never stored,
+	// so its repeat is alerted again (never lose an alert).
+	trip("agent-0" + strings.Repeat("x", 100))
+	if len(events) != 40000 {
+		t.Errorf("a remembered key was alerted twice in a window")
+	}
+	trip("agent-39999" + strings.Repeat("x", 100))
+	if len(events) != 40001 {
+		t.Errorf("a key that arrived after the table was full was not alerted on repeat")
+	}
+}
+
+// Every request is audited in the same way whether it names a decoy or any
+// other name: the same rows, except that the one row a refusal or a missing
+// lookup writes (POLICY_DENIED, GET_SECRET_FAILED, REVOKE_SECRET, AUTHZ_DENIED)
+// is HONEYTOKEN_TRIGGERED for a decoy, never in addition to it (review: the
+// extra POLICY_DENIED row on a denied decoy was untested).
+func TestHoneytokenWritesTheSameRowsAsAnyName(t *testing.T) {
+	stand := map[string]bool{"POLICY_DENIED": true, "GET_SECRET_FAILED": true, "REVOKE_SECRET": true, "AUTHZ_DENIED": true}
+	shape := func(actions []string) string {
+		var out []string
+		n := 0
+		for _, a := range actions {
+			if a == "HONEYTOKEN_TRIGGERED" || stand[a] {
+				a = "ROW"
+				n++
+			}
+			out = append(out, a)
+		}
+		sort.Strings(out)
+		return fmt.Sprint(n, out)
+	}
+	delta := func(e *testEnv, call func()) []string {
+		before := len(e.auditRows(""))
+		call()
+		rows := e.auditRows("")
+		var out []string
+		for _, r := range rows[:len(rows)-before] {
+			out = append(out, fmt.Sprint(r["action"]))
+		}
+		return out
+	}
+	for _, rt := range honeyRoutes() {
+		if rt.name == "set" {
+			continue
+		}
+		for _, ns := range []string{"open", "locked"} {
+			t.Run(rt.name+"/"+ns, func(t *testing.T) {
+				e := newEnv(t, envOpts{policy: honeyPolicy})
+				if err := e.stack.Vault.AddHoneytoken(t.Context(), ns, "decoy"); err != nil {
+					t.Fatal(err)
+				}
+				plain := delta(e, func() { rt.call(e, ns, "plain") })
+				decoy := delta(e, func() { rt.call(e, ns, "decoy") })
+				if shape(decoy) != shape(plain) {
+					t.Errorf("decoy wrote %v, a plain name writes %v", decoy, plain)
+				}
+				if countHoneyActions(decoy) != 1 {
+					t.Errorf("decoy rows %v: want exactly one HONEYTOKEN_TRIGGERED", decoy)
+				}
+			})
+		}
+	}
+	// Per-agent tokens: the fingerprint route's own ABAC refusal.
+	f := newFreezeEnv(t, false, nil, func(o *StackOptions) {
+		o.PolicyFile = writeFile(t, filepath.Join(t.TempDir(), "p.yaml"),
+			"rules:\n  - {effect: allow, agent: \"*\", namespace: open, purpose: \"*\", action: \"*\"}\n")
+	})
+	if err := f.stack.Vault.AddHoneytoken(t.Context(), "locked", "decoy"); err != nil {
+		t.Fatal(err)
+	}
+	count := func(path string) []string {
+		before := len(f.audit())
+		f.do("GET", path, f.alice, nil)
+		var out []string
+		for _, r := range f.audit()[before:] {
+			out = append(out, r.action)
+		}
+		return out
+	}
+	plain, decoy := count("/v1/secrets/locked/plain"), count("/v1/secrets/locked/decoy")
+	if shape(decoy) != shape(plain) || countHoneyActions(decoy) != 1 {
+		t.Errorf("per-agent fingerprint: decoy wrote %v, a plain name writes %v", decoy, plain)
+	}
+}
+
+func countHoneyActions(a []string) int {
+	n := 0
+	for _, x := range a {
+		if x == "HONEYTOKEN_TRIGGERED" {
+			n++
+		}
+	}
+	return n
+}
+
+// RGT-548 review (Kilo): the frozen-vault tripwire must find the secret name
+// wherever the caller put it in the JSON body: a large "value" (or "params")
+// before the name must not hide it.
+func TestFreezeHoneytokenNameAfterALargeValue(t *testing.T) {
+	f := newFreezeEnv(t, false, nil, nil)
+	if err := f.stack.Vault.AddHoneytoken(t.Context(), "prod", "decoy"); err != nil {
+		t.Fatal(err)
+	}
+	f.freeze()
+	big := strings.Repeat("A", 200<<10)
+	body := func(format string) json.RawMessage { return json.RawMessage(fmt.Sprintf(format, big)) }
+	c, m, _ := f.do("POST", "/v1/secrets", f.alice,
+		body(`{"value":"%s","purpose":"ci","namespace":"prod","name":"decoy"}`))
+	wantFrozen(t, "set, name after a 200 KiB value", c, m)
+	c, m, _ = f.do("POST", "/v1/secrets/prod/decoy/use", f.alice,
+		body(`{"action":"echo","params":{"message":"%s"},"purpose":"late"}`))
+	wantFrozen(t, "use, purpose after 200 KiB of params", c, m)
+	rows := f.rows("HONEYTOKEN_TRIGGERED")
+	if len(rows) != 2 || !strings.Contains(rows[0].details, `"purpose": "ci"`) || !strings.Contains(rows[1].details, `"purpose": "late"`) {
+		t.Fatalf("HONEYTOKEN_TRIGGERED rows: %+v", rows)
+	}
+}
+
+// Legacy shared token while frozen: the agent in the row is the one the
+// unfrozen handler would have used (the claimed one, else "cli" for set and
+// lease), not an empty string.
+func TestFreezeHoneytokenLegacyAgentDefaults(t *testing.T) {
+	e := newEnv(t, envOpts{freezeFile: filepath.Join(privateDir(t), "freeze")})
+	if err := e.stack.Vault.AddHoneytoken(t.Context(), "prod", "decoy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.stack.Freeze.FreezeFile(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100 && !e.stack.Freeze.Frozen(); i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !e.stack.Freeze.Frozen() {
+		t.Fatal("the vault did not freeze")
+	}
+	e.agent("POST", "/v1/secrets", map[string]any{"name": "decoy", "value": "x", "namespace": "prod"})
+	e.agent("POST", "/v1/secrets", map[string]any{"name": "decoy", "value": "x", "namespace": "prod", "agent": "mallory", "purpose": "p"})
+	e.agent("POST", "/v1/secrets/prod/decoy/lease", map[string]any{"purpose": "p"})
+	e.agent("POST", "/v1/secrets/prod/decoy/revoke", nil)
+	var agents []string
+	for _, r := range e.auditRows("") {
+		if r["action"] == "HONEYTOKEN_TRIGGERED" {
+			var d struct {
+				Agent string `json:"agent"`
+			}
+			_ = json.Unmarshal([]byte(fmt.Sprint(r["details"])), &d)
+			agents = append(agents, d.Agent)
+		}
+	}
+	sort.Strings(agents)
+	if fmt.Sprint(agents) != "[cli cli mallory system]" {
+		t.Fatalf("agents recorded while frozen: %v, want set->cli, lease->cli, claimed mallory, revoke->system", agents)
+	}
+}
+
+// When the operator's list cannot tell whether a queue entry names a decoy
+// (the lookup failed), the entry says so ("decoy_unknown"); it is never listed
+// as an ordinary name (PR #88 review).
+func TestRequestsListSaysWhenTheDecoyLookupFailed(t *testing.T) {
+	e := newEnv(t, envOpts{policy: honeyPolicy, approval: true, operator: true})
+	tk, err := e.stack.Broker.Submit(approval.NewRequest("bot", "open", "some-name", "p", approval.WithAction("read")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.stack.Broker.Deny(tk.ID(), "test over", "operator"); tk.Wait(context.Background()) }()
+	_, m, _ := e.call("GET", "/v1/requests", e.opTok, nil)
+	entry := m["requests"].([]any)[0].(map[string]any)
+	if entry["decoy"] != nil || entry["decoy_unknown"] != nil {
+		t.Fatalf("an ordinary entry carries a decoy flag: %v", entry)
+	}
+	db := e.rawDB()
+	if _, err := db.Exec(`ALTER TABLE honeytokens RENAME TO honeytokens_gone`); err != nil {
+		t.Fatal(err)
+	}
+	_, m, _ = e.call("GET", "/v1/requests", e.opTok, nil)
+	entry = m["requests"].([]any)[0].(map[string]any)
+	if entry["decoy_unknown"] != true || entry["decoy"] != nil {
+		t.Fatalf("a failed lookup was listed as an ordinary name: %v", entry)
 	}
 }

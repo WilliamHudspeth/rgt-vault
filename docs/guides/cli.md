@@ -273,7 +273,7 @@ and remove writes `HONEYTOKEN_ADDED` / `HONEYTOKEN_REMOVED` to the audit log.
   explicit `Honeytoken access detected` text. Under approval (`--require-approval`, or
   `--require-approval-for set|revoke`) a decoy is parked for the operator like any other name (an
   instant answer would single it out), but the wire trips first, and `requests list` and the TUI flag
-  the entry `DECOY` for the operator; after approval a decoy `set` is refused and a decoy `revoke` is
+  the entry `DECOY` (or `DECOY?` when the lookup failed) for the operator; after approval a decoy `set` is refused and a decoy `revoke` is
   a no-op. Besides the audit row, a touch raises a `HONEYTOKEN_TRIGGERED` security event (serve log and
   `--security-webhook`), at most one per agent and decoy per 10 seconds.
 

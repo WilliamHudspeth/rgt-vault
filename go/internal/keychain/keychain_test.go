@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -906,5 +907,64 @@ func TestCreateFileMatchesInitialize(t *testing.T) {
 	}
 	if _, err := New(p).Load([]byte("m"), "v", 3); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Without hard links (the link call fails with anything but EEXIST), Create
+// still publishes keychain.json complete or not at all: it never writes the
+// final path in place, so a crash cannot leave a torn file the next open
+// would trust (PR #88 review).
+func TestCreateWithoutHardLinks(t *testing.T) {
+	old := linkFile
+	linkFile = func(string, string) error { return &os.LinkError{Op: "link", Err: syscall.EPERM} }
+	defer func() { linkFile = old }()
+
+	p := filepath.Join(t.TempDir(), FileName)
+	dek, err := New(p).Create([]byte("m"), "v", 1, small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := New(p).Load([]byte("m"), "v", 1); err != nil || !bytes.Equal(got, dek) {
+		t.Fatalf("the created keychain does not open: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o600 {
+			t.Fatalf("mode %v", fi.Mode().Perm())
+		}
+	}
+	if ents, _ := os.ReadDir(filepath.Dir(p)); len(ents) != 1 {
+		t.Fatalf("directory holds %d entries after Create, want only %s", len(ents), FileName)
+	}
+	before, _ := os.ReadFile(p)
+	if _, err := New(p).Create([]byte("m"), "v", 1, small); !errors.Is(err, ErrKeychainExists) {
+		t.Fatalf("second Create: %v, want ErrKeychainExists", err)
+	}
+	if after, _ := os.ReadFile(p); !bytes.Equal(before, after) {
+		t.Fatal("the fallback replaced an existing keychain.json")
+	}
+	if ents, _ := os.ReadDir(filepath.Dir(p)); len(ents) != 1 {
+		t.Fatalf("a refused Create left %d entries", len(ents))
+	}
+}
+
+// A keychain.json that is cut short (a crash while it was written by some
+// other tool, a bad copy) is refused with ErrInvalidKeychain, never trusted
+// and never replaced.
+func TestLoadRefusesATruncatedKeychain(t *testing.T) {
+	p := filepath.Join(t.TempDir(), FileName)
+	if _, err := New(p).Create([]byte("m"), "v", 1, small); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(p)
+	for _, n := range []int{0, 1, len(raw) / 2, len(raw) - 1} {
+		if err := os.WriteFile(p, raw[:n], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New(p).Load([]byte("m"), "v", 1); err == nil {
+			t.Fatalf("a keychain cut at %d of %d bytes was accepted", n, len(raw))
+		}
+		if _, err := New(p).Create([]byte("m"), "v", 1, small); !errors.Is(err, ErrKeychainExists) {
+			t.Fatalf("Create over a truncated keychain: %v, want ErrKeychainExists (never replaced)", err)
+		}
 	}
 }

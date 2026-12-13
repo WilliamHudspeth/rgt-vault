@@ -105,16 +105,20 @@ still trips it, and refuses the operation. Every vault entry point that takes a 
 | import / export | no | operator-only offline actions; `import` replaces the decoy list with the payload's |
 
 Python tripped on lease and fingerprint only; revoke and set are Go-only additions (the Python line is frozen).
-While the vault is frozen, the freeze gate records the same row for all five named routes before it answers 503.
+While the vault is frozen, the freeze gate records the same row for all five named routes before it answers 503; it reads
+the whole request body to find the name, so the order of the JSON fields (a large `value` before `name`) cannot hide it.
 With approval required (reads under `--require-approval`, or `--require-approval-for set|revoke`), a decoy is parked
 in the operator's queue like any other name, so the wait cannot tell it apart; the wire trips first, and the
-`requests list` entry (CLI, TUI, `GET /v1/requests`, operator scope only) is flagged as a decoy. After approval a
+`requests list` entry (CLI, TUI, `GET /v1/requests`, operator scope only) is flagged as a decoy (`DECOY?` / `decoy_unknown`
+when the lookup itself failed, never listed as an ordinary name). After approval a
 decoy `set` is refused (it stores nothing), a decoy `revoke` is a no-op, and a decoy lease or `use` is "not found".
 Only an operation the policy would deny is refused without waiting, as for any name.
 
 A touch of a decoy writes the `HONEYTOKEN_TRIGGERED` audit row **and** raises a security event of the same name
 (the `security event HONEYTOKEN_TRIGGERED` line in the serve log, and `--security-webhook`), at most one per agent
-and decoy per 10 seconds, the rest counted in the next one. The audit row alone is written by the offline CLI.
+and decoy per 10 seconds, the rest counted in the next one (a fingerprint probe is attributed to the calling
+agent). The webhook delivers it from a budget of its own (not the Critical one, which a decoy-touch flood must not use
+up, and not the ordinary one, which a flood of other events would exhaust). The audit row alone is written by the offline CLI.
 
 A decoy's answer is not an oracle (RGT-555). After tripping the wire the vault answers what the route would answer
 if the decoy did not exist, with the same status, class, message and headers (only the incident id differs): for an

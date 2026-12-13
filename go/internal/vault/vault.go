@@ -90,6 +90,12 @@ type Config struct {
 	// It raises the security alert; it must not block for long, panic, or
 	// call back into the vault.
 	OnHoneytoken func(ctx context.Context, trip HoneytokenTrip)
+
+	// testKeychainSeenMissing, set only by this package's tests (it is
+	// unexported, so no other package can), runs in load() right after
+	// keychain.json was seen missing, before the init lock is taken: the
+	// moment another process may create the vault (RGT-549 ordering test).
+	testKeychainSeenMissing func(keychainPath string)
 	// KDFParams are the Argon2 parameters used when a keychain is created or
 	// re-wrapped. Zero means kdf.DefaultParams() (what Python always writes).
 	// Loading always uses the parameters stored in keychain.json.
@@ -111,6 +117,7 @@ type Vault struct {
 	honey              HoneyDetector
 	honeyLimit         *honeyLimiter
 	onHoneytoken       func(ctx context.Context, trip HoneytokenTrip)
+	seenMissingHook    func(keychainPath string) // Config.testKeychainSeenMissing
 	provider           MasterProvider
 	kdfParams          kdf.Params
 	vaultID            string
@@ -146,11 +153,6 @@ type Vault struct {
 	testAfterCommit     func()
 	testMasterPreCommit func() error // RotateMaster: after the re-wrap, before the commit
 }
-
-// testKeychainSeenMissing, set only by tests, runs in load() right after
-// keychain.json was seen missing, before the init lock is taken: the moment
-// another process may create the vault (RGT-549 ordering test).
-var testKeychainSeenMissing func(keychainPath string)
 
 // Open runs the cryptographic self-test, opens (creating if needed) the
 // database, and loads the DEK, creating a new keychain only when
@@ -204,6 +206,7 @@ func Open(ctx context.Context, cfg Config) (*Vault, error) {
 		honey:              cfg.HoneyCapabilities,
 		honeyLimit:         newHoneyLimiter(),
 		onHoneytoken:       cfg.OnHoneytoken,
+		seenMissingHook:    cfg.testKeychainSeenMissing,
 		provider:           cfg.Provider,
 		kdfParams:          cfg.KDFParams,
 		keychainPath:       filepath.Join(filepath.Dir(dbPath), keychain.FileName),
@@ -262,8 +265,8 @@ func (v *Vault) load(ctx context.Context) error {
 	switch {
 	case statErr == nil:
 	case errors.Is(statErr, fs.ErrNotExist):
-		if testKeychainSeenMissing != nil {
-			testKeychainSeenMissing(v.keychainPath)
+		if v.seenMissingHook != nil {
+			v.seenMissingHook(v.keychainPath)
 		}
 		// RGT-549: two processes can both see "no keychain.json" for the same
 		// new vault. Everything that decides what a missing keychain means

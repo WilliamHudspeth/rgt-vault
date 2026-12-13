@@ -242,3 +242,75 @@ func TestEventWebhookRemoteRefusedWithoutAllowRemote(t *testing.T) {
 		t.Fatalf("allowRemote=true was still refused by netguard: %v", err)
 	}
 }
+
+// RGT-548 review: a honeytoken alert has a delivery budget of its own. Behind
+// a slow receiver with every ordinary slot busy it is still delivered, a flood
+// of them never takes a slot a lockout, auto-denial or self-approval alert
+// needs, and neither it nor the honey-capability alert drops the other's.
+func TestEventWebhookHoneytokenHasItsOwnBudget(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	got := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		mu.Lock()
+		got[fmt.Sprint(m["event"])]++
+		mu.Unlock()
+		<-release
+	}))
+	defer srv.Close()
+	w, _ := NewEventWebhook(srv.URL, false, WithEventTimeout(10*time.Second))
+	dropped := map[string]int{}
+	var dmu sync.Mutex
+	w.logf = func(f string, a ...any) {
+		if strings.Contains(f, "dropped") {
+			dmu.Lock()
+			dropped[fmt.Sprint(a[0])]++
+			dmu.Unlock()
+		}
+	}
+	for i := 0; i < maxEventsInFlight; i++ { // every ordinary slot busy
+		w.Notify(context.Background(), approval.Event{Kind: approval.EventThrottled})
+	}
+	w.Notify(context.Background(), approval.Event{Kind: approval.EventHoneytoken, Agent: "x"}) // must get its slot
+	for i := 0; i < 50; i++ {                                                                  // the decoy-touch flood
+		w.Notify(context.Background(), approval.Event{Kind: approval.EventHoneytoken, Agent: "x"})
+	}
+	for _, k := range []approval.EventKind{approval.EventLockout, approval.EventAutoDenied, approval.EventSeparation, approval.EventHoneyCapability} {
+		w.Notify(context.Background(), approval.Event{Kind: k})
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := 0
+		for _, c := range got {
+			n += c
+		}
+		mu.Unlock()
+		if n >= maxEventsInFlight+maxHoneytokenInFlight+4 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(release)
+	mu.Lock()
+	defer mu.Unlock()
+	if got["HONEYTOKEN_TRIGGERED"] != maxHoneytokenInFlight {
+		t.Errorf("honeytoken alerts delivered: %d, want its own budget of %d (all: %v)", got["HONEYTOKEN_TRIGGERED"], maxHoneytokenInFlight, got)
+	}
+	for _, k := range []string{"APPROVAL_LOCKOUT", "APPROVAL_AUTO_DENIED", "APPROVAL_SOD_DENIED", "HONEY_CAPABILITY_TRIGGERED"} {
+		if got[k] != 1 {
+			t.Errorf("%s delivered %d times (all: %v)", k, got[k], got)
+		}
+	}
+	dmu.Lock()
+	defer dmu.Unlock()
+	if dropped["HONEYTOKEN_TRIGGERED"] != 51-maxHoneytokenInFlight {
+		t.Errorf("honeytoken drops = %d, want %d", dropped["HONEYTOKEN_TRIGGERED"], 51-maxHoneytokenInFlight)
+	}
+	if dropped["APPROVAL_LOCKOUT"]+dropped["APPROVAL_AUTO_DENIED"]+dropped["APPROVAL_SOD_DENIED"]+dropped["HONEY_CAPABILITY_TRIGGERED"] != 0 {
+		t.Errorf("another alert was dropped: %v", dropped)
+	}
+}

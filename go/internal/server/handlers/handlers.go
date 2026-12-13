@@ -16,7 +16,6 @@
 package handlers
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -674,17 +673,27 @@ func (h *Handlers) GetSecret(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if d := h.Vault.Policy().Evaluate(p.Agent, namespace, purpose, "read"); !d.Allowed {
-			h.AuditDenied(r, p, "policy denies fingerprint of "+namespace+"/"+name)
-			// A decoy probed from a namespace the agent may not read still
-			// trips the wire (RGT-548); the answer is the same 404.
-			if _, err := h.Vault.RecordHoneytokenAccess(context.WithoutCancel(r.Context()), namespace, name, p.Agent, "fingerprint"); err != nil {
-				log.Printf("WARNING: honeytoken check on a denied fingerprint failed: %s", LogSafe(err.Error()))
+			// ONE vault call: one honeytoken lookup and one audit row, which
+			// is HONEYTOKEN_TRIGGERED (and the alert) for a decoy and the
+			// AUTHZ_DENIED row for any other name. A decoy probed from a
+			// namespace the agent may not read still trips the wire
+			// (RGT-548), at the cost of a plain denial, with the same 404.
+			details := "token=" + p.TokenID + " ip=" + ClientIP(r) + " " + r.Method + " " + AuditPath(r) +
+				" reason=policy denies fingerprint of " + namespace + "/" + name
+			agentID := sql.NullString{String: p.Agent, Valid: p.Agent != ""}
+			if _, err := h.Vault.AuditUnlessHoneytoken(r.Context(), namespace, name, p.Agent, "fingerprint",
+				EventAuthzDenied, sql.NullString{}, details, agentID); err != nil {
+				log.Printf("ERROR: writing the fingerprint denial audit row: %s", LogSafe(err.Error()))
 			}
 			writeError(w, r, errSecretNotFound)
 			return
 		}
 	}
-	fp, err := h.Vault.Fingerprint(r.Context(), namespace, name, int64(version))
+	fpAgent := p.Agent
+	if fpAgent == "" {
+		fpAgent = vault.SystemAgent // legacy shared token: no caller identity
+	}
+	fp, err := h.Vault.FingerprintAs(r.Context(), fpAgent, namespace, name, int64(version))
 	if errors.Is(err, vault.ErrNotFound) || errors.Is(err, vault.ErrHoneytoken) {
 		// A decoy answers like a missing or refused secret (RGT-548/555);
 		// the vault has already written HONEYTOKEN_TRIGGERED.
@@ -1083,7 +1092,12 @@ func (h *Handlers) ListRequests(w http.ResponseWriter, r *http.Request) {
 		// For the operator only (this route is operator-scoped): the entry
 		// names a honeytoken. The agent's answers and the queue shape are
 		// identical to those for any other name (RGT-548).
-		if hit, err := h.Vault.IsHoneytoken(r.Context(), p.Namespace, p.SecretName); err == nil && hit {
+		// When the lookup fails the entry says so ("decoy_unknown"): never
+		// listed as an ordinary name.
+		if hit, err := h.Vault.IsHoneytoken(r.Context(), p.Namespace, p.SecretName); err != nil {
+			log.Printf("WARNING: honeytoken lookup for the request list failed: %s", LogSafe(err.Error()))
+			entry["decoy_unknown"] = true
+		} else if hit {
 			entry["decoy"] = true
 		}
 		out = append(out, entry)

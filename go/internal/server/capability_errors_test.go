@@ -15,6 +15,7 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/capabilities"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
 
@@ -309,6 +310,12 @@ func TestCapabilityListNamespaceWideLeaseDeny(t *testing.T) {
 // denial when it may not; the vault raises its alarm in both.
 func TestHoneytokenLooksLikeMissingOrDeniedOnCapabilityPath(t *testing.T) {
 	e := newCapErrEnv(t)
+	backstop := handlers.HoneytokenBackstopHits()
+	defer func() {
+		if handlers.HoneytokenBackstopHits() != backstop {
+			t.Error("a honeytoken refusal reached the generic error mapping")
+		}
+	}()
 	for _, ns := range []string{"locked", "open"} {
 		if err := e.stack.Vault.Store().AddHoneytoken(context.Background(), ns, "trap"); err != nil {
 			t.Fatal(err)
