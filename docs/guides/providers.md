@@ -310,6 +310,32 @@ file, so for the length of the call the plaintext exists in a scratch directory 
   `.rgt-rotate-*` directory next to the old ones (they must be on the same file system for the atomic rename) and
   uses the `<priv>.rgt-installing` / `<priv>.rgt-installed` roll-back/roll-forward protocol of RGT-562 unchanged.
 
+## macOS: the Keychain (`platform`, and `keyring` on a Mac)
+
+Both providers drive `/usr/bin/security` (absolute path, never `$PATH`): `find-generic-password -w` to read, and
+`security -i` with the command on stdin to write (the secret never appears in a process's argv).
+
+* **Writes never change an item's access list (RGT-507).** Earlier builds added `-T /usr/bin/security`. On a new item
+  that was redundant (the creating tool is trusted already), but `add-generic-password -U -T ...` on an **existing**
+  item rewrites its ACL, and macOS then asks for confirmation in a SecurityAgent dialog. With nobody to click it (a hosted CI
+  runner, an ssh session, a launch daemon) the call never returns, and `securityd` stops answering every other
+  keychain request, in any keychain, until the dialog is gone: the "timed out" of the old live tests, which then
+  also took down the calls after it. The flag is gone; updating an existing item with `-U` was measured to return
+  at once, in the login keychain and in a separate keychain file, on `macos-latest` (macOS 26, GitHub Actions run
+  49169834709). Items an older build created keep their ACL and are updated the same way.
+* A timeout says so: `security add-generic-password failed: timed out (macOS may be waiting for a Keychain dialog
+  nobody can answer: run it from a logged-in desktop session, or use --provider file)`. The command timeout stays 60 s.
+* **CI** (`macos keychain` in `review-gate.yml`, `macos-latest`) runs the live provider tests against a keychain
+  file the tests create with `security create-keychain`, unlock and delete themselves, and name explicitly as the
+  last argument of every `security` command. They never read or write the login keychain; they refuse a path that is
+  not their own `rgt-test-*.keychain-db` inside the test directory or that is one of the machine's real keychains,
+  they check that the default keychain and the search list are unchanged afterwards, and they fail within 15 s per call
+  instead of hanging. To run them on your own Mac: `RGT_TEST_MACOS_KEYCHAIN=1 RGT_TEST_REAL_KEYRING=1 go test -run
+  'TestLiveKeyring|TestLiveMacOSKeychain' ./internal/providers`; if a fresh keychain cannot be created or written, they
+  skip with the reason (CI sets `RGT_TEST_MACOS_KEYCHAIN_REQUIRED=1` to make that a failure).
+* Still not covered: Python-keyring-created items read by the Go provider (an item whose creator is another program
+  can make macOS ask the user once), and a hand run of `provider seal macos` on a real Mac.
+
 ## Platform support
 
 What has actually been run, and where. "Verified" names the date and host of a real run, with the commit's own
@@ -322,7 +348,7 @@ product by hand there; "unverified" means neither. Dates are YYYY-MM-DD.
 | **Linux server** (systemd, no session bus) | does not work: no Secret Service (refused with a remedy) | **verified 2026-11-30**: nitoryu (Ubuntu 24.04, systemd 255), `LoadCredentialEncrypted=` sealed with the host key; and **juzu** (same OS), sealed to the TPM 2.0 (`--with-key=tpm2`). `deploy/verify-linux-service.sh`: start, `/healthz`, a `use` call, restart, `use` again, refusal without the credential, teardown | **TPM verified 2026-11-30**: juzu (TPM 2.0, tpm2-tools 5.6), `verify-linux-service.sh --variant tpm`. Hosts with a TPM but no `tpm2-tools` (nitoryu, hanjo, sori) cannot seal: use `file` |
 | **Windows desktop** (interactive logon) | reported working by the 2026-11-27 assessment on the lab VM (Credential Manager, commit 5a049d2); CI only on windows-latest; not re-run for RGT-541 | CI only on windows-latest | DPAPI **verified 2026-11-30** on the lab VM (Windows 11 Pro 25H2): `provider seal dpapi`, `init`, `serve`, `use` |
 | **Windows service** (scheduled task at boot, SYSTEM) | does not work: no logon session (error 1312, reported by the 2026-11-27 assessment) | CI only | **verified 2026-11-30** on the lab VM: task survived a VM reboot and answered a `use` call; see [windows-service.md](windows-service.md) |
-| **macOS** | **unverified**: the live Keychain tests hang on hosted runners (RGT-507) | CI only (macos-latest runs the `secfile` and file-provider tests) | **unverified** (`provider seal macos` has never run on a Mac; there is none in the lab) |
+| **macOS** | CI only (`macos keychain` job: the live tests on `macos-latest` against a throw-away keychain, RGT-507); no hand run on a Mac | CI only (macos-latest runs the `secfile` and file-provider tests) | **unverified** (`provider seal macos` has never run on a Mac; there is none in the lab) |
 
 Secret-file permissions are checked per platform: on Unix a file other users could read is refused. On Windows
 the files that `init`, `token mint`, `enroll-2fa`, `export --out` and `provider seal dpapi` create get a protected
