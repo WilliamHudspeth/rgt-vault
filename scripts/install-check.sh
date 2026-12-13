@@ -183,10 +183,14 @@ serve() {
   stop=$WORK/stop-$n
   portfile=$WORK/port-$n
   "$py" -I -c '
-import functools, http.server, os, sys, threading, time
+import functools, http.server, os, socketserver, sys, threading, time
 directory, stop, portfile = sys.argv[1:4]
 handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
-httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    # Not http.server.HTTPServer: its server_bind() does a reverse-DNS lookup (getfqdn), which
+    # takes many seconds on some hosted macOS runners.
+    daemon_threads = True
+httpd = Server(("127.0.0.1", 0), handler)
 with open(portfile + ".tmp", "w") as f:
     f.write(str(httpd.server_address[1]))
 os.replace(portfile + ".tmp", portfile)
@@ -200,7 +204,7 @@ httpd.server_close()
 ' "$dir" "$stop" "$portfile" >"$WORK/http-$n.log" 2>&1 &
   SERVER_PIDS+=("$!")
   SERVER_STOPS+=("$stop")
-  for _ in $(seq 1 100); do [ -s "$portfile" ] && break; sleep 0.1; done
+  for _ in $(seq 1 300); do [ -s "$portfile" ] && break; sleep 0.1; done
   [ -s "$portfile" ] || die "the local file server did not start: $(cat "$WORK/http-$n.log" 2>/dev/null)"
   port=$(cat "$portfile")
   for _ in $(seq 1 50); do
