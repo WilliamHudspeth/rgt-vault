@@ -101,8 +101,13 @@ type CapabilityRequest struct {
 func pyRepr(v any) string { return pyfmt.Repr(v) }
 
 // capDetails is the common prefix of every capability audit row.
+//
+// The requested name and the agent are caller text: they are clipped to
+// HoneyNameClip bytes (with the "(+N bytes)" marker, as in the honey rows) so
+// that a padded name cannot grow the audit database by the size of the
+// request body (RGT-520). Registered capability names are far shorter.
 func capDetails(agent, capability string, version int, rest ...pyKV) string {
-	d := pyObject{{"agent", agent}, {"capability", capability}, {"capability_version", version}}
+	d := pyObject{{"agent", ClipHoneyName(agent)}, {"capability", ClipHoneyName(capability)}, {"capability_version", version}}
 	return pyDumps(append(d, rest...))
 }
 
@@ -361,7 +366,7 @@ func (v *Vault) hookConsultCapability(ctx context.Context, agent, capability str
 	if v.hook.Frozen() {
 		details := pyDumps(pyObject{
 			{"hook_id", v.hook.ID()}, {"decision", string(HookFreeze)}, {"reason", "vault frozen by hook"},
-			{"agent", agent}, {"capability", capability}, {"capability_version", version},
+			{"agent", ClipHoneyName(agent)}, {"capability", ClipHoneyName(capability)}, {"capability_version", version},
 		})
 		if err := v.withR(func() error {
 			return v.logAudit(ctx, "HOOK_CAPABILITY", sql.NullString{}, details)
@@ -380,7 +385,7 @@ func (v *Vault) hookConsultCapability(ctx context.Context, agent, capability str
 		CapabilityToken:   token,
 		RequestID:         newRequestID(),
 	})
-	details := pyObject{{"hook_id", v.hook.ID()}, {"agent", agent}, {"capability", capability}, {"capability_version", version}}
+	details := pyObject{{"hook_id", v.hook.ID()}, {"agent", ClipHoneyName(agent)}, {"capability", ClipHoneyName(capability)}, {"capability_version", version}}
 	details = append(details, resp.auditFields()...)
 	if err := v.withR(func() error {
 		return v.logAudit(ctx, "HOOK_CAPABILITY", sql.NullString{}, pyDumps(details))

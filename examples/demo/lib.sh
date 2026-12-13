@@ -338,7 +338,7 @@ not_stopped() {
      Real isolation = the vault under another account, a container, or a TPM-sealed key.
    - `get` / `lease_secret` hand plaintext to a token that has the lease scope. Only `use` keeps it inside.
    - The destination list limits WHERE the vault sends a credential, not what the receiver does with it.
-   - The approval screen shows who, which secret and why. It does not show the URL.
+   - The approval screen shows who, which secret, why, the action and the host:port. It does not show the path or query.
    - An allowed agent, allowed purpose, allowed host: all allowed. The vault limits blast radius; it does not
      judge intent (prompt injection that stays inside the policy is still inside the policy).
    - The file provider keeps the master key in a file next to the vault: right for CI and demos,

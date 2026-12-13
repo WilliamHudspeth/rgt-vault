@@ -240,8 +240,10 @@ The honest version, in full, is [Trust boundary](docs/concepts/trust-boundary.md
   sent to a listed host can do whatever its scopes allow there, and a listed host that reflects headers can
   hand the secret back in the response. An allowed agent, purpose and host is allowed: the vault does not
   judge intent.
-- **The approval prompt shows who, which secret and why, not the destination** (showing it is not yet
-  implemented). The destination list is what stops a bad URL, not the human.
+- **The approval prompt shows who, which secret, why, and for an HTTP action the action and the host:port
+  the secret would be sent to** (never the path or query; the server works it out from the validated URL).
+  A human can still approve a destination that looks fine and is wrong, so the destination list, not the
+  human, is what stops a bad URL.
 - **Rollback of a matched pair is not detected.** A mismatched pair fails closed in both directions (a stale
   `keychain.json` with a current database, or the reverse). But restoring a matched old `vault.db` **and**
   `keychain.json` (a backup) is not noticed: their key epochs agree.

@@ -48,9 +48,20 @@ type Request struct {
 	SecretName string
 	Purpose    string
 	Action     string // "read" by default
-	Require2FA bool
-	RequestID  string
-	CreatedAt  time.Time
+	// UseAction is the registered action the secret will be used with (for
+	// example "http_get_with_auth") when the request comes from an action
+	// (POST .../use, secrets.use); empty for a plain lease and for a set,
+	// rotate or revoke. RGT-543: the operator sees it next to Destination.
+	UseAction string
+	// Destination is the validated host:port the action will send the secret
+	// to (never the path or the query), computed by the server from the URL
+	// the action was asked for, or DestinationInvalid when that URL cannot be
+	// used (the action will be refused). Empty when the request is not an HTTP
+	// action. Never free text: see WithDestination.
+	Destination string
+	Require2FA  bool
+	RequestID   string
+	CreatedAt   time.Time
 	// Requester is the authenticated identity that made the request (set by
 	// Consult from the context, see WithRequester). The broker refuses to
 	// let it approve its own request.
@@ -62,6 +73,59 @@ type RequestOption func(*Request)
 
 // WithAction sets the request action (default "read").
 func WithAction(a string) RequestOption { return func(r *Request) { r.Action = a } }
+
+// DestinationInvalid stands for a Destination (or UseAction) the server
+// could not derive or that is not a plain host:port: the operator is told
+// the action will be refused rather than shown agent-chosen text.
+const DestinationInvalid = "<invalid>"
+
+// DestinationUnknown stands for an action that does not say where it sends
+// the secret: the operator is told so rather than shown nothing.
+const DestinationUnknown = "<unknown>"
+
+// WithUseAction sets the name of the action the secret is used with. Only a
+// plain action name (letters, digits, '_', '-', '.', at most 64) is kept; any
+// other text becomes DestinationInvalid.
+func WithUseAction(name string) RequestOption {
+	return func(r *Request) {
+		if name != "" && !plainToken(name, 64, false) {
+			name = DestinationInvalid
+		}
+		r.UseAction = name
+	}
+}
+
+// WithDestination sets the validated destination, host:port only. The value
+// is a defence in depth on top of the server's own validation: anything but
+// printable ASCII without spaces or '/', '?', '#', '@' (a path, a query, user
+// info) becomes DestinationInvalid, so control characters, escape sequences
+// and an over-long string can never reach an operator's screen.
+func WithDestination(dest string) RequestOption {
+	return func(r *Request) {
+		if dest != "" && dest != DestinationInvalid && dest != DestinationUnknown && !plainToken(dest, 261, true) {
+			dest = DestinationInvalid
+		}
+		r.Destination = dest
+	}
+}
+
+// plainToken reports whether s is made of printable ASCII only, at most max
+// bytes. hostPort additionally allows ':', '[' and ']' (IPv6, port).
+func plainToken(s string, max int, hostPort bool) bool {
+	if len(s) == 0 || len(s) > max {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '-', c == '.':
+		case hostPort && (c == ':' || c == '[' || c == ']'):
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // With2FA marks the request as requiring a TOTP code to approve.
 func With2FA(required bool) RequestOption { return func(r *Request) { r.Require2FA = required } }
@@ -359,6 +423,10 @@ func (b *Broker) Submit(req Request) (*Ticket, error) {
 	if req.CreatedAt.IsZero() {
 		req.CreatedAt = time.Now()
 	}
+	// The single choke point: whatever built the request, only a plain action
+	// name and a plain host:port reach an operator's screen (RGT-543).
+	WithUseAction(req.UseAction)(&req)
+	WithDestination(req.Destination)(&req)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, dup := b.pending[req.RequestID]; dup {

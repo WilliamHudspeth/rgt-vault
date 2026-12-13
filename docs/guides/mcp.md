@@ -246,4 +246,5 @@ what a call may do is decided by the token's scopes, the policy and the approval
   and the files: see [trust-boundary.md](../concepts/trust-boundary.md) (soft versus hard posture).
 - `revoke_secret` performs a soft-delete; the secret can be recovered until the backend purges it.
 - The approval step is the human control. A call that waits for approval is visible to the operator as agent,
-  secret, purpose and action; it does not show the destination yet (see [threat-model.md](../security/threat-model.md)).
+  secret, purpose and action, and for an HTTP action the action name and the validated `host:port` the secret
+  would be sent to (never the path or query).

@@ -96,7 +96,9 @@ What it does not cover:
   operator's call.
 - **Secrets without an entry in `--destinations=warn` mode.** They are sent to
   any host (logged and audited). The mode is temporary, for migration.
-- **Approval prompts** do not show the destination yet.
+- **Approval prompts show the action and the validated `host:port`** of an HTTP action (RGT-543), not the
+  path, query or body: an operator can still approve a plausible host that the policy lists and that is wrong
+  for this secret. The destination list, not the operator, is the control.
 - **The Python line** does not enforce destinations at all.
 
 ## Partially protects against
