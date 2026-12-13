@@ -139,6 +139,7 @@ func (v *Vault) setSecret(ctx context.Context, req SetSecretRequest) (needRotate
 
 	// Encrypt and store under one shared-lock hold, so the row is written
 	// under the DEK that is current when it lands.
+	staleWrite := false
 	err = v.withR(func() error {
 		ct, err := crypto.Encrypt(req.Value, v.dek, v.aad(req.Namespace, name))
 		if err != nil {
@@ -153,7 +154,12 @@ func (v *Vault) setSecret(ctx context.Context, req SetSecretRequest) (needRotate
 			Note:                     req.Note,
 			Require2FA:               req.Require2FA,
 			AllowRequire2FADowngrade: req.AllowRequire2FADowngrade,
+			ExpectKeyEpoch:           v.keyEpoch,
 		})
+		if errors.Is(err, store.ErrKeyEpochChanged) {
+			staleWrite = true
+			return v.staleHandleErr(err)
+		}
 		if errors.Is(err, store.ErrRequire2FADowngrade) {
 			if aerr := v.logAudit(ctx, "REQUIRE_2FA_DOWNGRADE_DENIED", store.Name(name),
 				fmt.Sprintf("Agent: %s, Namespace: %s, Reason: the secret requires 2FA; dropping it needs the operator scope", req.Agent, req.Namespace)); aerr != nil {
@@ -177,6 +183,9 @@ func (v *Vault) setSecret(ctx context.Context, req SetSecretRequest) (needRotate
 		needRotate = count >= v.dekMaxEncryptions || nbytes >= v.dekMaxBytes
 		return nil
 	})
+	if staleWrite {
+		v.markStale(err)
+	}
 	return needRotate, err
 }
 

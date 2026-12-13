@@ -129,7 +129,8 @@ func (r *rotator) resume(t *testing.T) int {
 // HIGH-1: an ordinary open while another process rotates must never remove
 // :prev (it can be the only secret that opens the vault). The open keeps it
 // (it cannot take the vault's lock), the rotator then dies after switching
-// the entry, and restore-previous brings the vault back.
+// the entry, and the next open completes the rotation from keychain.json.new
+// (RGT-562: it is written before the switch) and confirms the secret.
 func TestKeyringRaceOpenDuringRotationKeepsPrev(t *testing.T) {
 	providers.SetKeyringLockTimeouts(t, 300*time.Millisecond, 100*time.Millisecond)
 	e := newKREnv(t)
@@ -152,15 +153,12 @@ func TestKeyringRaceOpenDuringRotationKeepsPrev(t *testing.T) {
 	if _, ok := e.fake.Entries()[e.prevKey(id)]; !ok {
 		t.Fatal(":prev is gone: the vault is lost")
 	}
-	if _, err := openWith(d, e.provider()); err == nil || !strings.Contains(err.Error(), "restore-previous") {
-		t.Fatalf("open after the crash: %v", err)
-	}
-	if err := e.restorePrevious(d); err != nil {
-		t.Fatalf("restore-previous: %v", err)
-	}
-	v := e.open(d, e.provider())
+	v := e.open(d, e.provider()) // completes the interrupted rotation
 	mustGet(t, v, "s", "value")
 	_ = v.Close()
+	if _, ok := e.fake.Entries()[e.prevKey(id)]; ok {
+		t.Fatal(":prev left behind after the open confirmed the new secret")
+	}
 }
 
 // HIGH-2: restore-previous while another process is between the switch of
@@ -174,9 +172,13 @@ func TestKeyringRaceRestoreDuringRotationFailsFast(t *testing.T) {
 	r := startRotator(t, e.root, "pause-after-active")
 	before := e.fake.Entries()
 
+	// The open that restore-previous starts with meets the rotation between
+	// its switch and its commit: with the new keychain already on disk it
+	// waits for the rotator's database lock (5 s) and fails, or it finds the
+	// keyring lock held. Either way nothing is changed.
 	err := e.restorePrevious(d)
-	if !errors.Is(err, providers.ErrKeyringBusy) {
-		t.Fatalf("restore-previous during a rotation: %v (want ErrKeyringBusy)", err)
+	if !errors.Is(err, providers.ErrKeyringBusy) && (err == nil || !strings.Contains(err.Error(), "database is locked")) {
+		t.Fatalf("restore-previous during a rotation: %v (want ErrKeyringBusy or a busy database)", err)
 	}
 	after := e.fake.Entries()
 	for _, k := range []string{e.ownKey(id), e.prevKey(id)} {
@@ -206,11 +208,11 @@ func TestKeyringRaceRestoreRechecksUnderLock(t *testing.T) {
 	r := startRotator(t, e.root, "pause-after-active")
 	cur := e.fake.Entries()[e.ownKey(id)]
 
-	// The first open fails (keychain.json is still under the old secret,
-	// the entry already holds the new one); then the lock is awaited.
+	// The first open fails (the entry already holds the new secret and the
+	// rotator still holds the database write lock); then the lock is awaited.
 	p := e.provider()
-	if _, err := openWith(d, p); !errors.Is(err, errUnwrap()) {
-		t.Fatalf("first open: %v", err)
+	if _, err := openWith(d, p); err == nil {
+		t.Fatal("an open during the rotator's pause succeeded")
 	}
 	done := make(chan int, 1)
 	go func() { done <- r.resume(t) }()

@@ -86,6 +86,11 @@ type FileProvider struct {
 	created  []string // files this process created (init cleans them up on failure)
 	held     func()   // releases <key>.lock, held from LockForRotation to ConfirmMasterSecret/Close
 	opts     secfile.Options
+
+	// BeforeKeyReplace, when set, runs in CommitMasterSecret after <key>.prev
+	// is written and before the key file is replaced. A test seam (kill -9
+	// at that point); nil in production.
+	BeforeKeyReplace func()
 }
 
 // PrevPath is where the key from before an unconfirmed rotation is kept.
@@ -375,23 +380,46 @@ func (p *FileProvider) LockForRotation() (func(), error) {
 	return p.releaseRotationLock, nil
 }
 
-// RotateMasterSecret keeps the current key as <key>.prev (owned by this
-// vault, <key>.prev.vault-id), then writes a new key to a temp file beside
-// the old one and renames it over it. It needs <key>.lock: taken by
-// LockForRotation (the vault) or here, with the same bounded wait, and then
-// held until ConfirmMasterSecret or Close. <key>.prev is removed only by
-// ConfirmMasterSecret; a crash before the re-wrapped keychain is on disk
-// leaves the old key in <key>.prev.
+// RotateMasterSecret generates a new key and commits it (NewMasterSecret,
+// then CommitMasterSecret). The vault uses the two steps separately so that
+// the keychain wrapped under the new key is on disk BEFORE the key file
+// changes (RGT-562); this one-call form is kept for callers that do not wrap a
+// keychain.
+func (p *FileProvider) RotateMasterSecret() ([]byte, error) {
+	raw, err := p.NewMasterSecret()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.CommitMasterSecret(raw); err != nil {
+		Wipe(raw)
+		return nil, err
+	}
+	return raw, nil
+}
+
+// NewMasterSecret returns a fresh random key without storing it anywhere
+// (vault.TwoPhaseRotator).
+func (p *FileProvider) NewMasterSecret() ([]byte, error) { return newMasterSecret() }
+
+// CommitMasterSecret keeps the current key as <key>.prev (owned by this
+// vault, <key>.prev.vault-id), then writes raw to a temp file beside the old
+// key and renames it over it (vault.TwoPhaseRotator). It needs <key>.lock:
+// taken by LockForRotation (the vault) or here, with the same bounded wait,
+// and then held until ConfirmMasterSecret or Close. <key>.prev is removed only
+// by ConfirmMasterSecret. On an error nothing has changed (the old key is
+// still in place); a crash before the key file is replaced leaves the old key
+// there, a crash after it leaves the old key in <key>.prev.
 //
 // The vault calls it only after the current key has unwrapped the keychain
-// (vault.RotateMaster loads it first), so the key saved as .prev is good.
-func (p *FileProvider) RotateMasterSecret() (raw []byte, err error) {
+// (vault.RotateMaster loads it first), so the key saved as .prev is good, and
+// after the keychain wrapped under raw is on disk as keychain.json.new.
+func (p *FileProvider) CommitMasterSecret(raw []byte) (err error) {
 	if err := p.bound(); err != nil {
-		return nil, err
+		return err
 	}
 	if p.held == nil {
 		if _, err := p.LockForRotation(); err != nil {
-			return nil, err
+			return err
 		}
 		defer func() { // taken here: keep it only for a rotation that happened
 			if err != nil {
@@ -401,24 +429,24 @@ func (p *FileProvider) RotateMasterSecret() (raw []byte, err error) {
 	}
 	owner, err := p.boundVault()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if owner != "" && owner != p.vaultID {
-		return nil, fmt.Errorf("file provider: refusing to rotate %s: it belongs to vault %s", p.path, owner)
+		return fmt.Errorf("file provider: refusing to rotate %s: it belongs to vault %s", p.path, owner)
 	}
 	prev := PrevPath(p.path)
 	if _, err := os.Lstat(prev); err == nil {
-		return nil, fmt.Errorf("file provider: refusing to rotate: %s exists from an earlier rotation that was not "+
+		return fmt.Errorf("file provider: refusing to rotate: %s exists from an earlier rotation that was not "+
 			"confirmed. Re-open the vault once (that removes it when the current key works), or check it and remove it", prev)
 	}
 	if owner == "" { // bind first: the key belongs to this vault from now on
 		if err := secfile.CreateSecret(VaultIDPath(p.path), []byte(p.vaultID+"\n")); err != nil {
-			return nil, fmt.Errorf("record the vault of the master key file: %w", err)
+			return fmt.Errorf("record the vault of the master key file: %w", err)
 		}
 	}
 	// The owner of .prev is written before .prev and removed after it.
 	if err := secfile.ReplaceSecret(PrevOwnerPath(p.path), []byte(p.vaultID+"\n")); err != nil {
-		return nil, fmt.Errorf("record the vault of the previous master key: %w", err)
+		return fmt.Errorf("record the vault of the previous master key: %w", err)
 	}
 	defer func() {
 		if err != nil {
@@ -428,23 +456,22 @@ func (p *FileProvider) RotateMasterSecret() (raw []byte, err error) {
 	}()
 	old, err := secfile.OpenSecret(p.path, p.opts)
 	if err != nil {
-		return nil, fmt.Errorf("read the current master key file: %w", err)
+		return fmt.Errorf("read the current master key file: %w", err)
 	}
 	err = secfile.CreateSecret(prev, old)
 	Wipe(old)
 	if err != nil {
-		return nil, fmt.Errorf("keep the previous master key: %w", err)
-	}
-	if raw, err = newMasterSecret(); err != nil {
-		return nil, err
+		return fmt.Errorf("keep the previous master key: %w", err)
 	}
 	text := EncodeKeyFile(raw)
 	defer Wipe(text)
-	if err = replaceSecret(p.path, text); err != nil {
-		Wipe(raw)
-		return nil, fmt.Errorf("write master key file: %w", err)
+	if p.BeforeKeyReplace != nil {
+		p.BeforeKeyReplace()
 	}
-	return raw, nil
+	if err = replaceSecret(p.path, text); err != nil {
+		return fmt.Errorf("write master key file: %w", err)
+	}
+	return nil
 }
 
 // PreviousMasterSecret returns the key kept in <key>.prev.
@@ -537,8 +564,14 @@ func (p *FileProvider) ConfirmMasterSecret(vaultID string, master []byte) error 
 // RecoveryHint says how to roll back to the previous key.
 func (p *FileProvider) RecoveryHint() string {
 	prev := PrevPath(p.Location())
-	return fmt.Sprintf("the previous master key is kept in %s; to go back to it, replace the key file with it "+
-		"(mv %s %s) and open the vault again", prev, prev, p.Location())
+	key := p.Location()
+	// Two steps: the current key is kept first, because a handle that rotated
+	// the vault's keys in the meantime may have wrapped it under the CURRENT
+	// key, and then overwriting that key loses the vault (RGT-562).
+	return fmt.Sprintf("the previous master key is kept in %s; to go back to it, first keep the current key "+
+		"(cp -p %s %s.current), then replace the key file with the previous one (mv %s %s) and open the vault again; "+
+		"if the vault then does not open, put %s.current back",
+		prev, key, key, prev, key, key)
 }
 
 // writeNewKey creates path, exclusively, with a fresh key. created is false

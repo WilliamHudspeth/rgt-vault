@@ -151,8 +151,15 @@ type Vault struct {
 	testRewriteRow      func(n int) error // called before each row is rewritten
 	testBeforeSwap      func() error      // called after commit, before the rename
 	testAfterCommit     func()
-	testMasterPreCommit func() error // RotateMaster: after the re-wrap, before the commit
+	testMasterPreCommit func() error // RotateMaster: after the provider switched, before the commit
+	testAfterNewWritten func() error // RotateMaster: keychain.json.new written, provider not yet switched
+	testAfterRename     func()       // after installPending renamed .new over keychain.json
+	testAfterDiscard    func()       // after a rotation removed a leftover .new
 }
+
+// testRecoverBeforeInstall runs in recoverRotation just before the rename of
+// keychain.json.new (tests only).
+var testRecoverBeforeInstall func()
 
 // Open runs the cryptographic self-test, opens (creating if needed) the
 // database, and loads the DEK, creating a new keychain only when
@@ -440,6 +447,9 @@ func (v *Vault) recoverRotation(ctx context.Context, master []byte, orig error) 
 		epoch++
 	}
 	v.keyEpoch = epoch
+	if testRecoverBeforeInstall != nil {
+		testRecoverBeforeInstall()
+	}
 	km, dek, err := v.installPending(master, epoch)
 	if err != nil {
 		return nil, nil, fmt.Errorf("vault: complete interrupted rotation: %w", err)

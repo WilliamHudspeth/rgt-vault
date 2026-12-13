@@ -583,6 +583,13 @@ var linkFile = os.Link
 // else can create path in between, which the vault guarantees by holding its
 // per-vault init lock around Create. A crash mid-way leaves, at worst, a
 // stray temp file next to an absent keychain.json, never a torn keychain.json.
+//
+// The same fallback serves RewrapNew (keychain.json.new of a rotation). There
+// the exclusivity rests on the locks every rotation holds while it stages: the
+// database write lock (BEGIN IMMEDIATE) and, for a master rotation, the
+// provider's key lock; the check-then-rename gap is closed by them, not by the
+// filesystem (RGT-562). Where hard links work, the link is atomic and no lock
+// is needed.
 func atomicWriteNew(path string, data []byte) error {
 	tmpName, err := writeTemp(path, data)
 	if err != nil {

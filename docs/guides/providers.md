@@ -44,8 +44,8 @@ From v0.4.0 (RGT-535):
   that still has it open on the shared entry refuses to rotate it afterwards.
 * **Crash safety of a master rotation.** Before the entry in use is replaced, its current secret is copied to
   `master_key:<vault-id>:prev`, and that copy is removed only once the vault has opened with the new secret.
-  If a rotation is interrupted after the switch but before the new `keychain.json` is on disk, the vault
-  reports that the previous secret still opens it. Run
+  The re-wrapped keychain is written to `keychain.json.new` before the entry is replaced, so an interrupted
+  rotation is completed by the next open. If it ever reports that the previous secret still opens the vault, run
   `rgt-vault --db PATH provider keyring restore-previous`: it checks that the current secret does not open the
   vault and the previous one does, then writes the previous secret back. A second rotation is refused while
   an unconfirmed `:prev` entry exists.
@@ -146,8 +146,11 @@ offline `export`, say), or another vault later bound to the same path, never rem
 Opening never waits for the lock. When there is no `.prev`, opening takes no lock and needs no write access
 to the key directory, so keys on read-only secret mounts work.
 
-If the rotating process dies before the re-wrap is on disk (it takes seconds of Argon2id), the next open says
-that the new key does not open the vault but `<key>.prev` does, and how to restore it (`mv <key>.prev <key>`).
+The re-wrap under the new key is written to `keychain.json.new` before the key file is replaced, so a rotating
+process that dies at any point leaves a vault that the next open completes or opens as before (see
+[Key rotation and crash recovery](../concepts/key-rotation-recovery.md)). Only if a provider has no such
+ordering, the next open says that the new key does not open the vault but `<key>.prev` does, and how to restore
+it: keep the current key (`cp -p <key> <key>.current`), then `mv <key>.prev <key>`.
 rgt-vault never switches keys on its own. A rotation is refused while an unconfirmed `.prev` exists. With a
 systemd credential, rotation is refused before anything changes: re-seal a new key (below) and restart.
 

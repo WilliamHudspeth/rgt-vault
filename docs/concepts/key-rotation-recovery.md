@@ -25,25 +25,37 @@ transaction (the database write lock); `RotateMaster` additionally holds the
 provider's key lock from before the transaction until it ends.
 
 1. Begin the transaction and compare the database epoch with the epoch this
-   handle was opened at. If they differ the handle is **stale** and the call
-   stops here, changing nothing (below).
-2. `RotateMaster` only: check that `keychain.json` still unwraps under the
-   current master, then have the provider switch to a new master (the old one
-   is kept as `<key>.prev` / `:prev`).
-3. Write the next keychain to `keychain.json.new`, **exclusively**: a `.new`
-   this call did not create is never replaced.
-4. `RotateDEK` only: re-encrypt every row under the new DEK.
-5. Commit (epoch + 1, `synchronous=FULL`).
-6. Rename `keychain.json.new` over `keychain.json`.
+   handle was opened at. If they differ the handle is **stale**: the call stops
+   here, changing nothing, and the handle is stopped (below).
+2. Check that `keychain.json` still unwraps under the current master at this
+   epoch (both rotations do), and remove a leftover `keychain.json.new` that
+   this proves is not the only copy of anything.
+3. `RotateMaster`, for a provider that can split its switch (the file and
+   keyring providers): generate the new master **without storing it**, write
+   `keychain.json.new` wrapped under it (exclusively), and only then have the
+   provider keep the old master as `<key>.prev` / `:prev` and switch. A kill
+   after the switch therefore always leaves a `.new` that Open completes, and a
+   kill before it leaves one that no master opens, which step 2 of the next
+   rotation discards. `RotateDEK`: write `.new` (exclusively) with the new DEK
+   and re-encrypt every row.
+4. Commit (epoch + 1, `synchronous=FULL`).
+5. Rename `keychain.json.new` over `keychain.json` (`installPending`): under
+   the database write lock again, with the database epoch re-read and required
+   to be the epoch being installed, and only a `.new` whose own `key_epoch` is
+   that epoch. A rotation that was paused between steps 4 and 5, or an Open
+   completing it, can therefore never rename the **uncommitted** `.new` of a
+   newer rotation over `keychain.json` (every rotation stages its `.new` only
+   inside its own write transaction, so none is in flight when the lock is held).
 
 ## Where a kill -9 leaves you, and what the next open does
 
 | Killed | On disk | Next open |
 |---|---|---|
-| before step 5, `RotateDEK` | old `keychain.json`, old epoch, maybe a `.new` with an unused DEK | opens as before; the leftover `.new` is replaced by the next rotation |
-| step 2 to 5, `RotateMaster` (new master in the provider, `.new` written) | `keychain.json` no longer unwraps under the provider's master; `.new` does, at epoch + 1 | completes the rotation from `.new` (commits the epoch, renames) |
-| after step 5 (either) | database at epoch + 1, `keychain.json` at epoch, `.new` at epoch + 1 | renames `.new` into place |
-| `RotateMaster`, after the provider switched but before `.new` was written | `keychain.json` under the previous master only | **refuses**, says that the previous master opens it, and changes nothing. File provider: `mv <key>.prev <key>`; keyring: `rgt-vault --db <vault.db> provider keyring restore-previous`. No secret is lost: the DEK never changed |
+| before step 4, `RotateDEK` | old `keychain.json`, old epoch, maybe a `.new` with an unused DEK | opens as before; the leftover `.new` is replaced by the next rotation |
+| `RotateMaster`, `.new` written, provider not yet switched (or `.prev` written but the key not yet replaced) | old `keychain.json` and old master (a `.prev` equal to the key) | opens as before; Open confirms and removes the `.prev`; the next rotation discards the `.new` |
+| `RotateMaster`, provider switched, epoch not committed | `keychain.json` no longer unwraps under the provider's master; `.new` does, at epoch + 1 | completes the rotation from `.new` (commits the epoch, renames) |
+| after step 4 (either) | database at epoch + 1, `keychain.json` at epoch, `.new` at epoch + 1 | renames `.new` into place |
+| a provider that cannot split its switch (DPAPI, TPM, test providers), after the switch and before `.new` is written | `keychain.json` under the previous master only | **refuses**, says that the previous master opens it, and changes nothing. File provider: keep the current key (`cp -p <key> <key>.current`), then `mv <key>.prev <key>`; keyring: `rgt-vault --db <vault.db> provider keyring restore-previous` |
 
 `.new` is trusted only if it unwraps under the provider's current master for
 this vault and (for a rotation that did not commit) decrypts the stored rows.
@@ -62,18 +74,20 @@ rotation, and the vault then failed to open with `Rollback attack detected!`
   re-open the vault*. If `keychain.json.new` exists the error is
   `ErrRotationPending`: *another rotation is pending ... re-open the vault to
   complete it*. Nothing is changed in either case;
-- a rotation removes a `keychain.json.new` only if it created it. A `.new`
-  that is found when a rotation starts is replaced only if `keychain.json` is
-  proven to still hold the committed state (it unwraps under the current master
-  at the current epoch, so the `.new` cannot be the only copy of anything);
-  otherwise the rotation refuses with `ErrRotationPending`;
+- a rotation removes a `keychain.json.new` only if it created it, or if it is a
+  leftover that `keychain.json` proves is not the only copy of anything (step
+  2); otherwise it refuses with `ErrRotationPending`;
 - the real rollback message is kept for the real case: `keychain.json` older
-  than the database with no `.new` that completes it.
+  than the database with no `.new` that completes it;
+- a stale handle is **stopped** (every later call returns `ErrInconsistent`),
+  and `SetSecret` also checks the database's key epoch inside its write
+  transaction: after a rotation elsewhere the handle's DEK may be retired, and
+  a secret it stored would be unreadable and would abort every later
+  `RotateDEK`. Re-open the vault (restart `serve`) to pick up the new keys.
 
-A stale handle that refuses is not closed: re-open the vault (restart `serve`)
-to pick up the new epoch. A vault must still be opened by one process at a
-time while a **DEK** rotation runs: another process holding the old DEK would
-keep writing rows under it.
+A vault must still be opened by one process at a time while a **DEK** rotation
+runs for the rows to be re-encrypted consistently; the epoch check turns the
+silent corruption of a forgotten second process into a refusal.
 
 ## Orphan temp files
 
@@ -89,7 +103,11 @@ owned by the current user and last modified before the lock was acquired.
 `go/internal/vault/rotate_torture_unix_test.go` runs real processes that
 rotate, open and rotate on stale handles, kills them with SIGKILL at random
 moments and at the exact points above (through test seams), freezes some with
-SIGSTOP, and checks after every round that the vault re-opens (using the
-documented restore step only for the last row of the table), that no secret
-was lost, and that both rotations still work. `RGT_TORTURE_ROUNDS` scales it.
-It covers the file provider and the keyring provider over a fake backend.
+SIGSTOP, and checks after every round that the vault re-opens on its own, that
+no secret was lost, and that both rotations still work. `RGT_TORTURE_ROUNDS`
+scales it. `rotate_steps_unix_test.go` kills a process at each of 13 labelled
+steps (provider `.prev` written, `.new` written, provider switched, committed,
+renamed, inside the DEK rewrite, inside Open's recovery, after discarding a
+leftover) and then lets a stale handle rotate: 13 steps x file/keyring x holder
+master/DEK. Both cover the file provider and the keyring provider over a fake
+backend.

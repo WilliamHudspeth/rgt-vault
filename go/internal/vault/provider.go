@@ -17,6 +17,22 @@ type Rotator interface {
 	RotateMasterSecret() ([]byte, error)
 }
 
+// TwoPhaseRotator is a Rotator that can generate the new master secret
+// without storing it (NewMasterSecret) and store it later (CommitMasterSecret).
+// RotateMaster uses it to write keychain.json.new, wrapped under the new
+// master, BEFORE the provider switches: a process killed at any point after
+// the switch then always leaves a .new that Open completes, and one killed
+// before leaves a .new that no master opens, which the next rotation discards
+// (RGT-562). CommitMasterSecret keeps the previous secret (MasterRecovery),
+// and on an error leaves the stored secret unchanged. A Rotator that is not a
+// TwoPhaseRotator is rotated in one call, with the window between the switch
+// and the write of .new that Open reports and does not repair.
+type TwoPhaseRotator interface {
+	Rotator
+	NewMasterSecret() ([]byte, error)
+	CommitMasterSecret(newMaster []byte) error
+}
+
 // Bootstrapper is the optional capability to create the master secret on
 // first use (Python: bootstrap_master_secret). Open calls it only when no
 // keychain.json exists yet.

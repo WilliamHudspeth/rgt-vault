@@ -4,11 +4,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
+
+// orphanSuffix is what secfile.ReplaceSecret appends: "tmp-" and 8 random
+// bytes in hex. Anything else with the same prefix (the temp file of a sibling
+// key named "<key>.tmp-...") is not ours.
+var orphanSuffix = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // CleanOrphans removes the temp files a process killed in the middle of
 // [secfile.ReplaceSecret] leaves beside the key file (RGT-562):
@@ -58,7 +64,7 @@ func (p *FileProvider) CleanOrphans() int {
 		name := e.Name()
 		match := false
 		for _, pre := range prefixes {
-			if strings.HasPrefix(name, pre) && len(name) > len(pre) {
+			if rest, ok := strings.CutPrefix(name, pre); ok && orphanSuffix.MatchString(rest) {
 				match = true
 			}
 		}

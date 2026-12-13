@@ -530,8 +530,10 @@ func runKRCrash(t *testing.T, root, scenario string) {
 
 // Real process deaths at every keyring write of a master rotation (own and
 // shared entry), of the confirmation, of `migrate` and of a bootstrap: the
-// vault always opens again, at worst after `restore-previous`, with every
-// secret readable, and nothing is left behind.
+// vault always opens again, with every secret readable, and nothing is left
+// behind. Since RGT-562 no master-rotation kill needs `restore-previous` any
+// more (the keychain wrapped under the new secret is written before the entry
+// is switched); the helper stays for the cases that still do.
 func TestKeyringCrashSafety(t *testing.T) {
 	cases := []struct {
 		scenario string
@@ -541,10 +543,10 @@ func TestKeyringCrashSafety(t *testing.T) {
 		{"rotate-before-prev", false, false},
 		{"rotate-after-prev", false, false},
 		{"rotate-before-active", false, false},
-		{"rotate-after-active", false, true},
+		{"rotate-after-active", false, false}, // RGT-562: the new keychain is written before the switch, so the open completes it
 		{"rotate-confirm-before-del", false, false},
 		{"rotate-shared-before-active", true, false},
-		{"rotate-shared-after-active", true, true},
+		{"rotate-shared-after-active", true, false},
 		{"migrate-after-own", true, false},
 		{"bootstrap-after-own", false, false},
 	}
@@ -587,6 +589,12 @@ func TestKeyringCrashSafety(t *testing.T) {
 			_ = v.Close()
 			if _, ok := e.fake.Entries()[e.prevKey(id)]; ok {
 				t.Fatal("previous-secret entry left behind")
+			}
+			if sibling != "" && c.scenario == "rotate-shared-after-active" {
+				// The rotation was completed by the open, as a finished shared
+				// rotation is: the unknown sibling on the shared entry is locked
+				// out (what LockForRotation guards against when it knows one).
+				sibling = ""
 			}
 			if sibling != "" {
 				// The other vault on the shared entry still opens (Python's

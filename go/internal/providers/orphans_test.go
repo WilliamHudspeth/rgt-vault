@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,6 +45,11 @@ func TestCleanOrphans(t *testing.T) {
 	other2 := orphanFile(t, dir, "master.key.tmp-0123456789abcdef", time.Minute)
 	other3 := orphanFile(t, dir, ".master.key.vault-id", time.Minute)
 	bare := orphanFile(t, dir, ".master.key.tmp-", time.Minute)
+	// The temp file of a sibling key named "master.key.tmp-abc": its name
+	// matches the prefix but is not "tmp-" plus 16 hex characters.
+	sibling := orphanFile(t, dir, ".master.key.tmp-abc.tmp-0123456789abcdef", time.Minute)
+	short := orphanFile(t, dir, ".master.key.tmp-0123", time.Minute)
+	upper := orphanFile(t, dir, ".master.key.tmp-0123456789ABCDEF", time.Minute)
 	var link string
 	if runtime.GOOS != "windows" {
 		link = filepath.Join(dir, ".master.key.tmp-symlinkxxxxxxxx")
@@ -75,7 +81,7 @@ func TestCleanOrphans(t *testing.T) {
 			t.Errorf("%s survived", f)
 		}
 	}
-	keep := []string{live, other1, other2, other3, bare, key}
+	keep := []string{live, other1, other2, other3, bare, sibling, short, upper, key}
 	if link != "" {
 		keep = append(keep, link)
 	}
@@ -95,5 +101,19 @@ func TestCleanOrphansWithoutKey(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "absent")); !os.IsNotExist(err) {
 		t.Fatal("CleanOrphans created the key directory")
+	}
+}
+
+// The recovery hint keeps the current key before it goes back to the previous
+// one: a handle that re-keyed the vault under the current key in the meantime
+// must not lose it (RGT-562).
+func TestRecoveryHintKeepsCurrentKey(t *testing.T) {
+	dir := secureDir(t)
+	pv, _ := NewFileProvider(FileOptions{Path: filepath.Join(dir, "master.key"), Warn: func(string) {}, Getenv: func(string) string { return "" }})
+	h := pv.(*FileProvider).RecoveryHint()
+	cp := strings.Index(h, "cp -p")
+	mv := strings.Index(h, "mv ")
+	if cp < 0 || mv < 0 || cp > mv || !strings.Contains(h, "master.key.current") {
+		t.Fatalf("hint must copy the current key before moving .prev over it: %s", h)
 	}
 }

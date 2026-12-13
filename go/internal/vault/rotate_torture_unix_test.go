@@ -32,9 +32,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 )
 
 const (
@@ -66,15 +63,9 @@ func selfKill() {
 	time.Sleep(time.Hour) // not reached
 }
 
-// exitOpen ends a child whose open failed for good: exit 7 when the vault was
-// killed inside the window between the provider's switch of the master and
-// the write of the new keychain (the error says the PREVIOUS master opens it:
-// the documented restore-previous / mv .prev step applies), exit 3 otherwise.
+// exitOpen ends a child whose open failed for good.
 func exitOpen(what string, err error) {
 	fmt.Fprintln(os.Stderr, what+":", err)
-	if strings.Contains(err.Error(), "PREVIOUS master secret") {
-		os.Exit(7)
-	}
 	os.Exit(3)
 }
 
@@ -379,8 +370,6 @@ func seedVault(t *testing.T, dir string, k provKind, n int) []string {
 	return names
 }
 
-var restoredPrevious int // rounds that needed the documented restore-previous step (logged)
-
 func tryOpen(t *testing.T, dir string, k provKind, label string) (*Vault, error) {
 	t.Helper()
 	var v *Vault
@@ -395,62 +384,13 @@ func tryOpen(t *testing.T, dir string, k provKind, label string) (*Vault, error)
 	return v, err
 }
 
-// openVerifiable re-opens the vault. A kill between the provider's switch of
-// the master and the write of the re-wrapped keychain leaves keychain.json
-// under the PREVIOUS master, which the provider kept: Open then refuses with
-// that very message and changes nothing, and the operator's documented step
-// (file: mv <key>.prev <key>; keyring: provider keyring restore-previous)
-// restores it. Any other failure to open is a bug.
+// openVerifiable re-opens the vault and fails if it does not open. The
+// operator's restore-previous step is NOT an acceptable way out any more: the
+// keychain wrapped under the new master is written before the provider
+// switches, so every kill leaves a vault that opens by itself (RGT-562).
 func openVerifiable(t *testing.T, dir string, k provKind, label string) *Vault {
 	t.Helper()
 	v, err := tryOpen(t, dir, k, label)
-	if err != nil && strings.Contains(err.Error(), "PREVIOUS master secret") {
-		restoredPrevious++
-		switch k.name {
-		case "file":
-			key := filepath.Join(dir, "master.key")
-			if rerr := os.Rename(key+".prev", key); rerr != nil {
-				t.Fatalf("%s: restore-previous (mv .prev key): %v", label, rerr)
-			}
-		case "keyring":
-			p := k.mk(t, dir).(*providers.KeyringProvider)
-			st, serr := store.Open(context.Background(), filepath.Join(dir, "vault.db"))
-			if serr != nil {
-				t.Fatal(serr)
-			}
-			id, ierr := st.VaultID(context.Background())
-			_ = st.Close()
-			if ierr != nil {
-				t.Fatal(ierr)
-			}
-			abs, _ := filepath.Abs(filepath.Join(dir, "keychain.json"))
-			p.BindVaultPath(abs)
-			if berr := p.BindVault(id); berr != nil {
-				t.Fatal(berr)
-			}
-			unlock, lerr := p.LockVault()
-			if lerr != nil {
-				t.Fatal(lerr)
-			}
-			prev := k.mk(t, dir).(*providers.KeyringProvider)
-			prev.BindVaultPath(abs)
-			_ = prev.BindVault(id)
-			prev.UsePreviousSecret()
-			p.ShareLock(prev)
-			rerr := p.RestorePreviousSecret(func() error {
-				vv, oerr := openReal(t, dir, k)
-				if oerr == nil {
-					_ = vv.Close()
-				}
-				return oerr
-			})
-			unlock()
-			if rerr != nil {
-				t.Fatalf("%s: restore-previous: %v", label, rerr)
-			}
-		}
-		v, err = tryOpen(t, dir, k, label)
-	}
 	if err != nil {
 		ents, _ := os.ReadDir(dir)
 		var names []string
@@ -586,11 +526,8 @@ func runChaosRound(t *testing.T, dir string, k provKind, mode string, n int, kil
 	rots = map[string]int{}
 	for i, c := range children {
 		kd, err := c.exited()
-		var ee *exec.ExitError
 		if kd {
 			killed++
-		} else if errors.As(err, &ee) && ee.ExitCode() == 7 {
-			// the child found the vault in the restore-previous window; verifyRT performs that step
 		} else if err != nil {
 			failures = append(failures, fmt.Sprintf("child %d: %v: %s", i, err, c.errb.String()))
 		}
@@ -639,5 +576,5 @@ func TestRotateTortureRandom(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("children killed: %d; rotation outcomes: %v; vaults that needed restore-previous: %d", totalKilled, totals, restoredPrevious)
+	t.Logf("children killed: %d; rotation outcomes: %v", totalKilled, totals)
 }

@@ -40,7 +40,8 @@
 //     compares the database epoch with its handle's inside the transaction,
 //     before writing anything: a stale handle is refused (ErrStaleHandle,
 //     ErrRotationPending) and never overwrites or deletes a .new it did not
-//     create (RGT-562).
+//     create (RGT-562). The rename of .new after a commit holds the database write
+//     lock and installs only a .new at the epoch it was asked to install.
 //   - Hooks and the approval gate are consulted without holding the vault
 //     lock, and a version-specific lease also honours that version's own
 //     require_2fa flag (Python checks only the ACTIVE row).
