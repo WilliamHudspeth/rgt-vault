@@ -19,7 +19,7 @@ What is *proved* about this, and where, is listed in [What is verified](#what-is
 
 > **Before you start**
 >
-> * The Go release (RGT-163) has not been cut yet. Until it is, build the binary yourself:
+> * The first Go release (v0.4.0, RGT-532) is not published yet. Until it is, build the binary yourself:
 >   `cd go && CGO_ENABLED=0 go build -o rgt-vault ./cmd/rgt-vault` (Go version from `go/go.mod`).
 > * **Do not run Python and Go on the same vault at the same time.** Stop the Python server first.
 > * **Identity changes on the Go line (batch H1).** Python has one shared bearer token and a self-asserted agent name;
@@ -243,6 +243,6 @@ Evidence below is CI run [45934553386](https://github.com/WilliamHudspeth/rgt-va
 5. [x] Every `python/cli.py` subcommand has a Go counterpart, including `enroll-2fa`, and `export` / `import` / `provider seal` exist (D4). Evidence: `TestCLICommandParity`.
 6. [x] Legacy handling per D3 is implemented and documented: Go refuses a vault with `dek_version=0` rows, names the last-Python-release step, and writes nothing. Evidence: `TestLegacyFernetVaultRefused`, `TestCLIMigrateCheckRefusals`, this guide.
 7. [ ] H1 merged (PR #53: per-agent tokens, scopes, token-derived ABAC subject; this guide already describes it). Tick when it is merged.
-8. [ ] A Go release cut from parity master (RGT-163 plumbing), with release notes linking this guide. Not done.
+8. [ ] A Go release cut from parity master (v0.4.0, [runbook](../development/releasing.md); RGT-532), with release notes linking this guide. Not done.
 9. [ ] The maintainer migrates their own vault(s) with this guide and confirms. Not done (needs a human).
 10. [ ] The EOL announcement has been public for at least the notice period (D2) before GZ merges. Not done.
