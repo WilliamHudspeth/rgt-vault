@@ -106,6 +106,18 @@ func (v *Vault) setSecret(ctx context.Context, req SetSecretRequest) (needRotate
 	if err := v.hookConsult(ctx, OpWrite, req.Agent, req.Namespace, req.Purpose, &name); err != nil {
 		return false, err
 	}
+	// RGT-548: a write under a decoy's name is a probe of the decoy: it
+	// trips the wire, like a read, before the policy is consulted, and is
+	// refused (a secret must never be stored under a honeytoken name).
+	if err := v.withR(func() error {
+		purpose := req.Purpose
+		if purpose == "" {
+			purpose = "write"
+		}
+		return v.checkHoneytoken(ctx, req.Namespace, name, req.Agent, purpose)
+	}); err != nil {
+		return false, err
+	}
 	d := v.engine.Evaluate(req.Agent, req.Namespace, req.Purpose, "write")
 	if !d.Allowed {
 		if err := v.withR(func() error {
@@ -114,7 +126,7 @@ func (v *Vault) setSecret(ctx context.Context, req SetSecretRequest) (needRotate
 		}); err != nil {
 			return false, err
 		}
-		return false, deniedErr("Agent '%s' denied write access to '%s' (%s/%s)", req.Agent, name, req.Namespace, req.Purpose)
+		return false, WriteDenied(req.Agent, name, req.Namespace, req.Purpose)
 	}
 
 	// Encrypt and store under one shared-lock hold, so the row is written
@@ -239,19 +251,38 @@ func (v *Vault) unseal(ctx context.Context, req LeaseRequest) ([]byte, error) {
 		return nil, rateLimitedErr(agent)
 	}
 	var require2FA bool
+	// decoy: the name is a honeytoken and the caller asked for decoys to be
+	// hidden (WithDecoysHidden). The wire has tripped; the request now takes
+	// exactly the course a missing name takes (policy, approval gate, then
+	// "not found"), so nothing tells the two apart (RGT-555).
+	var decoy bool
 	if err := v.withR(func() error {
-		if err := v.checkHoneytoken(ctx, ns, name, agent, req.Purpose); err != nil {
+		d := v.engine.Evaluate(agent, ns, req.Purpose, "read") // pure: decided once, used below
+		lookup := store.LookupKind(0)
+		if decoysHidden(ctx) && d.Allowed {
+			lookup = store.LookupSecret // a missing name's lookup happens in this very write
+		}
+		hit, err := v.tripHoneytoken(ctx, ns, name, agent, req.Purpose, lookup, req.Version)
+		if err != nil {
 			return err
 		}
-		d := v.engine.Evaluate(agent, ns, req.Purpose, "read")
-		if !d.Allowed {
-			if err := v.logAudit(ctx, "POLICY_DENIED", store.Name(name),
-				fmt.Sprintf("Action: read, Agent: %s, Namespace: %s, Reason: %s", agent, ns, d.Reason)); err != nil {
-				return err
+		if hit {
+			if !decoysHidden(ctx) {
+				return honeytokenErr(ns, name)
 			}
-			return deniedErr("Agent '%s' denied read access to '%s' (%s/%s)", agent, name, ns, req.Purpose)
+			decoy = true
 		}
-		var err error
+		if !d.Allowed {
+			// A hidden decoy has its HONEYTOKEN_TRIGGERED row: one row per
+			// request, as for any denied name (no timing or audit-count tell).
+			if !decoy {
+				if err := v.logAudit(ctx, "POLICY_DENIED", store.Name(name),
+					fmt.Sprintf("Action: read, Agent: %s, Namespace: %s, Reason: %s", agent, ns, d.Reason)); err != nil {
+					return err
+				}
+			}
+			return ReadDenied(agent, name, ns, req.Purpose)
+		}
 		require2FA, err = v.require2FA(ctx, ns, name, req.Version)
 		return err
 	}); err != nil {
@@ -275,8 +306,27 @@ func (v *Vault) unseal(ctx context.Context, req LeaseRequest) ([]byte, error) {
 	err := v.withR(func() error {
 		// The approval ran unlocked: re-check what may have changed
 		// meanwhile (a write flagging 2FA, an import adding a honeytoken).
-		if err := v.checkHoneytoken(ctx, ns, name, agent, req.Purpose); err != nil {
+		// One lookup for every name, decoy or not (the decoy's answer must
+		// cost what a plain name's costs); only a decoy found NOW, which the
+		// first check did not see, is recorded here.
+		hit, err := v.store.IsHoneytoken(ctx, ns, name)
+		if err != nil {
 			return err
+		}
+		if hit && !decoy {
+			if err := v.recordTrip(ctx, ns, name, agent, req.Purpose, 0, 0); err != nil {
+				return err
+			}
+			if !decoysHidden(ctx) {
+				return honeytokenErr(ns, name)
+			}
+			decoy = true
+		}
+		if decoy {
+			// Nothing is read: a row that shares a decoy's name (an import can
+			// produce one) is never handed out, and the HONEYTOKEN_TRIGGERED
+			// row stands in for the one write a missing name's lookup makes.
+			return notFoundErr(ns, name, store.ErrNotFound)
 		}
 		ct, dekVersion, err := v.fetch(ctx, ns, name, req.Version)
 		if err != nil {
@@ -317,6 +367,12 @@ func (v *Vault) unseal(ctx context.Context, req LeaseRequest) ([]byte, error) {
 
 // fetch reads the newest ACTIVE version (version 0) or a given version.
 func (v *Vault) fetch(ctx context.Context, ns, name string, version int64) ([]byte, int64, error) {
+	// Same context kind as the decoy path's write (recordTrip uses
+	// WithoutCancel): a cancellable context makes database/sql start a
+	// goroutine per transaction and per query to watch it, work that only the
+	// plain-name path would do, and a tell on a loaded or virtualised machine
+	// (RGT-555 review: 96% over CI). The read is short; it is not abandoned.
+	ctx = context.WithoutCancel(ctx)
 	var (
 		ct  []byte
 		dv  int64
@@ -333,28 +389,65 @@ func (v *Vault) fetch(ctx context.Context, ns, name string, version int64) ([]by
 	return ct, dv, err
 }
 
-// checkHoneytoken writes HONEYTOKEN_TRIGGERED and refuses a decoy name.
+// tripHoneytoken writes HONEYTOKEN_TRIGGERED when (ns, name) is a decoy and
+// reports whether it is one. The caller holds v.mu shared. lookup, when not
+// zero, makes the write one transaction shaped like the lookup a missing name
+// makes (see store.LogAuditWithLookup); version is for LookupSecret.
+func (v *Vault) tripHoneytoken(ctx context.Context, ns, name, agent, purpose string, lookup store.LookupKind, version int64) (bool, error) {
+	hit, err := v.store.IsHoneytoken(ctx, ns, name)
+	if err != nil || !hit {
+		return false, err
+	}
+	return true, v.recordTrip(ctx, ns, name, agent, purpose, lookup, version)
+}
+
+// recordTrip writes the HONEYTOKEN_TRIGGERED row for a name already known to
+// be a decoy, and raises the alert.
+func (v *Vault) recordTrip(ctx context.Context, ns, name, agent, purpose string, lookup store.LookupKind, version int64) error {
+	if honeytokenRecorded(ctx) {
+		return nil // an earlier step of this request already recorded and alerted it
+	}
+	details := pyDumps(pyObject{{"severity", "critical"}, {"agent", agent}, {"namespace", ns}, {"purpose", purpose}})
+	ev := store.AuditEvent{Action: "HONEYTOKEN_TRIGGERED", SecretName: store.Name(name), Details: details, PolicyHash: v.policyHash}
+	var err error
+	if lookup != 0 {
+		err = v.store.LogAuditWithLookup(context.WithoutCancel(ctx), ev, lookup, ns, name, version)
+	} else {
+		err = v.store.LogAudit(context.WithoutCancel(ctx), ev)
+	}
+	// The alert does not depend on the audit write: a failing database must
+	// not silence the alarm.
+	if v.onHoneytoken != nil && !honeytokenAlertOff(ctx) {
+		v.onHoneytoken(ctx, HoneytokenTrip{Namespace: ns, Name: name, Agent: agent, Purpose: purpose})
+	}
+	return err
+}
+
+// checkHoneytoken trips the wire and refuses a decoy name (ErrHoneytoken).
 // The caller holds v.mu shared.
 func (v *Vault) checkHoneytoken(ctx context.Context, ns, name, agent, purpose string) error {
-	hit, err := v.store.IsHoneytoken(ctx, ns, name)
+	hit, err := v.tripHoneytoken(ctx, ns, name, agent, purpose, 0, 0)
 	if err != nil {
 		return err
 	}
-	if !hit {
-		return nil
+	if hit {
+		return honeytokenErr(ns, name)
 	}
-	details := pyDumps(pyObject{{"severity", "critical"}, {"agent", agent}, {"namespace", ns}, {"purpose", purpose}})
-	if err := v.logAudit(ctx, "HONEYTOKEN_TRIGGERED", store.Name(name), details); err != nil {
-		return err
-	}
-	return honeytokenErr(ns, name)
+	return nil
 }
 
 // Fingerprint returns the first 8 hex digits of sha256(ciphertext) (python
 // get_fingerprint). It is deliberately not policy-gated, hooked or rate
 // limited (it leaks no plaintext), but honeytokens still trigger. version 0
-// means the newest ACTIVE version.
+// means the newest ACTIVE version. A honeytoken touch is recorded for
+// SystemAgent; FingerprintAs names the caller.
 func (v *Vault) Fingerprint(ctx context.Context, namespace, name string, version int64) (string, error) {
+	return v.FingerprintAs(ctx, SystemAgent, namespace, name, version)
+}
+
+// FingerprintAs is Fingerprint for a known caller: the agent a honeytoken
+// touch (audit row and alert) is attributed to (RGT-548).
+func (v *Vault) FingerprintAs(ctx context.Context, agent, namespace, name string, version int64) (string, error) {
 	if err := validateParams(pName(name), pNamespace(namespace)); err != nil {
 		return "", err
 	}
@@ -363,8 +456,19 @@ func (v *Vault) Fingerprint(ctx context.Context, namespace, name string, version
 	}
 	var fp string
 	err := v.withR(func() error {
-		if err := v.checkHoneytoken(ctx, namespace, name, SystemAgent, "fingerprint"); err != nil {
+		var lookup store.LookupKind
+		if decoysHidden(ctx) {
+			lookup = store.LookupSecret
+		}
+		hit, err := v.tripHoneytoken(ctx, namespace, name, agent, "fingerprint", lookup, version)
+		if err != nil {
 			return err
+		}
+		if hit {
+			if !decoysHidden(ctx) {
+				return honeytokenErr(namespace, name)
+			}
+			return notFoundErr(namespace, name, store.ErrNotFound)
 		}
 		ct, _, err := v.fetch(ctx, namespace, name, version)
 		if err != nil {
@@ -420,14 +524,34 @@ func (v *Vault) RevokeSecret(ctx context.Context, namespace, name, agent string)
 		return err
 	}
 	return v.withR(func() error {
-		d := v.engine.Evaluate(agent, namespace, "*", "revoke")
-		if !d.Allowed {
-			if err := v.logAudit(ctx, "POLICY_DENIED", store.Name(name),
-				fmt.Sprintf("Action: revoke, Agent: %s, Namespace: %s, Reason: %s", agent, namespace, d.Reason)); err != nil {
-				return err
-			}
-			return deniedErr("Unauthorized to revoke secret.")
+		// RGT-548: revoking a decoy is a touch of the decoy: trip the wire
+		// (before the policy, like a read) and refuse; nothing is revoked.
+		d := v.engine.Evaluate(agent, namespace, "*", "revoke") // pure: decided once, used below
+		var lookup store.LookupKind
+		if decoysHidden(ctx) && d.Allowed {
+			lookup = store.LookupRevoke
 		}
-		return v.store.RevokeSecret(ctx, namespace, name, v.policyHash)
+		hit, err := v.tripHoneytoken(ctx, namespace, name, agent, "revoke", lookup, 0)
+		if err != nil {
+			return err
+		}
+		if hit && !decoysHidden(ctx) {
+			return honeytokenErr(namespace, name)
+		}
+		if !d.Allowed {
+			if !hit { // a hidden decoy has its HONEYTOKEN_TRIGGERED row instead
+				if err := v.logAudit(ctx, "POLICY_DENIED", store.Name(name),
+					fmt.Sprintf("Action: revoke, Agent: %s, Namespace: %s, Reason: %s", agent, namespace, d.Reason)); err != nil {
+					return err
+				}
+			}
+			return RevokeDenied()
+		}
+		if hit {
+			// A hidden decoy answers like a missing name: a no-op. Its
+			// HONEYTOKEN_TRIGGERED row stands in for the revoke's own row.
+			return nil
+		}
+		return v.store.RevokeSecret(context.WithoutCancel(ctx), namespace, name, v.policyHash) // same context kind as a decoy's write
 	})
 }

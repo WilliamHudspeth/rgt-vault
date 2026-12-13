@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/audit"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 
 	_ "modernc.org/sqlite" // registers the pure-Go "sqlite" driver (CGO_ENABLED=0)
 )
@@ -203,7 +204,7 @@ func migrations() ([]migration, error) {
 func (s *Store) applyMigrations(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	conn, err := s.db.Conn(ctx)
+	conn, err := connectRetryBusy(ctx, s.db)
 	if err != nil {
 		return fmt.Errorf("store: connect: %w", err)
 	}
@@ -212,29 +213,29 @@ func (s *Store) applyMigrations(ctx context.Context) error {
 	if _, err := conn.ExecContext(ctx, createSchemaMigrations); err != nil {
 		return fmt.Errorf("store: create schema_migrations: %w", err)
 	}
-	applied := map[int]bool{}
-	rows, err := conn.QueryContext(ctx, "SELECT version FROM schema_migrations")
-	if err != nil {
-		return fmt.Errorf("store: read schema_migrations: %w", err)
-	}
-	for rows.Next() {
-		var v int
-		if err := rows.Scan(&v); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("store: read schema_migrations: %w", err)
-		}
-		applied[v] = true
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("store: read schema_migrations: %w", err)
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("store: read schema_migrations: %w", err)
-	}
-
 	ms, err := migrations()
 	if err != nil {
 		return fmt.Errorf("store: load migrations: %w", err)
+	}
+	applied, err := appliedMigrations(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if !anyPending(ms, applied) {
+		return nil
+	}
+	// RGT-549: two processes opening the same NEW (or not yet migrated)
+	// database at once both saw "nothing applied" and ran the same scripts;
+	// the second failed on "duplicate column" or the schema_migrations
+	// primary key. Serialise the migrating section across processes and
+	// look again once it is ours: whoever lost the race finds it done.
+	unlock, err := secfile.Lock(s.path + ".migrate.lock")
+	if err != nil {
+		return fmt.Errorf("store: lock migrations: %w", err)
+	}
+	defer unlock()
+	if applied, err = appliedMigrations(ctx, conn); err != nil {
+		return err
 	}
 	for _, m := range ms {
 		if applied[m.version] {
@@ -253,6 +254,63 @@ func (s *Store) applyMigrations(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// connectRetryBusy opens the first connection. Its journal_mode(WAL) pragma
+// switches a brand-new database file into WAL mode, which fails at once with
+// SQLITE_BUSY (the busy handler is not consulted) while another process is
+// doing the same or is running the first migrations. Retry for a bounded time
+// instead of failing the open (RGT-549).
+func connectRetryBusy(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := db.Conn(ctx)
+		if err == nil || !isBusy(err) || time.Now().After(deadline) {
+			return conn, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func isBusy(err error) bool {
+	m := err.Error()
+	return strings.Contains(m, "SQLITE_BUSY") || strings.Contains(m, "database is locked")
+}
+
+func appliedMigrations(ctx context.Context, conn *sql.Conn) (map[int]bool, error) {
+	applied := map[int]bool{}
+	rows, err := conn.QueryContext(ctx, "SELECT version FROM schema_migrations")
+	if err != nil {
+		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
+	}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("store: read schema_migrations: %w", err)
+		}
+		applied[v] = true
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: read schema_migrations: %w", err)
+	}
+	return applied, nil
+}
+
+func anyPending(ms []migration, applied map[int]bool) bool {
+	for _, m := range ms {
+		if !applied[m.version] {
+			return true
+		}
+	}
+	return false
 }
 
 // writeTx runs fn in a BEGIN IMMEDIATE transaction under the process write

@@ -157,7 +157,16 @@ jobs:
       - name: go vet
         run: go vet ./...
       - name: go test (race)
+        env:
+          # The honeytoken timing test writes its results table here (and to
+          # the job summary), pass or fail (RGT-555).
+          RGT_TIMING_REPORT: ${{ runner.temp }}/honeytoken-timing.md
         run: go test -race -count=1 -coverprofile=cover.out ./...
+      # A step's job-summary file is private to the step, so the table is also
+      # printed here, to be in the log of every run.
+      - name: Honeytoken timing table
+        if: always()
+        run: cat "${{ runner.temp }}/honeytoken-timing.md" 2>/dev/null || echo "(no timing table)"
       - name: Upload coverage profile
         if: always() && matrix.os == 'ubuntu-24.04'
         uses: actions/upload-artifact@v7

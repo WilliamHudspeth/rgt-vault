@@ -99,6 +99,25 @@ func honeytokenErr(namespace, name string) error {
 	return newErr([]error{ErrHoneytoken, ErrPermission}, nil, "Honeytoken access detected: %s/%s", namespace, name)
 }
 
+// The three policy refusals below are exported so a caller that must answer
+// a honeytoken hit exactly like a policy denial (RGT-548/555: a decoy must
+// not be told apart from a refused secret by its message) builds the very
+// same error the vault builds for a denied operation: same text, same kind.
+
+// ReadDenied is the refusal of a read (lease, use) that the ABAC policy
+// denies.
+func ReadDenied(agent, name, namespace, purpose string) error {
+	return deniedErr("Agent '%s' denied read access to '%s' (%s/%s)", agent, name, namespace, purpose)
+}
+
+// WriteDenied is the refusal of a write that the ABAC policy denies.
+func WriteDenied(agent, name, namespace, purpose string) error {
+	return deniedErr("Agent '%s' denied write access to '%s' (%s/%s)", agent, name, namespace, purpose)
+}
+
+// RevokeDenied is the refusal of a revoke that the ABAC policy denies.
+func RevokeDenied() error { return deniedErr("Unauthorized to revoke secret.") }
+
 func notFoundErr(namespace, name string, cause error) error {
 	return newErr([]error{ErrNotFound, store.ErrNotFound}, cause, "Secret '%s/%s' not found.", namespace, name)
 }

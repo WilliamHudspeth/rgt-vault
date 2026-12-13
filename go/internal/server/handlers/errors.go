@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -108,12 +109,47 @@ func classify(err error) (*AppError, bool) {
 	if errors.As(err, &ae) {
 		return ae, true
 	}
+	// RGT-555: a honeytoken must never be told apart from a refusal by its
+	// text. Every route that can hit one answers it itself (lease, use, set,
+	// revoke: maskHoneytoken or WithDecoysHidden; fingerprint, capabilities:
+	// their own mapping), so NO route may reach this line. It is a last
+	// resort that keeps the vault's "Honeytoken access detected: ns/name" from
+	// a client; its generic text matches no real route's answer, so reaching
+	// it is a bug: it is logged at ERROR and counted, and the tests that run
+	// every route assert the count stays 0 (HoneytokenBackstopHits).
+	if errors.Is(err, vault.ErrHoneytoken) {
+		honeytokenBackstopHits.Add(1)
+		logging.For("http").Error("a honeytoken refusal reached the generic error mapping; the route must answer it like its own denial or a missing name")
+		return newAppError(http.StatusForbidden, "PolicyDeniedError", "access denied"), true
+	}
 	for _, r := range statusRules {
 		if errors.Is(err, r.kind) {
 			return newAppError(r.status, r.class, err.Error()), true
 		}
 	}
 	return nil, false
+}
+
+var honeytokenBackstopHits atomic.Int64
+
+// HoneytokenBackstopHits counts honeytoken refusals that reached the generic
+// error mapping instead of their route's own answer. It must stay 0 (tests).
+func HoneytokenBackstopHits() int64 { return honeytokenBackstopHits.Load() }
+
+// maskHoneytoken answers a honeytoken hit exactly like the policy denial
+// denied() builds for the same operation: same status, error class and
+// message, through the same writer (so the same headers), differing only in
+// the incident id. The vault has already written HONEYTOKEN_TRIGGERED, and
+// the audit row is the alarm. Any other error is returned unchanged.
+//
+// Without it, a decoy in a namespace the agent may read answered "403
+// PermissionError: Honeytoken access detected: ns/name", which tells an
+// attacker which names to leave alone (RGT-555).
+func maskHoneytoken(err error, denied func() error) error {
+	if err != nil && errors.Is(err, vault.ErrHoneytoken) {
+		return denied()
+	}
+	return err
 }
 
 // NewIncidentID returns a fresh random incident id: 64 bits from

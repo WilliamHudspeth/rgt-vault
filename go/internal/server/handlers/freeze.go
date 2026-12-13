@@ -107,13 +107,58 @@ func (h *Handlers) fail(w http.ResponseWriter, r *http.Request, err error) {
 	writeError(w, r, err)
 }
 
-// maxFrozenBodyPeek bounds the body read for the honeytoken record below.
-const maxFrozenBodyPeek = 64 << 10
+// maxFrozenBodyScan bounds the bytes read from a request body to find the
+// secret name for the honeytoken record below. The server's own body limit
+// (1 MiB by default) applies first; this is only a second bound. The whole
+// body is scanned, not a prefix: JSON field order is the caller's choice, and
+// a large "value" before "name" must not hide the name.
+const maxFrozenBodyScan = 8 << 20
+
+// scanTopLevel reads the top-level members of a JSON object and returns the
+// string values of the wanted keys (the last one wins, as in encoding/json;
+// a wanted key whose value is not a string is absent). It streams: members it
+// does not want are skipped as they are read, so field order and size do not
+// matter. A malformed or truncated body yields what was read before the fault.
+func scanTopLevel(body io.Reader, want ...string) map[string]string {
+	out := map[string]string{}
+	if body == nil {
+		return out
+	}
+	dec := json.NewDecoder(io.LimitReader(body, maxFrozenBodyScan))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return out
+	}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return out
+		}
+		key, _ := kt.(string)
+		wanted := false
+		for _, w := range want {
+			wanted = wanted || w == key
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return out
+		}
+		if !wanted {
+			continue
+		}
+		var str string
+		if json.Unmarshal(v, &str) == nil {
+			out[key] = str
+		} else {
+			delete(out, key)
+		}
+	}
+	return out
+}
 
 // recordFrozenHoneytoken keeps the honeytoken tripwire working during a
 // freeze (review M-3): the vault refuses a frozen request before its own
 // honeytoken check runs, so for the routes that trigger a honeytoken when
-// the vault is not frozen (lease, use, fingerprint) the gate records the
+// the vault is not frozen (lease, use, fingerprint, set, revoke) the gate records the
 // same HONEYTOKEN_TRIGGERED row first and raises a security event. The
 // caller's answer does not change: the same 503 VaultFrozen as any other
 // frozen request.
@@ -121,37 +166,78 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 	if h.Vault == nil {
 		return
 	}
-	rest, ok := strings.CutPrefix(r.URL.Path, "/v1/secrets/")
-	if !ok {
-		return
-	}
-	parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
 	p, _ := PrincipalFromContext(r.Context())
 	agent, purpose := p.Agent, ""
-	switch {
-	case r.Method == http.MethodGet && len(parts) == 2:
-		agent, purpose = vault.SystemAgent, "fingerprint"
-	case r.Method == http.MethodPost && len(parts) == 3 && (parts[2] == "use" || parts[2] == "lease"):
-		var body struct {
-			Agent   *string `json:"agent"`
-			Purpose *string `json:"purpose"`
+	var ns, name string
+	if r.Method == http.MethodPost && strings.TrimSuffix(r.URL.Path, "/") == "/v1/secrets" {
+		// set (RGT-548): the name is in the body, wherever the caller put it.
+		body := scanTopLevel(r.Body, "name", "namespace", "agent", "purpose")
+		nm, ok := body["name"]
+		if !ok {
+			return
 		}
-		if r.Body != nil {
-			_ = json.NewDecoder(io.LimitReader(r.Body, maxFrozenBodyPeek)).Decode(&body)
+		ns, name = vault.DefaultNamespace, nm
+		if v, ok := body["namespace"]; ok {
+			ns = v
 		}
-		if p.Legacy && body.Agent != nil {
-			agent = *body.Agent // legacy: the self-asserted subject, as the handler would use
+		if p.Legacy { // the handler's subject: the claimed agent, else "cli"
+			agent = "cli"
+			if v, ok := body["agent"]; ok {
+				agent = v
+			}
 		}
-		if body.Purpose != nil {
-			purpose = *body.Purpose
-		} else if parts[2] == "lease" {
-			purpose = LeasePurposeDefault
+		if v := body["purpose"]; v != "" {
+			purpose = v
+		} else {
+			purpose = "write"
 		}
-	default:
-		return
+	} else {
+		rest, ok := strings.CutPrefix(r.URL.Path, "/v1/secrets/")
+		if !ok {
+			return
+		}
+		parts := strings.Split(strings.TrimSuffix(rest, "/"), "/")
+		switch {
+		case r.Method == http.MethodGet && len(parts) == 2:
+			purpose = "fingerprint"
+			if agent == "" { // the legacy shared token has no caller identity
+				agent = vault.SystemAgent
+			}
+		case r.Method == http.MethodPost && len(parts) == 3 && parts[2] == "revoke":
+			// RGT-548: the agent is ?agent= (legacy: self-asserted), else the token's.
+			purpose = "revoke"
+			if p.Legacy {
+				agent = vault.SystemAgent
+				if q := r.URL.Query()["agent"]; len(q) > 0 {
+					agent = q[0]
+				}
+			}
+		case r.Method == http.MethodPost && len(parts) == 3 && (parts[2] == "use" || parts[2] == "lease"):
+			body := scanTopLevel(r.Body, "agent", "purpose")
+			if p.Legacy { // the handler's subject: the claimed agent; lease defaults to "cli"
+				v, claimed := body["agent"]
+				switch {
+				case claimed:
+					agent = v
+				case parts[2] == "lease":
+					agent = "cli"
+				default:
+					return // use without an agent is a 422 before any vault call, not a touch
+				}
+			}
+			if v, ok := body["purpose"]; ok {
+				purpose = v
+			} else if parts[2] == "lease" {
+				purpose = LeasePurposeDefault
+			}
+		default:
+			return
+		}
+		ns, name = parts[0], parts[1]
 	}
-	ns, name := parts[0], parts[1]
-	ctx := context.WithoutCancel(r.Context())
+	// The vault writes the row; the alert below carries the token and address,
+	// so the vault's own alert is switched off for this call.
+	ctx := vault.WithoutHoneytokenAlert(context.WithoutCancel(r.Context()))
 	// Read-only lookup first (round-3 LOW-3): an ordinary request while
 	// frozen is never charged to any limiter, so a freeze cannot use up an
 	// agent's lease budget or hide a later decoy hit.
@@ -183,11 +269,11 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 	if !emit {
 		return
 	}
-	detail := "honeytoken " + ns + "/" + name + " accessed while the vault is frozen (token=" + p.TokenID + " ip=" + ClientIP(r) + ")"
+	detail := "honeytoken secret=" + ns + "/" + name + " accessed while the vault is frozen (token=" + p.TokenID + " ip=" + ClientIP(r) + ")"
 	if err != nil {
 		detail += "; the audit row could not be written"
 	}
-	h.notify(ctx, approval.Event{Kind: approval.EventKind("HONEYTOKEN_TRIGGERED"), Agent: agent,
+	h.notify(ctx, approval.Event{Kind: approval.EventHoneytoken, Agent: agent,
 		Detail: detail + suppressedSuffix(suppressed), Time: time.Now()})
 }
 

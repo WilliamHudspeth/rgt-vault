@@ -148,28 +148,67 @@ func (h *Handlers) reportApprovalFailure(w http.ResponseWriter, r *http.Request,
 // the broker is consulted with the request pinned to the calling token.
 // require2FA makes the operator supply a TOTP code (the secret's flag, or
 // the new version's). A denial, a timeout and a cancelled request are all 403.
-func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.GatedOp, agent, namespace, name, purpose string, require2FA bool, abacPurpose, abacAction string) bool {
+func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.GatedOp, agent, namespace, name, purpose string, require2FA bool, abacPurpose, abacAction string) (context.Context, bool) {
+	ctx := r.Context()
 	if !h.gated[op] {
-		return true
+		return ctx, true
 	}
 	if h.Broker == nil {
 		writeError(w, r, newAppError(http.StatusConflict, "Conflict", "approval is required for "+string(op)+" but no approval broker is active"))
-		return false
+		return ctx, false
 	}
 	// Validate before anything reaches the operator's queue: the request
 	// fields are shown on the operator's screen.
 	if err := vault.ValidateRequestFields(namespace, name, agent, purpose); err != nil {
 		h.fail(w, r, err)
-		return false
+		return ctx, false
 	}
 	// Rate limit BEFORE parking, like the read path does: one agent token
 	// must not be able to bury the operator's queue.
 	if err := h.Vault.AllowGated(r.Context(), name, agent); err != nil {
 		h.fail(w, r, err)
-		return false
+		return ctx, false
 	}
 	if abacAction != "" && !h.Vault.PolicyAllows(agent, namespace, abacPurpose, abacAction) {
-		return true // the vault refuses and audits it
+		return ctx, true // the vault refuses and audits it
+	}
+	// A decoy (RGT-548, review LOW-4). It is parked like any other name, so
+	// that the wait cannot tell it apart: a set of a new name and a set of a
+	// decoy both wait for the operator, a revoke likewise. The wire trips
+	// now (audit row and alert) rather than after the operator's answer, and
+	// the vault does not trip a second time when the approved operation runs.
+	// An approved decoy set is still refused (nothing can be stored under a
+	// decoy's name) and an approved decoy revoke is a no-op. The operator
+	// sees the entry flagged as a decoy in `requests list` (ListRequests).
+	// A failed lookup is logged and the request goes on as for any name (the
+	// vault looks again when the approved operation runs, and refuses with
+	// its own error if it still cannot); it never silently skips the check.
+	hit, err := h.Vault.IsHoneytoken(ctx, namespace, name)
+	if err != nil {
+		logging.For("approval").Warn("honeytoken lookup before approval failed, the vault checks again when it runs",
+			slog.String(logging.FieldEvent, string(op)), slog.String("error", LogSafe(err.Error())))
+	} else if hit && (op == approval.OpSet || op == approval.OpRevoke) {
+		trip := purpose
+		if trip == "" {
+			trip = "revoke"
+			if op == approval.OpSet {
+				trip = "write"
+			}
+		}
+		// The mark that stops the vault from tripping a second time is set
+		// only once the row is really written: a failed write is retried once
+		// and, if it still fails, left to the vault to write when (and if) the
+		// approved operation runs.
+		_, rerr := h.Vault.RecordHoneytokenAccess(context.WithoutCancel(ctx), namespace, name, agent, trip)
+		if rerr != nil {
+			_, rerr = h.Vault.RecordHoneytokenAccess(context.WithoutCancel(ctx), namespace, name, agent, trip)
+		}
+		if rerr != nil {
+			logging.For("approval").Error("the HONEYTOKEN_TRIGGERED row could not be written before approval; the vault writes it when the operation runs",
+				slog.String(logging.FieldEvent, string(op)), slog.String("error", LogSafe(rerr.Error())))
+		} else {
+			ctx = vault.WithHoneytokenRecorded(ctx)
+		}
 	}
 	req := approval.NewRequest(agent, namespace, name, purpose,
 		approval.WithAction(string(op)), approval.With2FA(require2FA))
@@ -178,7 +217,7 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 	}
 	if h.frozen() { // never park a request while frozen (RGT-540)
 		h.fail(w, r, ErrVaultFrozen)
-		return false
+		return ctx, false
 	}
 	ticket, err := h.Broker.Submit(req)
 	if err != nil {
@@ -193,11 +232,11 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 			}
 		}
 		h.fail(w, r, err)
-		return false
+		return ctx, false
 	}
 	d := ticket.Wait(r.Context())
 	if d.Allowed && !h.frozen() {
-		return true
+		return ctx, true
 	}
 	if d.Allowed { // approved, but the vault froze meanwhile
 		d.Allowed, d.Reason = false, ErrVaultFrozen.Error()
@@ -206,7 +245,7 @@ func (h *Handlers) gate(w http.ResponseWriter, r *http.Request, op approval.Gate
 		fmt.Sprintf("Agent: %s, Namespace: %s, Action: %s, Reason: %s", agent, namespace, op, d.Reason), sql.NullString{String: agent, Valid: agent != ""})
 	h.fail(w, r, newAppError(http.StatusForbidden, "PolicyDeniedError",
 		fmt.Sprintf("approval denied for %s of '%s' (%s): %s", op, name, namespace, d.Reason)))
-	return false
+	return ctx, false
 }
 
 // eventCoalesceWindow: at most one audit row and one notification per
