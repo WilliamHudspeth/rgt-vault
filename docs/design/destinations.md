@@ -231,7 +231,7 @@ Out of reach:
 - wide lists written by the operator (`*.example.com` on a domain where
   others can get subdomains);
 - secrets without an entry in `warn` mode;
-- approval prompts do not show the destination (follow-up);
+- an approval prompt shows the host:port but not the path, query or body (RGT-543 added the host:port);
 - the Python line, which does not enforce destinations at all.
 
 ## Rejected options

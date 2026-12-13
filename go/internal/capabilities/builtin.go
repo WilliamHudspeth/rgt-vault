@@ -151,6 +151,8 @@ func useHandler(actions ActionRegistry) Handler {
 			Namespace: namespace,
 			Agent:     c.AgentID,
 			Purpose:   CapabilityPurpose(c.Capability),
+			// RGT-543: shown to the operator before approval.
+			UseAction: actionName, Destination: destinationOf(act, params),
 		}, func(secret []byte) error {
 			// RGT-523: name the secret for the destination check, with
 			// exactly the values passed to Lease above.
@@ -169,6 +171,19 @@ func useHandler(actions ActionRegistry) Handler {
 		}
 		return map[string]any{"ok": true, "action": actionName, "result": result}, nil
 	}
+}
+
+// destinationReporter is implemented by an Action that sends the secret to a
+// host: it returns the validated host:port, "" when it sends nothing.
+type destinationReporter interface {
+	ApprovalDestination(params map[string]any) string
+}
+
+func destinationOf(a Action, params map[string]any) string {
+	if d, ok := a.(destinationReporter); ok {
+		return d.ApprovalDestination(params)
+	}
+	return ""
 }
 
 // pyTruthy is Python truthiness for a JSON value (`x or {}`).

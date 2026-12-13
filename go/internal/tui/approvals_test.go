@@ -579,3 +579,55 @@ func TestRequestsView_FlagsADecoy(t *testing.T) {
 		t.Fatalf("view:\n%s", v)
 	}
 }
+
+// RGT-543: the list, the confirmation and the 2FA prompt show the action a
+// secret is used with and the server's validated host:port; a plain lease
+// shows neither, and nothing hostile reaches the terminal.
+func TestRequestsView_ShowsActionAndDestination(t *testing.T) {
+	reqs := twoRequests()
+	reqs[0].UseAction, reqs[0].Destination = "http_get_with_auth", "api.example.com:8443"
+	reqs[1].UseAction, reqs[1].Destination = "http_post_with_auth", "<invalid>"
+	f := &fakeApprover{reqs: reqs}
+	m := loadedModel(t, f)
+	v := m.View()
+	if !strings.Contains(v, "runs http_get_with_auth -> api.example.com:8443") ||
+		!strings.Contains(v, "runs http_post_with_auth -> <invalid> (the action will be refused)") {
+		t.Fatalf("list view:\n%s", v)
+	}
+	m, _ = step(m, key("a"))
+	// After the question, not the list above it.
+	v = m.View()
+	i := strings.Index(v, "Approve bot-one's request for prod/plain-secret")
+	if i < 0 || !strings.Contains(v[i:], "\n  runs http_get_with_auth -> api.example.com:8443\n") {
+		t.Errorf("confirm view:\n%s", v)
+	}
+	m, _ = step(m, key("n"))
+	m, _ = step(m, key("j"))
+	m, _ = step(m, key("a"))
+	v = m.View()
+	i = strings.Index(v, "2FA required to approve 'guarded'")
+	if i < 0 || !strings.Contains(v[i:], "\n  runs http_post_with_auth -> <invalid>") {
+		t.Errorf("2FA view:\n%s", v)
+	}
+
+	reqs[0].Destination = "<unknown>"
+	m = loadedModel(t, &fakeApprover{reqs: reqs})
+	if v := m.View(); !strings.Contains(v, "runs http_get_with_auth -> <unknown> (destination not reported)") {
+		t.Errorf("unknown destination:\n%s", v)
+	}
+
+	// A plain lease: no destination text at all.
+	m = loadedModel(t, &fakeApprover{reqs: twoRequests()})
+	if v := m.View(); strings.Contains(v, "runs ") || strings.Contains(v, "->") {
+		t.Errorf("a plain request shows an action line:\n%s", v)
+	}
+
+	evil := "\x1b[31mEVIL\x1b]0;x\x07\u202e\r\n"
+	m = loadedModel(t, &fakeApprover{reqs: []PendingRequest{{RequestID: "e", Agent: "a", Namespace: "n", SecretName: "k", Purpose: "p", Action: "read", UseAction: evil, Destination: evil}}})
+	m, _ = step(m, key("a"))
+	for _, bad := range []string{"\x1b", "\x07", "\u202e", "\r"} {
+		if strings.Contains(m.View(), bad) {
+			t.Errorf("view contains %q", bad)
+		}
+	}
+}

@@ -123,7 +123,7 @@ the prompt). The table is the same story by hand. In the commands, `$U` is `$RGT
 |---|---|---|---|
 | 0:00 | operator | `rgt-vault token list` | "Three identities: me, the coding agent, an intern bot. The agents hold a vault token, not a GitHub token." |
 | 0:30 | agent | `use-github` (= `rgt-vault use GITHUB_TOKEN --namespace github --action http_get_with_auth --purpose ci-check --param url=$U/user`) | "The agent asks the vault to call the API for it. Nothing happens yet: the command waits." |
-| 1:00 | operator | `rgt-vault requests list`, then `approve-next` | "I see who is asking, for which secret and why. I approve." (type `y` at the prompt; the TUI also works: `rgt-vault tui --namespace github`.) |
+| 1:00 | operator | `rgt-vault requests list`, then `approve-next` | "I see who is asking, for which secret, why, and the host:port it would be sent to. I approve." (type `y` at the prompt; the TUI also works: `rgt-vault tui --namespace github`.) |
 | 1:15 | agent | the call returns `HTTP 200  {"login":"octo-demo",...}` | "The agent has the answer. The token went from the vault to the API and nowhere else." |
 | 1:45 | agent | `rgt-vault get GITHUB_TOKEN --namespace github` | "Can it just read the token? Its vault token has no lease scope: refused." |
 | 2:15 | agent | `use-github GITHUB_TOKEN billing` | "Same secret, a purpose the policy does not allow: denied up front, and logged." |
@@ -327,8 +327,10 @@ Revoke the token after the demo, and delete `gh.pat` (a copy is kept at `$DEMO/u
   with no `destinations:` entry cannot be used with those actions at all (unless the server runs with the
   temporary `--destinations=warn`). It limits where **the vault** sends the credential, not what the
   receiving service does with it.
-- **The approval screen shows who, which secret and why; it does not show the URL.** The destination list
-  is what stops a bad URL, not the human. The demo shows exactly that: the human approves, the vault refuses.
+- **The approval screen shows who, which secret, why, the action and the host:port; it does not show the path or query.**
+  The destination list is what stops a bad URL, not the human (a plausible host that is not on the secret's list is
+  still refused, and a listed host that is wrong for the secret is still approved by a human who does not look
+  closely). The demo shows the first case: the human approves, the vault refuses.
 - **`lease` still returns plaintext.** A token with the `lease` scope (`token mint --scope agent,lease`),
   the operator's offline `get`, and the MCP tool `lease_secret` give the secret to the caller, by design.
   Say "an agent that only *uses* a secret never sees it", not "a secret never leaves the vault".

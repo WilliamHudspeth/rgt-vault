@@ -57,6 +57,58 @@ for expr in '/^Environment=APP_ENV=production/d' 's/^Environment=APP_ENV=product
     fi
 done
 
+# The Go units' private state and capability set (RGT-513): UMask=0077,
+# StateDirectoryMode=0700 and an empty CapabilityBoundingSet= are enforced.
+for gu in rgt-vault-go.service rgt-vault-go-file.service; do
+    for spec in \
+        'UMask|/^UMask=/d' 'UMask|s/^UMask=.*/UMask=0022/' 'UMask|s/^UMask=.*/UMask=0027/' \
+        'StateDirectoryMode|/^StateDirectoryMode=/d' 'StateDirectoryMode|s/^StateDirectoryMode=.*/StateDirectoryMode=0750/' \
+        'CapabilityBoundingSet|/^CapabilityBoundingSet=/d' 'CapabilityBoundingSet|s/^CapabilityBoundingSet=.*/CapabilityBoundingSet=CAP_NET_BIND_SERVICE/' \
+        'CapabilityBoundingSet|s/^CapabilityBoundingSet=.*/CapabilityBoundingSet=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=/'; do
+        key="${spec%%|*}"; expr="${spec#*|}"
+        sed -E "$expr" "$here/../deploy/$gu" > "$tmp/s.service"
+        # The last mutation (a capability set that is reset again) is valid.
+        if [[ "$expr" == *'\nCapabilityBoundingSet=/' ]]; then
+            if ! "$lint" "$tmp/s.service" >/dev/null 2>&1; then
+                echo "FAIL: $gu: an emptied-again CapabilityBoundingSet was rejected" >&2
+                bad=$((bad + 1))
+            fi
+            continue
+        fi
+        if err="$("$lint" "$tmp/s.service" 2>&1 >/dev/null)"; then
+            echo "FAIL: $gu mutation '$expr' was accepted" >&2
+            bad=$((bad + 1))
+        elif [[ "$err" != *"$key"* ]]; then
+            echo "FAIL: $gu mutation '$expr' rejected for the wrong reason: $err" >&2
+            bad=$((bad + 1))
+        else
+            echo "ok: $gu $key mutation rejected"
+        fi
+    done
+done
+
+# The `serve` gate must not be dodged by how ExecStart is spelled: root flags
+# before `serve`, a quoted program name or an absolute path still make it a
+# serve unit, so the checks above and APP_ENV=production still apply.
+for gu in rgt-vault-go.service rgt-vault-go-file.service; do
+    for variant in 'rgt-vault --provider file serve' '"rgt-vault" serve' '"/opt/rgt-vault/bin/rgt-vault" serve' "'rgt-vault' --log-level debug serve"; do
+        for drop in '/^UMask=/d' '/^Environment=APP_ENV=production/d'; do
+            sed -E "s#^ExecStart=/opt/rgt-vault/bin/rgt-vault serve#ExecStart=$variant#; $drop" "$here/../deploy/$gu" > "$tmp/v.service"
+            want=UMask
+            [[ "$drop" == *APP_ENV* ]] && want=APP_ENV=production
+            if grep -q "^ExecStart=$variant" "$tmp/v.service" && err="$("$lint" "$tmp/v.service" 2>&1 >/dev/null)"; then
+                echo "FAIL: $gu with ExecStart '$variant' and '$drop' was accepted" >&2
+                bad=$((bad + 1))
+            elif [[ "$err" != *"$want"* ]]; then
+                echo "FAIL: $gu with ExecStart '$variant' and '$drop' rejected for the wrong reason: $err" >&2
+                bad=$((bad + 1))
+            else
+                echo "ok: $gu '$variant' ($want) rejected"
+            fi
+        done
+    done
+done
+
 # A log directory must be 0750 or stricter (RGT-512), in both Go units.
 for gu in rgt-vault-go.service rgt-vault-go-file.service; do
     for expr in 's/^LogsDirectoryMode=.*/LogsDirectoryMode=0755/' 's/^LogsDirectoryMode=.*/LogsDirectoryMode=0770/' '/^LogsDirectoryMode=/d'; do

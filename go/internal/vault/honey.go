@@ -12,7 +12,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"hash/fnv"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -23,13 +25,17 @@ import (
 // HoneyAuditPerAgent probes; after that only for the probes whose running
 // count is a power of two (64, 128, 256, ...). Every row carries
 // "probes_in_window", so the log still says how many probes there were
-// while a flood adds only O(log n) rows. The alert side has its own
-// de-duplication (internal/honeycap).
+// while a flood adds only O(log n) rows. On top of that budget (RGT-520) the
+// FIRST probe of each (agent, honey name) in a window always gets a row, so
+// a flood of one trap cannot hide a first probe of another. The alert side
+// has its own de-duplication (internal/honeycap).
 const (
 	HoneyAuditPerAgent = 32
 	HoneyAuditWindow   = time.Minute
-	// honeyMaxAgents bounds the limiter; past it, agents share one bucket.
-	honeyMaxAgents = 4096
+	// honeyMaxAgents bounds the limiter; past it, agents share one of
+	// honeyOverflowBuckets buckets chosen by a hash of the agent id.
+	honeyMaxAgents       = 4096
+	honeyOverflowBuckets = 64
 	// HoneyNameClip is how many bytes of a probed name reach an audit row
 	// or an alert; the rest is replaced by a "(+N bytes)" marker.
 	HoneyNameClip = 128
@@ -55,21 +61,36 @@ type honeyWindow struct {
 
 // honeyLimiter decides which probes get an audit row.
 type honeyLimiter struct {
-	mu  sync.Mutex
-	now func() time.Time
-	m   map[string]*honeyWindow
+	mu    sync.Mutex
+	now   func() time.Time
+	m     map[string]*honeyWindow
+	names map[string]time.Time // (agent, honey name) -> start of its window
 }
 
 func newHoneyLimiter() *honeyLimiter {
-	return &honeyLimiter{now: time.Now, m: map[string]*honeyWindow{}}
+	return &honeyLimiter{now: time.Now, m: map[string]*honeyWindow{}, names: map[string]time.Time{}}
 }
 
-// admit counts a probe by agent and reports the running count in the
-// window and whether to write a row for it.
-func (l *honeyLimiter) admit(agent string) (uint64, bool) {
+// HoneyOverflowKey is the shared bucket an agent falls into when a honey
+// table is full: one of honeyOverflowBuckets, chosen by a hash of the agent
+// id, so that new agents do not all compete for one first-probe row and
+// alert (RGT-520). It cannot be an agent id (agent ids are validated text).
+func HoneyOverflowKey(agent string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(agent))
+	return honeyOverflowKey + strconv.Itoa(int(h.Sum32()%honeyOverflowBuckets))
+}
+
+// admit counts a probe of the honey capability name (its configured
+// spelling, so bounded by the configuration) by agent and reports the
+// running count in the window and whether to write a row for it. A row is
+// written for the first probe of each (agent, name) in a window, whatever
+// the agent's budget says.
+func (l *honeyLimiter) admit(agent, name string) (uint64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
+	key, nameKey := agent, agent+"\x00"+name
 	if _, known := l.m[agent]; !known && len(l.m) >= honeyMaxAgents {
 		for k, old := range l.m {
 			if now.Sub(old.start) >= HoneyAuditWindow {
@@ -77,19 +98,34 @@ func (l *honeyLimiter) admit(agent string) (uint64, bool) {
 			}
 		}
 		if len(l.m) >= honeyMaxAgents {
-			agent = honeyOverflowKey // every further agent shares one bucket
+			key = HoneyOverflowKey(agent) // further agents share a bucket
 		}
 	}
-	w := l.m[agent]
+	if _, known := l.names[nameKey]; !known && len(l.names) >= honeyMaxAgents {
+		for k, start := range l.names {
+			if now.Sub(start) >= HoneyAuditWindow {
+				delete(l.names, k)
+			}
+		}
+		if len(l.names) >= honeyMaxAgents {
+			nameKey = HoneyOverflowKey(agent) + "\x00" + name
+		}
+	}
+	w := l.m[key]
 	if w == nil || now.Sub(w.start) >= HoneyAuditWindow {
 		w = &honeyWindow{start: now}
-		l.m[agent] = w
+		l.m[key] = w
 	}
 	w.n++
-	return w.n, w.n <= HoneyAuditPerAgent || w.n&(w.n-1) == 0
+	first := false
+	if start, known := l.names[nameKey]; !known || now.Sub(start) >= HoneyAuditWindow {
+		l.names[nameKey] = now
+		first = true
+	}
+	return w.n, first || w.n <= HoneyAuditPerAgent || w.n&(w.n-1) == 0
 }
 
-// honeyOverflowKey cannot be an agent id (agent ids are validated text).
+// honeyOverflowKey is the prefix of the overflow buckets.
 const honeyOverflowKey = "\x00overflow"
 
 // HoneyCapabilityEvent is the audit action of a honey-capability probe.
@@ -111,6 +147,10 @@ type HoneyProbe struct {
 	TokenPresented bool
 	// PayloadKeys is the number of top-level payload keys (not the values).
 	PayloadKeys int
+	// Matched is the configured honey name that Capability matched (set by
+	// the vault, RGT-520): the requested name can be padded, cased or clipped
+	// beyond recognition, this says which trap fired.
+	Matched string
 }
 
 // HoneyDetector decides which capability names are traps and raises the
@@ -123,6 +163,13 @@ type HoneyDetector interface {
 	Names() []string
 	// Tripped raises the alert. It must not block for long or panic.
 	Tripped(ctx context.Context, p HoneyProbe)
+}
+
+// HoneyMatcher is an optional extra of a HoneyDetector: it names the
+// configured honey name a requested name matched (internal/honeycap.Set
+// implements it). Without it the normalised requested name is recorded.
+type HoneyMatcher interface {
+	Match(name string) (configured string, ok bool)
 }
 
 // ReservingRegistry is a CapabilityRegistry that can atomically check its
@@ -160,10 +207,21 @@ func checkHoneyRegistry(h HoneyDetector, reg CapabilityRegistry) error {
 // whether name is a honey capability. A failed audit write does not change
 // the caller's answer (that would be an oracle); the alert still fires.
 func (v *Vault) honeyProbe(ctx context.Context, p HoneyProbe) bool {
-	if v.honey == nil || !v.honey.IsHoney(p.Capability) {
+	if v.honey == nil {
 		return false
 	}
-	count, write := v.honeyLimit.admit(p.Agent)
+	if m, ok := v.honey.(HoneyMatcher); ok {
+		var hit bool
+		if p.Matched, hit = m.Match(p.Capability); !hit {
+			return false
+		}
+	} else {
+		if !v.honey.IsHoney(p.Capability) {
+			return false
+		}
+		p.Matched = strings.ToLower(strings.TrimSpace(p.Capability))
+	}
+	count, write := v.honeyLimit.admit(p.Agent, p.Matched)
 	if write {
 		v.writeHoneyRow(ctx, p, count)
 	}
@@ -175,6 +233,7 @@ func (v *Vault) writeHoneyRow(ctx context.Context, p HoneyProbe, count uint64) {
 	details := pyDumps(pyObject{
 		{"agent", ClipHoneyName(p.Agent)},
 		{"capability", ClipHoneyName(p.Capability)},
+		{"honey_name", ClipHoneyName(p.Matched)},
 		{"capability_version", p.Version},
 		{"severity", "critical"},
 		{"source", p.Source},
