@@ -291,14 +291,24 @@ func TestTPMScratchSweptAtNextStart(t *testing.T) {
 	}
 }
 
-// The scratch directory is 0700 and the sweep removes the files' contents.
+// removeScratch overwrites the plaintext with zeros before it unlinks it. An
+// open handle keeps the inode readable after the unlink, which is how the zeros
+// are seen; Windows refuses to delete an open file, so there only the removal
+// is checked.
 func TestRemoveScratchZeroesFiles(t *testing.T) {
 	base := t.TempDir()
 	d := filepath.Join(base, "s")
 	_ = os.Mkdir(d, 0o700)
 	f := filepath.Join(d, "unseal.out")
 	_ = os.WriteFile(f, []byte("PLAINTEXT"), 0o600)
-	held, err := os.Open(f) // keep the inode alive to inspect it after the unlink
+	if runtime.GOOS == "windows" {
+		removeScratch(d)
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Fatal("directory not removed")
+		}
+		return
+	}
+	held, err := os.Open(f)
 	if err != nil {
 		t.Fatal(err)
 	}
