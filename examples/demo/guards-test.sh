@@ -184,6 +184,10 @@ BAD=$(grep -nE '\|[[:space:]]*(head\b|grep[[:space:]]+-[A-Za-z]*q|awk[^|]*\bexit
 [ -z "$BAD" ] || die "pipe into an early-exit consumer (capture the output first): $BAD"
 ok "no demo script pipes into head, grep -q or an awk that exits"
 # The pattern really fails: a producer that outlives the consumer dies of SIGPIPE under pipefail.
-( set -o pipefail; yes | head -1 >/dev/null ) 2>/dev/null && die "test setup: expected the early-exit pipe to fail under pipefail" || ok "(control) an early-exit pipe does fail under pipefail"
+if ( set -o pipefail; yes | head -1 >/dev/null ) 2>/dev/null; then
+  die "test setup: expected the early-exit pipe to fail under pipefail"
+else
+  ok "(control) an early-exit pipe does fail under pipefail"
+fi
 
 step "guards-test: PASS"
