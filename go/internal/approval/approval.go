@@ -62,6 +62,10 @@ type Request struct {
 	Require2FA  bool
 	RequestID   string
 	CreatedAt   time.Time
+	// ExpiresAt is when the request is auto-denied if nobody decides (set by
+	// Submit from the broker's timeout; the operator sees the time left,
+	// RGT-510). Zero for a request that was never submitted.
+	ExpiresAt time.Time
 	// Requester is the authenticated identity that made the request (set by
 	// Consult from the context, see WithRequester). The broker refuses to
 	// let it approve its own request.
@@ -189,6 +193,11 @@ var (
 	// ErrCodeReplayed: the TOTP code is genuine but was already used (or is
 	// older than the last accepted one). It matches ErrInvalidTOTP too.
 	ErrCodeReplayed = fmt.Errorf("%w: 2FA code already used", ErrInvalidTOTP)
+	// ErrVerifierUnavailable: the TOTP verifier could not check the code (its
+	// replay state is unreadable, unwritable or locked). Nothing was counted
+	// against the request or the operator; the operator can retry once the
+	// server's log shows the cause is fixed.
+	ErrVerifierUnavailable = fmt.Errorf("%w: the 2FA verifier is unavailable (its state cannot be used); the code was not counted, see the server log", ErrApproval)
 	// ErrTooManyAttempts: the request reached its bad-code cap and was denied.
 	ErrTooManyAttempts = fmt.Errorf("%w: too many invalid 2FA codes, request denied", ErrApproval)
 	// ErrTooManyPending: the pending-request cap (global or per agent) is
@@ -252,6 +261,24 @@ func (e *ThrottleError) Error() string {
 // Is makes errors.Is(err, ErrThrottled) work.
 func (e *ThrottleError) Is(target error) bool { return target == ErrThrottled || target == ErrApproval }
 
+// UnavailableError is returned when the TOTP verifier could not check a code.
+// It matches ErrVerifierUnavailable, never ErrInvalidTOTP: nothing was counted
+// against the request or the operator. RetryAfter is set when the broker has
+// stopped calling the verifier for a while ("retry later").
+type UnavailableError struct{ RetryAfter time.Duration }
+
+func (e *UnavailableError) Error() string {
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("%s: too many failures in a row, retry in %ds", ErrVerifierUnavailable.Error(), int(e.RetryAfter.Seconds())+1)
+	}
+	return ErrVerifierUnavailable.Error()
+}
+
+// Is makes errors.Is(err, ErrVerifierUnavailable) and ErrApproval work.
+func (e *UnavailableError) Is(target error) bool {
+	return target == ErrVerifierUnavailable || target == ErrApproval
+}
+
 // CodeResult is the outcome of a TOTP check (see WithTOTPChecker).
 type CodeResult int
 
@@ -262,6 +289,10 @@ const (
 	CodeOK
 	// CodeReplay: genuine but already used.
 	CodeReplay
+	// CodeUnavailable: the check could not be made (the verifier's state
+	// cannot be read, written or locked). The code is refused but is not the
+	// operator's fault: it is not counted toward any limit.
+	CodeUnavailable
 )
 
 // Default attempt limits (see WithAttemptLimits).
@@ -306,10 +337,21 @@ type Broker struct {
 	lockout          time.Duration
 	now              func() time.Time // attempt/lockout clock only
 
+	// verifyMu serializes the TOTP checks (which run OUTSIDE mu, so a verifier
+	// that waits on a file lock cannot stall List, Submit, Deny or the
+	// requests' own timeouts) and with them the counting of attempts: the next
+	// check starts only after the previous one was counted, so the bad-code
+	// limits still hold against parallel guessing.
+	verifyMu sync.Mutex
+
 	mu        sync.Mutex
 	pending   map[string]*pending
 	seq       uint64
 	operators map[string]*operatorState
+	// unavailable holds the times of recent CodeUnavailable results (broker
+	// wide: the verifier's state is shared); see maxUnavailablePerWindow.
+	unavailable []time.Time
+	backoff     time.Duration
 }
 
 var _ Gate = (*Broker)(nil)
@@ -322,8 +364,8 @@ type BrokerOption func(*Broker)
 func WithTimeout(d time.Duration) BrokerOption { return func(b *Broker) { b.timeout = d } }
 
 // WithTOTPVerifier sets the TOTP check used when a request requires 2FA. It
-// is called with the broker lock held, so it must not call back into the
-// broker. Pass (*totp.ReplayGuardedVerifier).Verify.
+// is called without the broker lock (checks are serialized with each other),
+// so it may be slow, but it must not call back into ApproveBy. Pass (*totp.ReplayGuardedVerifier).Verify.
 func WithTOTPVerifier(v func(code string) bool) BrokerOption {
 	return func(b *Broker) {
 		if v == nil {
@@ -378,6 +420,17 @@ func WithPendingLimits(global, perAgent int) BrokerOption {
 	}
 }
 
+// WithUnavailableBackoff sets how long the broker stops calling an unusable
+// TOTP verifier after it failed maxUnavailablePerWindow times in a minute
+// (default 10 s; <= 0 keeps the default).
+func WithUnavailableBackoff(d time.Duration) BrokerOption {
+	return func(b *Broker) {
+		if d > 0 {
+			b.backoff = d
+		}
+	}
+}
+
 // WithAttemptClock overrides the clock used for operator lockouts (tests).
 // Request deadlines always use the real clock.
 func WithAttemptClock(now func() time.Time) BrokerOption { return func(b *Broker) { b.now = now } }
@@ -386,6 +439,7 @@ func WithAttemptClock(now func() time.Time) BrokerOption { return func(b *Broker
 func NewBroker(opts ...BrokerOption) *Broker {
 	b := &Broker{
 		timeout:          DefaultTimeout,
+		backoff:          defaultUnavailableBackoff,
 		pending:          map[string]*pending{},
 		operators:        map[string]*operatorState{},
 		maxCodeAttempts:  DefaultMaxCodeAttempts,
@@ -446,7 +500,9 @@ func (b *Broker) Submit(req Request) (*Ticket, error) {
 		return nil, ErrTooManyPending
 	}
 	b.seq++
-	p := &pending{req: req, seq: b.seq, deadline: time.Now().Add(b.timeout), done: make(chan struct{})}
+	deadline := time.Now().Add(b.timeout)
+	req.ExpiresAt = deadline
+	p := &pending{req: req, seq: b.seq, deadline: deadline, done: make(chan struct{})}
 	b.pending[req.RequestID] = p
 	return &Ticket{b: b, p: p}, nil
 }
@@ -581,39 +637,138 @@ func (b *Broker) ApproveBy(requestID, totpCode string, who Approver) error {
 		who.Name = "operator"
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	p, err := b.lookup(requestID)
 	if err != nil {
+		b.mu.Unlock()
 		return err
 	}
 	if err := separation(p.req.Requester, who.Identity); err != nil {
+		b.mu.Unlock()
 		return err
 	}
-	if p.req.Require2FA {
-		if b.totp == nil {
-			return ErrTOTPNotConfigured
-		}
-		key := operatorKey(who)
-		if wait := b.lockedFor(key); wait > 0 {
-			return &ThrottleError{RetryAfter: wait}
-		}
-		if b.tableFull(key) {
-			// Fail closed: more live operator keys than the table holds.
-			return &ThrottleError{RetryAfter: b.lockout}
-		}
-		// A missing code is an attempt like any other (it is what a flood
-		// of empty calls looks like); it just never reaches the verifier.
-		res := CodeInvalid
-		if totpCode != "" {
-			res = b.totp(totpCode)
-		}
-		if res != CodeOK {
-			return b.badCode(p, key, res == CodeReplay, totpCode == "")
-		}
+	if !p.req.Require2FA {
+		b.decideApproved(p, who)
+		b.mu.Unlock()
+		return nil
 	}
+	b.mu.Unlock()
+	return b.approveWith2FA(requestID, p, totpCode, who)
+}
+
+// decideApproved records the approval (the broker lock is held).
+func (b *Broker) decideApproved(p *pending, who Approver) {
 	p.decision = &Decision{Allowed: true, Reason: "approved", DecidedBy: who.Name}
 	close(p.done)
+}
+
+// approveWith2FA checks the code OUTSIDE the broker lock. The checks are
+// serialized by verifyMu, and everything that decides the outcome is
+// re-validated under the lock after the check (the request may have been
+// denied, timed out or decided meanwhile; the operator may have been locked
+// out by the attempt before this one).
+func (b *Broker) approveWith2FA(requestID string, p *pending, totpCode string, who Approver) error {
+	b.verifyMu.Lock()
+	defer b.verifyMu.Unlock()
+
+	key := operatorKey(who)
+	b.mu.Lock()
+	if b.totp == nil {
+		b.mu.Unlock()
+		return ErrTOTPNotConfigured
+	}
+	if cur, err := b.lookup(requestID); err != nil || cur != p {
+		b.mu.Unlock()
+		if err == nil {
+			err = fmt.Errorf("%w: request %q", ErrAlreadyDecided, requestID)
+		}
+		return err
+	}
+	if wait := b.lockedFor(key); wait > 0 {
+		b.mu.Unlock()
+		return &ThrottleError{RetryAfter: wait}
+	}
+	if b.tableFull(key) {
+		// Fail closed: more live operator keys than the table holds.
+		b.mu.Unlock()
+		return &ThrottleError{RetryAfter: b.lockout}
+	}
+	// A broken verifier is not the operator's fault and is not counted, but it
+	// must not be hammered either: after a few unavailable results in a minute
+	// the checker is not called at all until the minute passes.
+	if wait := b.unavailableWait(); wait > 0 {
+		b.mu.Unlock()
+		return &UnavailableError{RetryAfter: wait}
+	}
+	check := b.totp
+	b.mu.Unlock()
+
+	// A missing code is an attempt like any other (it is what a flood of empty
+	// calls looks like); it just never reaches the verifier.
+	res := CodeInvalid
+	if totpCode != "" {
+		res = check(totpCode)
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if res == CodeUnavailable {
+		b.noteUnavailable()
+		return &UnavailableError{}
+	}
+	cur, err := b.lookup(requestID)
+	if err != nil || cur != p {
+		// Decided, denied or expired while the code was being checked. The
+		// code (if it was good) is spent; fail closed.
+		if err == nil {
+			err = fmt.Errorf("%w: request %q", ErrAlreadyDecided, requestID)
+		}
+		return err
+	}
+	if res != CodeOK {
+		return b.badCode(p, key, res == CodeReplay, totpCode == "")
+	}
+	if wait := b.lockedFor(key); wait > 0 {
+		return &ThrottleError{RetryAfter: wait} // locked while this check ran: fail closed
+	}
+	b.decideApproved(p, who)
 	return nil
+}
+
+// Coarse limit on refusals caused by an unusable verifier: once this many
+// happened within the window, the checker is not called again until
+// the backoff (default 10 s) has passed since the latest, so a broken verifier (whose
+// check may wait seconds for a file lock) is tried at most once per backoff
+// instead of once per call, and a repaired one is back within seconds.
+const (
+	maxUnavailablePerWindow   = 5
+	unavailableWindow         = time.Minute
+	defaultUnavailableBackoff = 10 * time.Second
+)
+
+// unavailableWait is how long the broker refuses to call the checker (0 =
+// call it). The broker lock is held.
+func (b *Broker) unavailableWait() time.Duration {
+	now := b.now()
+	kept := b.unavailable[:0]
+	for _, t := range b.unavailable {
+		if now.Sub(t) < unavailableWindow {
+			kept = append(kept, t)
+		}
+	}
+	b.unavailable = kept
+	if len(kept) < maxUnavailablePerWindow {
+		return 0
+	}
+	if wait := b.backoff - now.Sub(kept[len(kept)-1]); wait > 0 {
+		return wait
+	}
+	return 0
+}
+
+// noteUnavailable records one unavailable result (the broker lock is held).
+func (b *Broker) noteUnavailable() {
+	b.unavailableWait() // drop the old ones
+	b.unavailable = append(b.unavailable, b.now())
 }
 
 // separation enforces that the approving identity is not the requesting one.

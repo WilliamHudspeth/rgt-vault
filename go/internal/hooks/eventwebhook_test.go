@@ -50,7 +50,7 @@ func TestEventWebhookValidationAndGuards(t *testing.T) {
 	// A non-loopback host is refused at dial time unless allowRemote.
 	var mu sync.Mutex
 	var logs []string
-	w, err := NewEventWebhook("http://203.0.113.9:9/hook?token=SUPERSECRET", false, WithEventTimeout(2*time.Second))
+	w, err := NewEventWebhook("http://203.0.113.9:9/hook?token=SUPERSECRET", false, WithEventTimeout(2*time.Second), WithEventAllowInsecureHTTP(true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,20 +223,20 @@ func TestEventWebhookReservesCapacityForCriticalEvents(t *testing.T) {
 // The dial-time guard is what keeps the webhook on loopback: without
 // allowRemote a private address is refused by netguard.
 func TestEventWebhookRemoteRefusedWithoutAllowRemote(t *testing.T) {
-	w, _ := NewEventWebhook("http://10.0.0.5:9/", false, WithEventTimeout(time.Second))
+	w, _ := NewEventWebhook("http://10.0.0.5:9/", false, WithEventTimeout(time.Second), WithEventAllowInsecureHTTP(true))
 	err := w.Deliver(context.Background(), approval.Event{Kind: approval.EventBadCode})
 	if err == nil || !strings.Contains(err.Error(), "netguard") {
 		t.Fatalf("allowRemote=false to a private address: %v", err)
 	}
 	// The cloud metadata address is refused even WITH allowRemote.
-	w2, _ := NewEventWebhook("http://169.254.169.254/latest/meta-data/", true, WithEventTimeout(time.Second))
+	w2, _ := NewEventWebhook("http://169.254.169.254/latest/meta-data/", true, WithEventTimeout(time.Second), WithEventAllowInsecureHTTP(true))
 	err = w2.Deliver(context.Background(), approval.Event{Kind: approval.EventBadCode})
 	if err == nil || !strings.Contains(err.Error(), "netguard") {
 		t.Fatalf("metadata address with allowRemote: %v", err)
 	}
 	// allowRemote lifts the loopback-only rule (the dial then fails or
 	// times out on its own, but not in netguard).
-	w3, _ := NewEventWebhook("http://10.255.255.1:9/", true, WithEventTimeout(300*time.Millisecond))
+	w3, _ := NewEventWebhook("http://10.255.255.1:9/", true, WithEventTimeout(300*time.Millisecond), WithEventAllowInsecureHTTP(true))
 	err = w3.Deliver(context.Background(), approval.Event{Kind: approval.EventBadCode})
 	if err != nil && strings.Contains(err.Error(), "netguard") {
 		t.Fatalf("allowRemote=true was still refused by netguard: %v", err)

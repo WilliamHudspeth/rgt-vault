@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks/pyfmt"
 )
 
@@ -21,6 +22,10 @@ type Config struct {
 	FreezeFile string           `json:"freeze_file" yaml:"freeze_file"`
 	Webhook    *WebhookConfig   `json:"webhook" yaml:"webhook"`
 	TwoFactor  *TwoFactorConfig `json:"two_factor" yaml:"two_factor"`
+	// ReplayObserver, when set, is told when an agent hits its quota in the
+	// two_factor hook's replay cache (not a file setting; the embedding server
+	// supplies it, RGT-510).
+	ReplayObserver captoken.ReplayObserver `json:"-" yaml:"-"`
 }
 
 // WebhookConfig configures the webhook mode.
@@ -32,6 +37,10 @@ type WebhookConfig struct {
 	// AllowRemote permits non-loopback webhook hosts (Go-only; see
 	// WebhookHook).
 	AllowRemote bool `json:"allow_remote" yaml:"allow_remote"`
+	// AllowInsecureHTTP permits a plain http:// URL to a non-loopback host
+	// (RGT-509). Without it the URL must be https:// or loopback; the hook
+	// request carries the operation envelope and the bearer token.
+	AllowInsecureHTTP bool `json:"allow_insecure_http" yaml:"allow_insecure_http"`
 }
 
 // TwoFactorConfig configures the two_factor mode. SharedSecret wins over
@@ -78,7 +87,8 @@ func fromConfig(cfg Config, getenv func(string) string) (Hook, error) {
 		wh, err := NewWebhookHook(w.URL,
 			WithTimeout(time.Duration(w.TimeoutSeconds*float64(time.Second))),
 			WithBearerToken(w.BearerToken),
-			WithAllowRemote(w.AllowRemote))
+			WithAllowRemote(w.AllowRemote),
+			WithAllowInsecureHTTP(w.AllowInsecureHTTP))
 		if err != nil {
 			return nil, err
 		}
@@ -99,7 +109,7 @@ func fromConfig(cfg Config, getenv func(string) string) (Hook, error) {
 		if maxTTL == 0 {
 			maxTTL = 3600
 		}
-		th, err := NewTwoFactorHook([]byte(secret), WithMaxTTL(maxTTL))
+		th, err := NewTwoFactorHook([]byte(secret), WithMaxTTL(maxTTL), WithReplayObserver(cfg.ReplayObserver))
 		if err != nil {
 			return nil, err
 		}

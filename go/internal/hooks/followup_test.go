@@ -43,23 +43,22 @@ func TestRedactNoPrefix(t *testing.T) {
 }
 
 // Webhook hook ids (audit rows, denial messages) and deny reasons never
-// contain userinfo (whatever its form), the query, fragment or path.
-func TestWebhookHookIDNeverContainsUserinfo(t *testing.T) {
+// contain the query, fragment or path (a Slack-style URL embeds its secret
+// there). Userinfo is refused outright since RGT-509, and the refusal never
+// echoes it.
+func TestWebhookHookIDNeverContainsURLSecrets(t *testing.T) {
 	for _, raw := range []string{
-		"https://user:hunter2@soar.example/hook",
-		"https://user:@soar.example/hook",
-		"https://hunter2@soar.example/hook",               // token as user name
-		"https://us%40er:hun%3Ater2%2F@soar.example/hook", // percent-encoded
-		"https://user:hunter2@soar.example:8443/hook?k=hunter2#hunter2",
-		"http://user:hunter2@[::1]:9/hook",
+		"https://soar.example/hook?k=hunter2#hunter2",
 		"https://hooks.slack.example/services/T000/B000/hunter2", // secret in the path
+		"https://soar.example:8443/hook?k=hunter2",
+		"http://[::1]:9/hook/hunter2",
 	} {
 		wh, err := NewWebhookHook(raw)
 		if err != nil {
 			t.Fatalf("%s: %v", raw, err)
 		}
 		id := wh.ID()
-		for _, leak := range []string{"hunter2", "hun%3Ater2", "user", "us%40er", "@"} {
+		for _, leak := range []string{"hunter2", "@", "?", "#"} {
 			if strings.Contains(id, leak) {
 				t.Errorf("%s: hook id %q contains %q", raw, id, leak)
 			}
@@ -68,11 +67,34 @@ func TestWebhookHookIDNeverContainsUserinfo(t *testing.T) {
 			t.Errorf("%s: hook id %q is not scheme://host", raw, id)
 		}
 	}
-	// The unreachable reason never carries the URL (or its password) either.
+	// RGT-509: credentials in the URL are refused, in every spelling, and the
+	// error carries none of them.
+	for _, raw := range []string{
+		"https://user:hunter2@soar.example/hook",
+		"https://user:@soar.example/hook",
+		"https://hunter2@soar.example/hook",               // token as user name
+		"https://us%40er:hun%3Ater2%2F@soar.example/hook", // percent-encoded
+		"http://user:hunter2@[::1]:9/hook",
+	} {
+		_, err := NewWebhookHook(raw)
+		if err == nil {
+			t.Errorf("%s: userinfo URL accepted", raw)
+			continue
+		}
+		for _, leak := range []string{"hunter2", "hun%3Ater2", "us%40er"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Errorf("%s: error %q leaks %q", raw, err, leak)
+			}
+		}
+	}
+	// The unreachable reason never carries the URL (or its secret path) either.
 	srv := httptest.NewServer(http.NotFoundHandler())
 	addr := srv.Listener.Addr().String()
 	srv.Close()
-	wh, _ := NewWebhookHook("http://user:hunter2@"+addr+"/hook", WithTimeout(time.Second))
+	wh, err := NewWebhookHook("http://"+addr+"/hook/hunter2", WithTimeout(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
 	r, _ := wh.Consult(context.Background(), vault.HookRequest{Operation: "list"})
 	if r.Decision != vault.HookDeny || strings.Contains(r.Reason, "hunter2") {
 		t.Fatalf("reason = %q", r.Reason)
@@ -82,16 +104,19 @@ func TestWebhookHookIDNeverContainsUserinfo(t *testing.T) {
 		_, _ = w.Write([]byte(`{"decision":"deny","reason":"no"}`))
 	}))
 	defer srv2.Close()
-	wh, _ = NewWebhookHook(strings.Replace(srv2.URL, "http://", "http://user:hunter2@", 1))
+	wh, err = NewWebhookHook(srv2.URL + "/hook/hunter2")
+	if err != nil {
+		t.Fatal(err)
+	}
 	v := openVault(t, wh, nil, nil)
-	_, err := v.ListSecrets(context.Background(), vault.ListRequest{Namespace: "default", Agent: "bot"})
+	_, err = v.ListSecrets(context.Background(), vault.ListRequest{Namespace: "default", Agent: "bot"})
 	if err == nil || strings.Contains(err.Error(), "hunter2") {
 		t.Fatalf("denial: %v", err)
 	}
 	rows, _ := v.AuditLog(context.Background(), -1)
 	for _, row := range rows {
 		if strings.Contains(row.Details.String, "hunter2") {
-			t.Fatalf("audit row leaks the password: %s", row.Details.String)
+			t.Fatalf("audit row leaks the secret path: %s", row.Details.String)
 		}
 	}
 }
@@ -102,12 +127,12 @@ func TestReplayCachePurgesExpiredOnEveryAccept(t *testing.T) {
 	clock := now
 	h, _ := NewTwoFactorHook(testKey, WithClock(func() time.Time { return clock }))
 	for i, exp := range []int64{now.Unix() + 10, now.Unix() + 20, 0} {
-		if r := h.accept(string(rune('a'+i)), exp, "ok"); r.Decision != vault.HookAllow {
+		if r := h.accept("", string(rune('a'+i)), exp, "ok"); r.Decision != vault.HookAllow {
 			t.Fatal(r)
 		}
 	}
 	clock = now.Add(15 * time.Second) // "a" expired, "b" live, "c" never expires
-	if r := h.accept("d", now.Unix()+100, "ok"); r.Decision != vault.HookAllow {
+	if r := h.accept("", "d", now.Unix()+100, "ok"); r.Decision != vault.HookAllow {
 		t.Fatal(r)
 	}
 	if _, ok := h.seen["a"]; ok {
@@ -119,7 +144,7 @@ func TestReplayCachePurgesExpiredOnEveryAccept(t *testing.T) {
 		}
 	}
 	// A still-live id stays a replay.
-	if r := h.accept("b", now.Unix()+20, "ok"); r.Reason != "capability_token replay detected" {
+	if r := h.accept("", "b", now.Unix()+20, "ok"); r.Reason != "capability_token replay detected" {
 		t.Fatalf("replay after purge: %+v", r)
 	}
 	// An expired v1 token cannot come back once its id is purged: its own
@@ -132,7 +157,7 @@ func TestReplayCachePurgesExpiredOnEveryAccept(t *testing.T) {
 		t.Fatal(r)
 	}
 	h2.now = func() time.Time { return now.Add(time.Minute) }
-	_ = h2.accept("other", now.Unix()+3600, "ok") // triggers the purge
+	_ = h2.accept("", "other", now.Unix()+3600, "ok") // triggers the purge
 	if r, _ := h2.Consult(context.Background(), req); r.Decision != vault.HookDeny {
 		t.Fatalf("expired token accepted after purge: %+v", r)
 	}

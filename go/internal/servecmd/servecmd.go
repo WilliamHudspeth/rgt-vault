@@ -91,6 +91,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -99,9 +100,11 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/netguard"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
@@ -307,6 +310,11 @@ type Flags struct {
 	// same-user memory reads) for debugging (RGT-514; env RGT_VAULT_NO_MEMORY_HARDENING).
 	NoMemoryHardening bool
 
+	// CapabilityReplayAgentQuota is how many live capability tokens one agent
+	// may have in the single-use replay cache (RGT-510); 0 means the default
+	// (1024).
+	CapabilityReplayAgentQuota int
+
 	// RequireApprovalFor lists mutating operations (set, rotate, revoke,
 	// all) that also wait for operator approval (batch H2; default none).
 	RequireApprovalFor string
@@ -315,6 +323,10 @@ type Flags struct {
 	// the audit row and the log line every event always gets.
 	SecurityWebhookURL         string
 	SecurityWebhookAllowRemote bool
+	// SecurityWebhookAllowInsecureHTTP permits a plain http:// security
+	// webhook URL to a non-loopback host (RGT-509). Default: https, or http
+	// to loopback only.
+	SecurityWebhookAllowInsecureHTTP bool
 }
 
 // config is the resolved server configuration.
@@ -350,12 +362,15 @@ type config struct {
 	allowPrivateNetwork bool
 	destinations        actions.DestinationMode
 	freezeFile          string
+	replayAgentQuota    int
 	hookMode            string
 	allowWritableFreeze bool
 
 	gatedOps           []approval.GatedOp
 	securityWebhook    string
 	securityWebhookRem bool
+	// securityWebhookInsecure: plain http:// to a non-loopback host (RGT-509).
+	securityWebhookInsecure bool
 }
 
 // approvalActive reports whether an approval broker will run: reads
@@ -442,6 +457,19 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 		harnessPubKeyFiles:  pubKeys,
 		allowPrivateNetwork: f.AllowPrivateNetwork,
 	}
+	q := f.CapabilityReplayAgentQuota
+	if v := getenv("RGT_VAULT_CAPABILITY_REPLAY_AGENT_QUOTA"); q == 0 && v != "" {
+		n, perr := strconv.Atoi(strings.TrimSpace(v))
+		if perr != nil {
+			return config{}, fmt.Errorf("RGT_VAULT_CAPABILITY_REPLAY_AGENT_QUOTA %q is not a whole number", v)
+		}
+		q = n
+	}
+	if q < 0 || q > captoken.DefaultReplayCacheSize {
+		return config{}, fmt.Errorf("--capability-replay-agent-quota %d: use 1..%d (the replay cache holds %d tokens in all); 0 means the default %d",
+			q, captoken.DefaultReplayCacheSize, captoken.DefaultReplayCacheSize, captoken.DefaultReplayAgentQuota)
+	}
+	cfg.replayAgentQuota = q
 	if _, err := logging.ParseLevel(cfg.logLevel); err != nil {
 		return config{}, fmt.Errorf("invalid --log-level: %w", err)
 	}
@@ -473,6 +501,23 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 	cfg.securityWebhookRem = f.SecurityWebhookAllowRemote
 	if cfg.securityWebhookRem && cfg.securityWebhook == "" {
 		return config{}, errors.New("--security-webhook-allow-remote needs --security-webhook-url")
+	}
+	envInsecure, err := hooks.EnvBool("RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP", getenv("RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP"))
+	if err != nil {
+		return config{}, err
+	}
+	cfg.securityWebhookInsecure = f.SecurityWebhookAllowInsecureHTTP || envInsecure
+	if cfg.securityWebhookInsecure && cfg.securityWebhook == "" {
+		return config{}, errors.New("--security-webhook-allow-insecure-http needs --security-webhook-url (or RGT_VAULT_SECURITY_WEBHOOK_URL)")
+	}
+	if cfg.securityWebhook != "" {
+		// RGT-509: refuse a plain-http non-loopback URL at startup, naming the
+		// setting, rather than failing later or posting events in clear text.
+		// The error never contains the URL (it may carry a token).
+		if err := netguard.CheckOutboundURL(cfg.securityWebhook, cfg.securityWebhookInsecure); err != nil {
+			return config{}, fmt.Errorf("--security-webhook-url / RGT_VAULT_SECURITY_WEBHOOK_URL: %w; use an https:// URL, or http:// to localhost, "+
+				"or pass --security-webhook-allow-insecure-http (RGT_VAULT_SECURITY_WEBHOOK_ALLOW_INSECURE_HTTP=1) to accept an unencrypted channel", err)
+		}
 	}
 	if err := cfg.tls.Validate(); err != nil {
 		return config{}, err
@@ -603,11 +648,13 @@ func NewCommand(env Env, vf *VaultFlags) *cobra.Command {
 	fs.StringVar(&f.TOTPSecretFile, "totp-secret-file", "", "base32 TOTP secret for 2FA approvals (env RGT_VAULT_TOTP_SECRET_FILE; see enroll-2fa)")
 	fs.DurationVar(&f.ApprovalTimeout, "approval-timeout", DefaultApprovalTimeout, "how long an approval request waits before it is denied")
 	fs.StringVar(&f.RequireApprovalFor, "require-approval-for", "", "also require live operator approval for these operations: comma list of set, rotate, revoke or all (env RGT_VAULT_REQUIRE_APPROVAL_FOR; default none; the approver must be another token than the requester)")
-	fs.StringVar(&f.SecurityWebhookURL, "security-webhook-url", "", "DEPRECATED, use env RGT_VAULT_SECURITY_WEBHOOK_URL: POST approval security events (bad/replayed TOTP codes, lockouts, self-approval) to this http(s) URL ( loopback only unless --security-webhook-allow-remote)")
+	fs.StringVar(&f.SecurityWebhookURL, "security-webhook-url", "", "DEPRECATED, use env RGT_VAULT_SECURITY_WEBHOOK_URL: POST approval security events (bad/replayed TOTP codes, lockouts, self-approval) to this https URL (http only to localhost; loopback only unless --security-webhook-allow-remote)")
 	fs.BoolVar(&f.SecurityWebhookAllowRemote, "security-webhook-allow-remote", false, "let the security webhook reach a non-loopback host")
+	fs.BoolVar(&f.SecurityWebhookAllowInsecureHTTP, "security-webhook-allow-insecure-http", false, "permit a plain http:// security webhook URL to a non-loopback host (unencrypted; default: https, or http to loopback only)")
 	// The URL may carry a credential and a command-line flag is visible in
 	// `ps`: the environment variable is the supported way.
 	_ = fs.MarkDeprecated("security-webhook-url", "put the URL in the environment variable RGT_VAULT_SECURITY_WEBHOOK_URL: a command line is visible to other users in `ps`")
+	fs.IntVar(&f.CapabilityReplayAgentQuota, "capability-replay-agent-quota", 0, "live capability tokens one agent may have in the single-use replay cache (env RGT_VAULT_CAPABILITY_REPLAY_AGENT_QUOTA; default 1024, max 4096). A token stays until it expires: the sustainable rate is quota / token lifetime in seconds")
 	fs.StringVar(&f.HarnessKeyFile, "harness-key-file", "", "HMAC key for v2 capability tokens (env RGT_VAULT_HARNESS_KEY_FILE)")
 	fs.StringArrayVar(&f.HarnessPubKeyFiles, "harness-pubkey-file", nil, "Ed25519 public key (PEM PUBLIC KEY) trusted for v3 capability tokens; repeat for several issuers or a rotation (env RGT_VAULT_HARNESS_PUBKEY_FILE, paths separated by the OS path-list separator). The server never holds the private key")
 	fs.BoolVar(&f.AllowPrivateNetwork, "allow-private-network", false, "let built-in HTTP actions reach loopback/private addresses (SSRF risk)")
@@ -863,7 +910,11 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	// Approval security events always reach the log; a webhook is optional.
 	var notifier approval.Notifier = approval.LogNotifier{Logger: logger.With(slog.String(logging.FieldComponent, "approval"))}
 	if cfg.securityWebhook != "" {
-		wh, err := hooks.NewEventWebhook(cfg.securityWebhook, cfg.securityWebhookRem)
+		if cfg.securityWebhookInsecure {
+			logf("WARNING: --security-webhook-allow-insecure-http: security events go over plain HTTP; anyone on the path can read or drop them")
+		}
+		wh, err := hooks.NewEventWebhook(cfg.securityWebhook, cfg.securityWebhookRem,
+			hooks.WithEventAllowInsecureHTTP(cfg.securityWebhookInsecure))
 		if err != nil {
 			return err
 		}
@@ -890,6 +941,7 @@ func Run(ctx context.Context, cfg config, env Env) error {
 		ApprovalTimeout:        cfg.approvalTimeout,
 		HarnessKeyFile:         cfg.harnessKeyFile,
 		HarnessPubKeyFiles:     cfg.harnessPubKeyFiles,
+		ReplayAgentQuota:       cfg.replayAgentQuota,
 		AllowPrivateNetwork:    cfg.allowPrivateNetwork,
 		Destinations:           cfg.destinations,
 		KDFParams:              env.KDFParams,
