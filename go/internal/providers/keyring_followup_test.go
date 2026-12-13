@@ -116,8 +116,8 @@ func TestKeyringLockFallsBackBesideKeychainWithoutRegistry(t *testing.T) {
 	f := useFakeKeyring(t)
 	f.own[ownKey()] = enc(seq32())
 	p, dir, _ := providerIn(t, "-")
-	if got, want := p.lockFiles(), []string{filepath.Join(dir, KeyringLockFile)}; len(got) != 1 || got[0] != want[0] {
-		t.Fatalf("lock files %v, want %v", got, want)
+	if got, deg := p.lockFiles(); deg || len(got) != 1 || got[0] != filepath.Join(dir, KeyringLockFile) {
+		t.Fatalf("lock files %v degraded %v", got, deg)
 	}
 }
 
@@ -314,8 +314,8 @@ func TestKeyringLockDirRejectedWarnsOnce(t *testing.T) {
 	if len(*w) != 1 || !strings.Contains((*w)[0], "does not share the lock") || !strings.Contains((*w)[0], KeyringLocksDir) {
 		t.Fatalf("warnings %q", *w)
 	}
-	if files := p.lockFiles(); len(files) != 1 || files[0] != filepath.Join(dir, KeyringLockFile) {
-		t.Fatalf("lock files %v", files)
+	if files, deg := p.lockFiles(); !deg || len(files) != 1 || files[0] != filepath.Join(dir, KeyringLockFile) {
+		t.Fatalf("lock files %v degraded %v", files, deg)
 	}
 }
 
@@ -401,4 +401,195 @@ func TestKeyringLockWaitsForTheLegacyLockBeforeTakingTheSecond(t *testing.T) {
 		t.Fatal(r.err)
 	}
 	r.unlock()
+}
+
+// MED-1: when the per-vault-id lock cannot be used (the config directory fails the secret-file checks)
+// a COPY of the vault in another directory is not excluded by the original's rotation, so an open must
+// keep :prev (the only secret that is sure to open the vault if the rotator dies half way).
+func TestKeyringConfirmKeepsPrevWhenThePerVaultLockIsUnusable(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(seq32())
+	cfg := secureDir(t)
+	if err := os.Chmod(cfg, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if secfile.EnsureDir(filepath.Join(cfg, KeyringLocksDir)) == nil {
+		t.Skip("this platform accepts a group-writable directory")
+	}
+	reg := filepath.Join(cfg, KeyringRegistryFile)
+	orig, _, _ := providerIn(t, reg)
+	cp, _, w := providerIn(t, reg) // same vault id, same registry directory, another vault directory
+	rot, err := orig.LockVault()   // a rotation of the original is running
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rot()
+	f.own[prevKey()] = enc(seq32())
+	if err := cp.ConfirmMasterSecret(testVaultID, seq32()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.own[prevKey()]; !ok {
+		t.Fatalf(":prev was removed by an open of a copy during a rotation (warnings %q)", *w)
+	}
+	if !strings.Contains(strings.Join(*w, "\n"), "keeping the previous master secret") {
+		t.Fatalf("no warning that :prev was kept: %q", *w)
+	}
+}
+
+// With the registry disabled by the user ("-") there is no per-vault lock to wait for: :prev is removed
+// under the legacy lock as before.
+func TestKeyringConfirmRemovesPrevWithRegistryDisabled(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(seq32())
+	p, _, w := providerIn(t, "-")
+	f.own[prevKey()] = enc(seq32())
+	if err := p.ConfirmMasterSecret(testVaultID, seq32()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.own[prevKey()]; ok || len(*w) != 0 {
+		t.Fatalf(":prev kept (%v) warnings %q", ok, *w)
+	}
+}
+
+// LOW-1: with a usable config directory, an open of a COPY is excluded by a rotation of the original
+// through the per-vault-id lock (the legacy locks of the two directories differ).
+func TestKeyringConfirmInACopyIsExcludedByTheRotatorsLock(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(seq32())
+	reg := registryIn(t)
+	orig, _, _ := providerIn(t, reg)
+	cp, _, w := providerIn(t, reg)
+	rot, err := orig.LockVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rot()
+	f.own[prevKey()] = enc(seq32())
+	if err := cp.ConfirmMasterSecret(testVaultID, seq32()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.own[prevKey()]; !ok {
+		t.Fatalf(":prev removed during a rotation of the original (warnings %q)", *w)
+	}
+	rot()
+	if err := cp.ConfirmMasterSecret(testVaultID, seq32()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.own[prevKey()]; ok {
+		t.Fatal(":prev not removed once the rotation had finished")
+	}
+}
+
+// LOW-2: the wait for the two locks shares ONE deadline: it is not restarted for the second lock.
+func TestKeyringLockTimeoutIsSharedByBothLocks(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(seq32())
+	p, dir, _ := providerIn(t, registryIn(t))
+	p.LockTimeout = 300 * time.Millisecond
+	elapsed := func() time.Duration {
+		start := time.Now()
+		if _, err := p.LockVault(); !errors.Is(err, ErrKeyringBusy) {
+			t.Fatalf("want busy: %v", err)
+		}
+		return time.Since(start)
+	}
+	legacy, err := secfile.TryLock(filepath.Join(dir, KeyringLockFile), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := elapsed(); d < 250*time.Millisecond || d > 450*time.Millisecond {
+		t.Fatalf("legacy lock held: failed after %v, want about 300ms", d)
+	}
+	legacy()
+	per, err := secfile.TryLock(p.perVaultLockPath(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := elapsed(); d < 250*time.Millisecond || d > 450*time.Millisecond {
+		t.Fatalf("per-vault lock held: failed after %v, want about 300ms", d)
+	}
+	per()
+	// The legacy lock is released after 200 ms while the per-vault lock stays held: 300 ms in all, not
+	// 200 + 300.
+	if legacy, err = secfile.TryLock(filepath.Join(dir, KeyringLockFile), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if per, err = secfile.TryLock(p.perVaultLockPath(), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	defer per()
+	go func() { time.Sleep(200 * time.Millisecond); legacy() }()
+	if d := elapsed(); d > 420*time.Millisecond {
+		t.Fatalf("failed after %v: the second lock got a fresh timeout", d)
+	}
+}
+
+// LOW-5: a dangling symlink at the marker path is replaced (and said so), not silently left.
+func TestKeyringMarkerDanglingSymlinkIsReplaced(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(seq32())
+	p, dir, w := providerIn(t, "-")
+	marker := filepath.Join(dir, KeyringOwnMarkerFile)
+	if err := os.Symlink(filepath.Join(dir, "nowhere"), marker); err != nil {
+		t.Skipf("no symlinks: %v", err)
+	}
+	if err := p.ConfirmMasterSecret(testVaultID, seq32()); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(marker)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("marker still a link: %v %v", fi, err)
+	}
+	if b, _ := os.ReadFile(marker); strings.TrimSpace(string(b)) != testVaultID {
+		t.Fatalf("marker holds %q", b)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "nowhere")); err == nil {
+		t.Fatal("the link target was created")
+	}
+	if len(*w) != 1 || !strings.Contains((*w)[0], "symbolic link") {
+		t.Fatalf("warnings %q", *w)
+	}
+}
+
+// A KeyringBackend with a missing function is a programming error, not a silent fall back to the
+// real OS keyring.
+func TestKeyringPartialBackendPanics(t *testing.T) {
+	p := NewKeyringProvider("", "")
+	p.Backend = &KeyringBackend{Get: func(string, string) (string, error) { return "", ErrKeyringEntryNotFound }}
+	if _, err := p.kGet("s", "u"); err == nil || !errors.Is(err, ErrKeyringEntryNotFound) {
+		t.Fatalf("set function not used: %v", err)
+	}
+	defer func() {
+		if r := recover(); r == nil || !strings.Contains(r.(string), "KeyringBackend.OwnGet is nil") {
+			t.Fatalf("recover: %v", r)
+		}
+	}()
+	_, _ = p.kOwnGet("s", "a")
+}
+
+// The CLI builds several providers for one command: the "lock directory cannot be used" warning is
+// printed once per directory, not once per provider.
+func TestKeyringLockDirWarningIsPrintedOncePerDirectory(t *testing.T) {
+	f := useFakeKeyring(t)
+	f.own[ownKey()] = enc(seq32())
+	cfg := secureDir(t)
+	if err := os.Chmod(cfg, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if secfile.EnsureDir(filepath.Join(cfg, KeyringLocksDir)) == nil {
+		t.Skip("this platform accepts a group-writable directory")
+	}
+	reg := filepath.Join(cfg, KeyringRegistryFile)
+	a, _, wa := providerIn(t, reg)
+	b, _, wb := providerIn(t, reg)
+	for _, p := range []*KeyringProvider{a, b, a, b} {
+		u, err := p.LockVault()
+		if err != nil {
+			t.Fatal(err)
+		}
+		u()
+	}
+	if n := len(*wa) + len(*wb); n != 1 {
+		t.Fatalf("%d warnings: %q %q", n, *wa, *wb)
+	}
 }

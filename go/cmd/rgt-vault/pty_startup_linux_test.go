@@ -20,10 +20,7 @@ func TestNonTUICommandsStartFastOnSilentTerminal(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the binary")
 	}
-	bin := filepath.Join(t.TempDir(), "rgt-vault")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
+	bin := buildBinary(t)
 	for name, args := range map[string][]string{
 		"version":    {"version"},
 		"token list": {"token", "list"},
@@ -69,10 +66,7 @@ func TestTUIStillQueriesBackgroundColour(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the binary")
 	}
-	bin := filepath.Join(t.TempDir(), "rgt-vault")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
+	bin := buildBinary(t)
 	master, slave := openPty(t)
 	dir := t.TempDir()
 	cmd := exec.Command(bin, "--host", "http://127.0.0.1:1", "tui")

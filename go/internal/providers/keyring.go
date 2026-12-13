@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
@@ -95,7 +96,6 @@ type KeyringProvider struct {
 	mode         keyringMode
 	usePrevious  bool
 	warned       bool
-	lockWarned   bool
 
 	// The per-vault lock (KeyringLockFile beside keychain.json) while this
 	// provider holds it, or shares the hold of another provider of the same
@@ -197,13 +197,20 @@ func (p *KeyringProvider) lockKey() string {
 	return legacy + "\x00" + p.perVaultLockPath()
 }
 
+// lockDirWarned dedupes the "lock directory cannot be used" warning per directory for the process: the
+// CLI builds several providers for one command.
+var lockDirWarned sync.Map
+
 // lockFiles are the files to lock, in order, creating the per-vault-id directory when needed.
-func (p *KeyringProvider) lockFiles() []string {
-	files := []string{p.legacyLockPath()}
+// degraded is true when the per-vault-id lock is wanted (the registry is enabled) but cannot be used:
+// then a copy of the vault in another directory is NOT excluded, which matters to operations that can
+// destroy data (see ConfirmMasterSecret).
+func (p *KeyringProvider) lockFiles() (files []string, degraded bool) {
+	files = []string{p.legacyLockPath()}
 	if per := p.perVaultLockPath(); per != "" {
 		if err := secfile.EnsureDir(filepath.Dir(per)); err != nil {
-			if !p.lockWarned {
-				p.lockWarned = true
+			degraded = true
+			if _, seen := lockDirWarned.LoadOrStore(filepath.Dir(per), true); !seen {
 				p.warn(fmt.Sprintf("WARNING: the per-vault keyring lock directory %s cannot be used (%v); vault %s is "+
 					"locked only beside its keychain.json, so a copy of the vault directory does not share the lock",
 					filepath.Dir(per), err, p.vaultID))
@@ -212,12 +219,12 @@ func (p *KeyringProvider) lockFiles() []string {
 			files = append(files, per)
 		}
 	}
-	return files
+	return files, degraded
 }
 
 // acquireLocks takes every lock file in order, waiting at most timeout in all. On failure nothing is
-// held and the error wraps secfile.ErrLockTimeout when a lock stayed held.
-func (p *KeyringProvider) acquireLocks(timeout time.Duration) (release func(), path string, err error) {
+// held, path names the lock that stayed held, and the error wraps secfile.ErrLockTimeout in that case.
+func (p *KeyringProvider) acquireLocks(timeout time.Duration) (release func(), path string, degraded bool, err error) {
 	deadline := time.Now().Add(timeout)
 	var unlocks []func()
 	releaseAll := func() {
@@ -225,7 +232,8 @@ func (p *KeyringProvider) acquireLocks(timeout time.Duration) (release func(), p
 			unlocks[i]()
 		}
 	}
-	for _, f := range p.lockFiles() {
+	files, degraded := p.lockFiles()
+	for _, f := range files {
 		left := time.Until(deadline)
 		if left < 0 {
 			left = 0
@@ -233,11 +241,11 @@ func (p *KeyringProvider) acquireLocks(timeout time.Duration) (release func(), p
 		unlock, err := secfile.TryLock(f, left)
 		if err != nil {
 			releaseAll()
-			return nil, f, err
+			return nil, f, degraded, err
 		}
 		unlocks = append(unlocks, unlock)
 	}
-	return releaseAll, "", nil
+	return releaseAll, "", degraded, nil
 }
 
 var lockNameUnsafe = regexp.MustCompile(`[^A-Za-z0-9_-]`)
@@ -274,7 +282,7 @@ func (p *KeyringProvider) LockVault() (func(), error) {
 	if p.hasLock() {
 		return func() {}, nil
 	}
-	unlock, path, err := p.acquireLocks(p.lockTimeout())
+	unlock, path, _, err := p.acquireLocks(p.lockTimeout())
 	if err != nil {
 		if errors.Is(err, secfile.ErrLockTimeout) {
 			return nil, fmt.Errorf("%w (%s is held: a master-key rotation, `provider keyring migrate` or "+
@@ -346,8 +354,18 @@ func (p *KeyringProvider) recordOwn() {
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		if !errors.Is(err, fs.ErrExist) {
+		switch {
+		case !errors.Is(err, fs.ErrExist):
 			p.warn(fmt.Sprintf("WARNING: could not record that vault %s uses its own keyring entry (%s): %v", p.vaultID, path, err))
+		default:
+			// Something is at the path that ReadFile could not read: a dangling symlink. Replace the
+			// link itself (rename does not follow it) instead of leaving the vault unprotected silently.
+			if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
+				p.warn(fmt.Sprintf("WARNING: %s is a symbolic link that leads nowhere; replacing it with the own-entry marker of vault %s", path, p.vaultID))
+				if rerr := replaceMarker(path, data); rerr != nil {
+					p.warn(fmt.Sprintf("WARNING: could not repair the own-entry marker of vault %s (%s): %v", p.vaultID, path, rerr))
+				}
+			}
 		}
 		return
 	}
@@ -678,12 +696,21 @@ func (p *KeyringProvider) ConfirmMasterSecret(vaultID string, master []byte) err
 		if p.lockKey() == "" {
 			return nil
 		}
-		unlock, path, err := p.acquireLocks(p.confirmLockTimeout())
+		unlock, _, degraded, err := p.acquireLocks(p.confirmLockTimeout())
 		if err != nil {
-			p.warn(fmt.Sprintf("WARNING: keeping the previous master secret %q/%q for now: %v (%s)", p.Service, acct, err, path))
+			p.warn(fmt.Sprintf("WARNING: keeping the previous master secret %q/%q for now: %v", p.Service, acct, err))
 			return nil
 		}
 		defer unlock()
+		if degraded {
+			// Without the per-vault-id lock a COPY of this vault in another directory is not excluded: a
+			// rotation of the copy may be running, and :prev is then the only secret that is sure to open
+			// the vault. Keep it.
+			p.warn(fmt.Sprintf("WARNING: keeping the previous master secret %q/%q: the per-vault keyring lock cannot be "+
+				"used (see the warning above), so an open cannot tell whether a copy of vault %s is rotating its master "+
+				"key. Fix the permissions of that directory: the next open then removes it", p.Service, acct, p.vaultID))
+			return nil
+		}
 	}
 	enc, err := p.getActive()
 	if err != nil {

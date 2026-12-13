@@ -56,7 +56,7 @@ From v0.4.0 (RGT-535):
   `~/.config/rgt-vault/keyring-locks/rgt_vault-master_key-<vault-id>.lock`, which a `cp -r` copy of the vault
   directory (same vault id, same keyring entries) shares with the original. The second file is skipped, with one
   warning, when the registry is disabled or `~/.config/rgt-vault` fails the secret-file checks (for example mode
-  0775); a copy then no longer shares the lock. Lock files are never removed; a stale one is harmless.
+  0775); a copy then no longer shares the lock, so an ordinary open keeps a leftover `:prev` (with a warning) instead of removing it, because a rotation of a copy might be running. Lock files are never removed; a stale one is harmless.
   * a master rotation takes it before it changes anything (it waits at most 5 s and then fails with "being changed
     by another rgt-vault process") and holds it until the rotation has finished;
   * an ordinary open removes a leftover `:prev` only while it holds the lock (it waits at most 0.5 s; otherwise it
