@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -58,19 +59,41 @@ func TestParseLevel(t *testing.T) {
 	}
 }
 
-// testClock is the clock of every test that looks for a short digit string (a
-// PIN, a TOTP code) in the JSON output: a real timestamp has nine random
-// nanosecond digits, which contain "0451" or "123456" by chance about once in
-// 800 runs (RGT-512: a redaction test that failed on CI with the line fully
-// redacted). The fixed time has none of the needles (see TestTestClockHasNoNeedles).
+// The short digit strings the redaction tests search for in JSON output (a PIN,
+// a TOTP code). The tests use these constants, and digitNeedles is built from
+// them, so the list cannot drift from what is searched.
+const (
+	needlePIN4   = "0451"
+	needlePIN4b  = "7391"
+	needleTOTP   = "482910"
+	needleTOTP2  = "654321"
+	needlePINInt = 123456
+)
+
+var (
+	needlePINStr = strconv.Itoa(needlePINInt)
+	digitNeedles = []string{needlePIN4, needlePIN4b, needleTOTP, needleTOTP2, needlePINStr}
+)
+
+// testInstant is the time of testClock.
+var testInstant = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// testClock is the clock of every test that looks for one of digitNeedles in the
+// JSON output: a real timestamp has nine random nanosecond digits, which contain
+// "0451" or "123456" by chance about once in 800 runs (RGT-512: a redaction test
+// that failed on CI with the line fully redacted). Tests of the DEFAULT clock
+// (logLineRealClock) must not use it.
 func testClock() Option {
-	return WithClock(func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) })
+	return WithClock(func() time.Time { return testInstant })
 }
 
-// digitNeedles are the short digit strings the redaction tests search for.
-var digitNeedles = []string{"0451", "7391", "123456", "482910", "654321", "135790"}
-
-func TestTestClockHasNoNeedles(t *testing.T) {
+// The fixed clock is fixed, and its timestamp contains none of the needles.
+func TestTestClockIsFixedAndHasNoNeedles(t *testing.T) {
+	var c config
+	testClock()(&c)
+	if c.now == nil || !c.now().Equal(testInstant) || !c.now().Equal(c.now()) {
+		t.Fatalf("testClock is not the fixed instant %v", testInstant)
+	}
 	var buf bytes.Buffer
 	l, err := New(WithWriter(&buf), testClock())
 	if err != nil {
@@ -252,7 +275,7 @@ func TestRedactionAcrossTypesAndNesting(t *testing.T) {
 	const (
 		rawBearer = "vlt_live_9876543210abcdef_DO_NOT_LOG"
 		rawSecret = "SUPER_SECRET_DB_PASSWORD_9911!"
-		rawTOTP   = "482910"
+		rawTOTP   = needleTOTP
 		rawDEK    = "0123456789abcdef0123456789abcdef"
 		rawCustom = "CUSTOM_INTERNAL_CRED_XYZ"
 	)
@@ -283,7 +306,7 @@ func TestRedactionAcrossTypesAndNesting(t *testing.T) {
 			"SigningKey":          rawSecret,
 			"HarnessKey":          rawSecret,
 			"AccessKey":           rawSecret,
-			"safe_list":           []any{"ok", map[string]string{"api_key": rawSecret, "code": rawTOTP, "pin": "7391", "region": "us-east-1"}},
+			"safe_list":           []any{"ok", map[string]string{"api_key": rawSecret, "code": rawTOTP, "pin": needlePIN4b, "region": "us-east-1"}},
 			rawBearer:             "secret-used-as-map-key",
 			"Bearer " + rawSecret: "bearer-map-key",
 		},
@@ -344,7 +367,7 @@ func TestRedactionAcrossTypesAndNesting(t *testing.T) {
 	)
 
 	out := buf.String()
-	for _, forbidden := range []string{rawBearer, rawSecret, rawTOTP, rawDEK, rawCustom, "7391"} {
+	for _, forbidden := range []string{rawBearer, rawSecret, rawTOTP, rawDEK, rawCustom, needlePIN4b} {
 		if strings.Contains(out, forbidden) {
 			t.Errorf("log output leaked sensitive value %q:\n%s", forbidden, out)
 		}
@@ -410,7 +433,7 @@ func TestReviewerLeakProbesAndEdgeCases(t *testing.T) {
 		var buf bytes.Buffer
 		l, _ := New(WithWriter(&buf), testClock())
 		l.Info("safe-key-value-scan",
-			slog.String("pin", "0451"),
+			slog.String("pin", needlePIN4),
 			slog.Int("pin_num", 4),
 			slog.String("token_id", bareTok43),
 			slog.String("valid_v1_token_id", "ok"),
@@ -419,7 +442,7 @@ func TestReviewerLeakProbesAndEdgeCases(t *testing.T) {
 			slog.String("public_key", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----"),
 		)
 		out := buf.String()
-		for _, bad := range []string{"0451", bareTok43, bareTok44, "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"} {
+		for _, bad := range []string{needlePIN4, bareTok43, bareTok44, "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"} {
 			if strings.Contains(out, bad) {
 				t.Errorf("leaked %q under conditional/safe key:\n%s", bad, out)
 			}
@@ -614,10 +637,10 @@ func TestHostileInputsNoSecretAndInjectionEncoded(t *testing.T) {
 			name: "otpauth_uri_and_totp_codes",
 			msg:  "enrolled otpauth://totp/rgt-vault:operator?secret=JBSWY3DPEHPK3PXP&issuer=rgt-vault",
 			attrs: []slog.Attr{
-				slog.String("totp_code", "654321"),
+				slog.String("totp_code", needleTOTP2),
 				slog.String("totp_secret", "JBSWY3DPEHPK3PXP"),
 			},
-			forbidden: []string{"JBSWY3DPEHPK3PXP", "654321"},
+			forbidden: []string{"JBSWY3DPEHPK3PXP", needleTOTP2},
 			mustHave:  []string{"secret=[REDACTED]"},
 		},
 		{

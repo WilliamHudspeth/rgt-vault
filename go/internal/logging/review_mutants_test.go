@@ -15,10 +15,23 @@ import (
 
 const testTok43 = "Zq3vK9xT2mLpR7sYw1BnC8dFh5JkA0eGu4iOa6VbXyE" // 43 chars, mixed case + digits
 
+// logLine logs one record with the fixed test clock (see testClock).
 func logLine(t *testing.T, opts []Option, msg string, args ...any) string {
 	t.Helper()
+	return logLineWith(t, []Option{testClock()}, opts, msg, args...)
+}
+
+// logLineRealClock logs one record with the logger's DEFAULT clock, for the tests
+// of the clock itself.
+func logLineRealClock(t *testing.T, opts []Option, msg string, args ...any) string {
+	t.Helper()
+	return logLineWith(t, nil, opts, msg, args...)
+}
+
+func logLineWith(t *testing.T, base, opts []Option, msg string, args ...any) string {
+	t.Helper()
 	var buf bytes.Buffer
-	l, err := New(append([]Option{WithWriter(&buf), testClock()}, opts...)...)
+	l, err := New(append(append([]Option{WithWriter(&buf)}, base...), opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +71,7 @@ func TestDefaultClockTimestampIsUTCWhenLocalZoneIsNot(t *testing.T) {
 	time.Local = time.FixedZone("UTC+9", 9*3600)
 	defer func() { time.Local = saved }()
 
-	m := parseJSONLine(t, logLine(t, nil, "tick"))
+	m := parseJSONLine(t, logLineRealClock(t, nil, "tick"))
 	ts, _ := m[FieldTime].(string)
 	if !strings.HasSuffix(ts, "Z") || strings.Contains(ts, "+09:00") {
 		t.Errorf("time = %q, want a UTC (Z) timestamp", ts)
@@ -135,12 +148,12 @@ func (e errString) Error() string { return string(e) }
 func TestRedactorClosesReviewGaps(t *testing.T) {
 	r := NewRedactor()
 	for _, in := range []string{
-		"auth=SECRETX1", "pw=SECRETX1", "pin=123456",
+		"auth=SECRETX1", "pw=SECRETX1", "pin=" + needlePINStr,
 		"token_id=" + testTok43, "bearer=" + testTok43, "Bearer%20" + testTok43,
 		"cfg {token_id: " + testTok43 + "}",
 	} {
 		got := r.ScrubString(in)
-		if strings.Contains(got, "SECRETX1") || strings.Contains(got, "123456") || strings.Contains(got, testTok43) {
+		if strings.Contains(got, "SECRETX1") || strings.Contains(got, needlePINStr) || strings.Contains(got, testTok43) {
 			t.Errorf("ScrubString(%q) = %q leaked", in, got)
 		}
 	}
@@ -150,12 +163,12 @@ func TestRedactorClosesReviewGaps(t *testing.T) {
 	}
 
 	// Integer and struct-field PIN / pw values, which a string-only rule misses.
-	out := logLine(t, nil, "m", "pin", 123456, "pw", "SECRETX1",
+	out := logLine(t, nil, "m", "pin", needlePINInt, "pw", "SECRETX1",
 		"s", struct {
 			Pin int
 			PW  string
-		}{123456, "SECRETX1"})
-	if strings.Contains(out, "123456") || strings.Contains(out, "SECRETX1") {
+		}{needlePINInt, "SECRETX1"})
+	if strings.Contains(out, needlePINStr) || strings.Contains(out, "SECRETX1") {
 		t.Errorf("pin/pw leaked: %s", out)
 	}
 }
