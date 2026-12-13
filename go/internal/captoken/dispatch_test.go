@@ -204,3 +204,44 @@ func TestPayloadVersion(t *testing.T) {
 		t.Fatalf("v3: %d %v", v, err)
 	}
 }
+
+// RGT-546: the dispatcher's own size cap is what refuses a huge token BEFORE
+// its unauthenticated payload is decoded. The "oversized" row above has no
+// dot, so the envelope parser refuses it as malformed whether or not the cap
+// exists: this token is a well-formed envelope around a valid JSON object
+// with a routable (here unsupported) version, so without the cap it would
+// be decoded and answered with ErrVersion, and a supported one would reach a
+// verifier.
+func TestVersionDispatcherSizeCapIsEnforced(t *testing.T) {
+	h, _, ed := dispatchFixture(t)
+	v2spy, v3spy := &spyVerifier{TokenVerifier: h}, &spyVerifier{TokenVerifier: ed}
+	d := &VersionDispatcher{v2: v2spy, v3: v3spy}
+	mk := func(v int, padTo int) string {
+		t.Helper()
+		pad := strings.Repeat("a", padTo)
+		payload := []byte(`{"pad":"` + pad + `","v":` + string(rune('0'+v)) + `}`)
+		return reseal(payload, bytes.Repeat([]byte{1}, 64))
+	}
+	// Just under the cap: decoded and routed (v9 is refused by version).
+	under := mk(9, MaxDispatchTokenLen/2)
+	if len(under) >= MaxDispatchTokenLen {
+		t.Fatalf("test token is %d bytes", len(under))
+	}
+	if _, err := d.Verify(under); !errors.Is(err, ErrVersion) {
+		t.Fatalf("a token under the cap: %v, want ErrVersion (decoded)", err)
+	}
+	// Over the cap: refused for its size, whatever the version says.
+	for _, v := range []int{9, 2, 3} {
+		over := mk(v, MaxDispatchTokenLen)
+		if len(over) <= MaxDispatchTokenLen {
+			t.Fatalf("test token is %d bytes", len(over))
+		}
+		_, err := d.Verify(over)
+		if !errors.Is(err, ErrMalformed) || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("oversized v%d token: %v", v, err)
+		}
+	}
+	if v2spy.calls != 0 || v3spy.calls != 0 {
+		t.Fatalf("an oversized token reached a verifier: hmac=%d ed25519=%d", v2spy.calls, v3spy.calls)
+	}
+}

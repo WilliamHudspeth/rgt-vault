@@ -25,6 +25,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/totp"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
@@ -234,20 +235,30 @@ func NewProviderWith(name string, o ProviderOptions) (vault.MasterProvider, erro
 	}
 }
 
+// maxHarnessKeyFile bounds the v2 HMAC key file (the same bound as
+// `captoken mint --hmac-key-file`).
+const maxHarnessKeyFile = 4 << 10
+
+// readTrimmed reads a secret key file through secfile.OpenSecret, as `captoken
+// mint --hmac-key-file` does (RGT-546): owned by the user or root, not
+// accessible to group or others, a single hard link, and a directory chain
+// nobody else can write to; on Windows an owner-only ACL. A 0644 HMAC key is refused. Surrounding whitespace is
+// trimmed.
 func readTrimmed(path, what string) ([]byte, error) {
 	p, err := ExpandHome(path)
 	if err != nil {
 		return nil, err
 	}
-	b, err := os.ReadFile(p)
+	b, err := secfile.OpenSecret(p, secfile.Options{MaxSize: maxHarnessKeyFile})
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", what, err)
 	}
-	b = bytes.TrimSpace(b)
-	if len(b) == 0 {
+	defer clear(b)
+	t := bytes.TrimSpace(b)
+	if len(t) == 0 {
 		return nil, fmt.Errorf("%s %s is empty", what, p)
 	}
-	return b, nil
+	return append([]byte(nil), t...), nil
 }
 
 // capabilityVerifier builds the capability-token verifier from the harness

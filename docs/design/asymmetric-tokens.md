@@ -121,18 +121,18 @@ allows, so they are not refused.
 
 ## Key files
 
-| File | Accepted contents | Rules (not checked on Windows) |
+| File | Accepted contents | Rules |
 |---|---|---|
-| public key | PEM `PUBLIC KEY` (PKIX) **only** | owner is the process user or root; not writable by group or others (`& 0o022 == 0`) |
-| private key | PEM `PRIVATE KEY` (PKCS #8), or exactly 32 raw seed bytes | owner is the process user or root; no group or other access at all (`0600` or stricter) |
+| public key | PEM `PUBLIC KEY` (PKIX) **only** | owner is the process user or root; not writable by group or others (`& 0o022 == 0`); its directory chain, and that of the target when the name is a symlink, passes `secfile.CheckDir` (owned by the user or root, not group/other-writable). World-readable is allowed. On Windows only the real-directory check applies (RGT-546) |
+| private key | PEM `PRIVATE KEY` (PKCS #8), or exactly 32 raw seed bytes | read with `secfile.OpenSecret`: owner is the process user or root; no group or other access at all (`0600` or stricter); one hard link; directory chain checked. On Windows the file's ACL must name only the user, SYSTEM and Administrators (RGT-546; before it was not checked) |
 
 Raw 32 bytes are accepted for private keys only. A raw 32-byte file could be
 either a public key or a private seed. If a public-key file could be raw, a
 seed could end up in a world-readable "public" file and still load, so the
 public-key file must be PEM.
 
-The mode and the owner are checked on the opened file descriptor, so there
-is no stat/open race. Only regular files are accepted, and at most 16 KiB is read. Trailing
+The mode and the owner of a public key are checked on the opened file descriptor, so there
+is no stat/open race (a private key is checked by `secfile` the same way). Only regular files are accepted, and at most 16 KiB is read. Trailing
 data after the PEM block is refused, as is any non-Ed25519 key. Errors name
 the file and never include key bytes. The test suite generates keys at test
 time. No key material is committed.

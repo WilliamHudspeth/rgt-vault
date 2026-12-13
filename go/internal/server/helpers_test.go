@@ -22,6 +22,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers/providerstest"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/totp"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
@@ -80,7 +81,11 @@ type testEnv struct {
 
 func writeFile(t *testing.T, path, content string) string {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+	// Key files must sit in a directory only their owner can write to
+	// (secfile); t.TempDir() is group-writable under a umask of 002.
+	_ = os.Chmod(filepath.Dir(path), 0o700)
+	// ReplaceSecret: owner-only on every OS (on Windows an owner+SYSTEM DACL).
+	if err := secfile.ReplaceSecret(path, []byte(content)); err != nil {
 		t.Fatal(err)
 	}
 	return path

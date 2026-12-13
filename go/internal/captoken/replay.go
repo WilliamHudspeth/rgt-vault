@@ -40,8 +40,9 @@ const DefaultReplayCacheSize = 4096
 // VerifyUnconsumed checks without recording, Consume then records. Verify is
 // both in one step.
 //
-// Do not combine it with hooks.TwoFactorHook on the same tokens: both
-// remember ids, so the second would see the first's entry as a replay.
+// hooks.TwoFactorHook keeps its own, separate cache of ids (RGT-546: the two
+// do not see each other's use; a v2 token that passes both is accepted once by
+// each, see hooks.TestHookAndVaultReplayGuardKeepSeparateCaches).
 type ReplayGuard struct {
 	inner TokenVerifier
 	max   int

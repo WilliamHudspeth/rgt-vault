@@ -103,7 +103,8 @@ rgt-vault serve [--db PATH] [--policy FILE] [--provider keyring|platform]
   `enroll-2fa`). An agent cannot approve its own request unless its token carries `operator`.
   In legacy mode it **requires** `--operator-token-file`. `--approval-timeout` is at most 24h.
 - `--harness-key-file` wires the HMAC verifier for `/v1/capabilities/execute`; without it that
-  endpoint fails closed.
+  endpoint fails closed. The key file is checked like a master key file: a 0644 key, or one in a
+  group-writable directory, is refused (Windows: a file with a loose ACL).
 - Also read from the environment: `RGT_VAULT_HOST`, `RGT_VAULT_PORT`, `RGT_VAULT_TOKEN_STORE`,
   (legacy only) `RGT_VAULT_TOKEN_FILE` and `RGT_VAULT_OPERATOR_TOKEN_FILE`, `RGT_VAULT_TOTP_SECRET_FILE`, `RGT_VAULT_HARNESS_KEY_FILE`,
   `CORS_ALLOWED_ORIGINS`, `RGT_VAULT_MAX_BODY_BYTES`.
@@ -446,6 +447,10 @@ logging and auditing them. It is temporary, and a secret that has an entry is al
 ```bash
 rgt-vault captoken keygen --out-private ~/.config/rgt-harness/harness.key --out-public harness.pub
 rgt-vault serve --policy policy.yaml --harness-pubkey-file harness.pub
+# The caller's own bearer token (the agent "bot"), written 0600 and read back:
+rgt-vault token mint --agent bot --out bot.token
+BOT_TOKEN=$(cat bot.token)
+# The capability token the harness mints for that agent:
 TOKEN=$(rgt-vault captoken mint --key ~/.config/rgt-harness/harness.key --agent bot --capability secrets.echo)
 curl -s -H "Authorization: Bearer $BOT_TOKEN" -H 'Content-Type: application/json' \
   -d "{\"capability\":\"secrets.echo\",\"capability_token\":\"$TOKEN\",\"payload\":{\"message\":\"hi\"}}" \
@@ -454,14 +459,23 @@ curl -s -H "Authorization: Bearer $BOT_TOKEN" -H 'Content-Type: application/json
 
 - `captoken keygen` writes the private key as PKCS #8 PEM with mode 0600 (Windows: owner and SYSTEM only)
   in a directory nobody else can write to, and the public key as PKIX PEM (0644). It never overwrites a file.
+  If it fails writing the public key it removes the private key it just made. If it was killed between the two
+  writes only the private key exists: run it again with `--resume` to write the public key from it.
 - `captoken mint --key FILE` mints a v3 token; `--hmac-key-file FILE` mints a v2 token with the key given to
   `serve --harness-key-file` (they are mutually exclusive). Other flags: `--agent`, `--capability`,
   `--capability-version` (default 1), `--ttl` (default 5m, whole seconds, at most 24h), and `--params-json FILE`
   (`-` = stdin), a JSON object of context bindings the request's `payload` must match (duplicate keys refused).
 - The token goes to stdout and nowhere else. A summary with the token id (a hash prefix, safe to log) goes to
   stderr.
-- A key file that other users could read is refused: the private key must be 0600 or stricter and owned by you
-  or root; the HMAC key file gets the same checks as a master key file (mode, owner, links, directories).
+- A key file that other users could read is refused. The private key (`mint --key`), the v2 HMAC key
+  (`mint --hmac-key-file` **and** `serve --harness-key-file`) are read like a master key file: owned by you or
+  root, 0600 or stricter, one hard link, in a directory chain only you or root can write to; on Windows the
+  file's ACL must name only you, SYSTEM and Administrators (`icacls FILE /inheritance:r /grant:r "%USERNAME%:F"
+  /grant:r SYSTEM:F` fixes it). A public key file (`--harness-pubkey-file`) may be world-readable but not
+  writable by group or others, and neither it, nor the symlink you name it by, may sit in a directory anyone
+  else can write to (on Windows only "a real directory, not a reparse point" is checked for it).
+- An empty `--harness-pubkey-file ""` or an empty entry in `RGT_VAULT_HARNESS_PUBKEY_FILE` (a stray `:`, `;;`)
+  is refused at start-up, not skipped.
 - Tokens are single-use: the server remembers each token id until it expires, so mint one per call. A restart
   forgets the ids, which is one more reason to keep `--ttl` short.
 - With both `--harness-key-file` and `--harness-pubkey-file`, each token goes to exactly one verifier by its

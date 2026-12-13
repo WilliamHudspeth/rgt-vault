@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/capabilities"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 )
 
 func TestSchemaKeys(t *testing.T) {
@@ -174,5 +176,24 @@ func TestWriteErrorLogsEncodedValues(t *testing.T) {
 	// backslash, so the record shows \\n.
 	if !strings.Contains(out, `/v1/x\\nWARNING forged entry`) || !strings.Contains(out, `boom\\r\\nERROR forged`) {
 		t.Errorf("values not encoded:\n%s", out)
+	}
+}
+
+// RGT-545: ErrKeyLocked is a retryable 409, wherever it is wrapped, with a
+// fixed text that names no path (the provider's own text carries the lock
+// file's path, which stays in the CLI).
+func TestClassifyKeyLocked(t *testing.T) {
+	wrapped := fmt.Errorf("vault: rotate: %w: another rgt-vault process holds /home/u/.config/rgt-vault/keys/v.key.lock", providers.ErrKeyLocked)
+	ae, known := classify(wrapped)
+	if !known || ae.Code != http.StatusConflict || ae.Type != "KeyLockedError" {
+		t.Fatalf("classify(ErrKeyLocked) = %+v known=%v", ae, known)
+	}
+	if strings.Contains(ae.Message, "/home") || strings.Contains(ae.Message, ".lock") || !strings.Contains(ae.Message, "try again later") {
+		t.Errorf("detail = %q", ae.Message)
+	}
+	rec := httptest.NewRecorder()
+	writeError(rec, nil, wrapped)
+	if rec.Code != http.StatusConflict || strings.Contains(rec.Body.String(), "/home") {
+		t.Errorf("response: %d %s", rec.Code, rec.Body.String())
 	}
 }

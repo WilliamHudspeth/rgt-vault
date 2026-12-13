@@ -20,6 +20,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers/providerstest"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
 
@@ -432,12 +433,15 @@ func TestServerPersistsAcrossRestarts(t *testing.T) {
 
 func TestServerApprovalAndOperatorWiring(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil { // the harness key's folder check (umask 002)
+		t.Fatal(err)
+	}
 	totpFile := filepath.Join(dir, "totp.secret")
 	if err := os.WriteFile(totpFile, []byte("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	hk := filepath.Join(dir, "harness.key")
-	if err := os.WriteFile(hk, []byte(strings.Repeat("k", 40)), 0o600); err != nil {
+	if err := secfile.CreateSecret(hk, []byte(strings.Repeat("k", 40))); err != nil { // owner-only on every OS
 		t.Fatal(err)
 	}
 	opPath := filepath.Join(dir, "operator.token")
@@ -688,14 +692,36 @@ func hasArg(args []string, a string) bool {
 // a path list; flags win over the environment.
 func TestHarnessPubKeyFiles(t *testing.T) {
 	sep := string(os.PathListSeparator)
-	if got := pubKeyFiles(nil, "/a.pub"+sep+sep+"/b.pub"); strings.Join(got, ",") != "/a.pub,/b.pub" {
-		t.Errorf("env list = %v", got)
+	if got, err := pubKeyFiles(nil, "/a.pub"+sep+"/b.pub"); err != nil || strings.Join(got, ",") != "/a.pub,/b.pub" {
+		t.Errorf("env list = %v, %v", got, err)
 	}
-	if got := pubKeyFiles([]string{"/f.pub", ""}, "/a.pub"); strings.Join(got, ",") != "/f.pub" {
-		t.Errorf("flag over env = %v", got)
+	if got, err := pubKeyFiles([]string{"/f.pub"}, "/a.pub"); err != nil || strings.Join(got, ",") != "/f.pub" {
+		t.Errorf("flag over env = %v, %v", got, err)
 	}
-	if got := pubKeyFiles(nil, ""); got != nil {
-		t.Errorf("none = %v", got)
+	if got, err := pubKeyFiles(nil, ""); err != nil || got != nil {
+		t.Errorf("none = %v, %v", got, err)
+	}
+	// RGT-546: an empty path is refused, never silently dropped.
+	for name, c := range map[string]struct {
+		flags []string
+		env   string
+	}{
+		"empty flag value":       {flags: []string{""}},
+		"empty among flags":      {flags: []string{"/f.pub", ""}},
+		"flag empty, env set":    {flags: []string{""}, env: "/a.pub"},
+		"env separator only":     {env: sep},
+		"env empty first":        {env: sep + "/a.pub"},
+		"env double separator":   {env: "/a.pub" + sep + sep + "/b.pub"},
+		"env trailing separator": {env: "/a.pub" + sep},
+	} {
+		if got, err := pubKeyFiles(c.flags, c.env); err == nil || !strings.Contains(err.Error(), "empty") {
+			t.Errorf("%s: got %v, %v", name, got, err)
+		}
+	}
+	// And through parseConfig, so serve refuses to start.
+	if _, err := parseConfig(Flags{ApprovalTimeout: time.Minute, HarnessPubKeyFiles: []string{""}}, &VaultFlags{}, func(string) string { return "" }); err == nil ||
+		!strings.Contains(err.Error(), "--harness-pubkey-file") {
+		t.Errorf("parseConfig with an empty --harness-pubkey-file: %v", err)
 	}
 	cmd := NewCommand(Env{}, nil)
 	if err := cmd.ParseFlags([]string{"--harness-pubkey-file", "/x,y.pub", "--harness-pubkey-file", "/z.pub"}); err != nil {

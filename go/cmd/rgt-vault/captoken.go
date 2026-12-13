@@ -63,14 +63,19 @@ func newCapTokenCmd() *cobra.Command {
 
 func newCapTokenKeygenCmd() *cobra.Command {
 	var outPriv, outPub string
+	var resume bool
 	cmd := &cobra.Command{
 		Use:   "keygen --out-private FILE --out-public FILE",
 		Short: "Make an Ed25519 key pair for v3 capability tokens (private key 0600, never overwritten)",
-		Args:  cobra.NoArgs,
+		Long: "Make an Ed25519 key pair: the private key (PKCS #8 PEM, 0600) and the public key (PKIX PEM).\n" +
+			"Neither file is ever overwritten. If keygen was killed between the two writes, only the\n" +
+			"private key exists; run it again with --resume to write the missing public key from it.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runCapTokenKeygen(outPriv, outPub, cmd.OutOrStdout())
+			return runCapTokenKeygen(outPriv, outPub, resume, cmd.OutOrStdout())
 		},
 	}
+	cmd.Flags().BoolVar(&resume, "resume", false, "finish an interrupted keygen: write the missing public key from the existing private key")
 	cmd.Flags().StringVar(&outPriv, "out-private", "", "private key file to create (PKCS #8 PEM, mode 0600); keep it on the issuer only")
 	cmd.Flags().StringVar(&outPub, "out-public", "", "public key file to create (PKIX PEM); give it to serve --harness-pubkey-file")
 	_ = cmd.MarkFlagRequired("out-private")
@@ -78,7 +83,7 @@ func newCapTokenKeygenCmd() *cobra.Command {
 	return cmd
 }
 
-func runCapTokenKeygen(outPriv, outPub string, out io.Writer) error {
+func runCapTokenKeygen(outPriv, outPub string, resume bool, out io.Writer) error {
 	privPath, err := server.ExpandHome(outPriv)
 	if err != nil {
 		return err
@@ -90,12 +95,38 @@ func runCapTokenKeygen(outPriv, outPub string, out io.Writer) error {
 	if a, b := filepath.Clean(privPath), filepath.Clean(pubPath); a == b {
 		return errors.New("--out-private and --out-public must be different files")
 	}
-	for _, p := range []string{privPath, pubPath} {
-		if _, err := os.Lstat(p); err == nil {
-			return fmt.Errorf("%s already exists; not overwriting it (nothing was changed)", p)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("%s: %w", p, err)
+	exists := func(p string) (bool, error) {
+		_, err := os.Lstat(p)
+		switch {
+		case err == nil:
+			return true, nil
+		case errors.Is(err, os.ErrNotExist):
+			return false, nil
 		}
+		return false, fmt.Errorf("%s: %w", p, err)
+	}
+	privExists, err := exists(privPath)
+	if err != nil {
+		return err
+	}
+	pubExists, err := exists(pubPath)
+	if err != nil {
+		return err
+	}
+	if resume {
+		return resumeCapTokenKeygen(privPath, pubPath, privExists, pubExists, out)
+	}
+	switch {
+	case privExists && !pubExists:
+		return fmt.Errorf("%s already exists but %s does not: an interrupted keygen leaves only the private key. "+
+			"Run it again with --resume to write the public key from it, or remove the private key to start over "+
+			"(nothing was changed)", privPath, pubPath)
+	case privExists || pubExists:
+		p := privPath
+		if !privExists {
+			p = pubPath
+		}
+		return fmt.Errorf("%s already exists; not overwriting it (nothing was changed)", p)
 	}
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -146,6 +177,40 @@ func runCapTokenKeygen(outPriv, outPub string, out io.Writer) error {
 	fmt.Fprintf(out, "Ed25519 key pair created (key id %s).\n", captoken.KeyID(pub))
 	fmt.Fprintf(out, "  private key: %s  (0600; keep it on the issuer, never on the server)\n", privPath)
 	fmt.Fprintf(out, "  public key:  %s  (serve --harness-pubkey-file %s)\n", pubPath, pubPath)
+	return nil
+}
+
+// resumeCapTokenKeygen finishes a keygen that was killed between its two
+// writes: the private key exists (and loads), the public key does not.
+func resumeCapTokenKeygen(privPath, pubPath string, privExists, pubExists bool, out io.Writer) error {
+	switch {
+	case !privExists:
+		return fmt.Errorf("--resume: %s does not exist; there is nothing to resume (run keygen without --resume)", privPath)
+	case pubExists:
+		return fmt.Errorf("--resume: %s already exists; not overwriting it (nothing was changed)", pubPath)
+	}
+	priv, err := captoken.LoadEd25519PrivateKeyFile(privPath)
+	if err != nil {
+		return err
+	}
+	defer wipeBytes(priv)
+	pub := priv.Public().(ed25519.PublicKey)
+	pubDER, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return fmt.Errorf("encoding public key: %w", err)
+	}
+	if err := createPublicFile(pubPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})); err != nil {
+		return err
+	}
+	gotPub, err := captoken.LoadEd25519PublicKeyFile(pubPath)
+	if err != nil {
+		return err
+	}
+	if !gotPub.Equal(pub) {
+		return errors.New("the written public key does not match the private key (nothing should change this; check the files)")
+	}
+	fmt.Fprintf(out, "Public key written from the existing private key (key id %s).\n", captoken.KeyID(pub))
+	fmt.Fprintf(out, "  private key: %s\n  public key:  %s  (serve --harness-pubkey-file %s)\n", privPath, pubPath, pubPath)
 	return nil
 }
 

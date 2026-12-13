@@ -408,8 +408,7 @@ func (p *FileProvider) RotateMasterSecret() (raw []byte, err error) {
 	}
 	prev := PrevPath(p.path)
 	if _, err := os.Lstat(prev); err == nil {
-		return nil, fmt.Errorf("file provider: refusing to rotate: %s exists from an earlier rotation that was not "+
-			"confirmed. Re-open the vault once (that removes it when the current key works), or check it and remove it", prev)
+		return nil, p.pendingPrevError(prev)
 	}
 	if owner == "" { // bind first: the key belongs to this vault from now on
 		if err := secfile.CreateSecret(VaultIDPath(p.path), []byte(p.vaultID+"\n")); err != nil {
@@ -445,6 +444,23 @@ func (p *FileProvider) RotateMasterSecret() (raw []byte, err error) {
 		return nil, fmt.Errorf("write master key file: %w", err)
 	}
 	return raw, nil
+}
+
+// pendingPrevError refuses a rotation while <key>.prev exists, with advice
+// that matches what opening the vault will really do: it removes .prev only
+// when <key>.prev.vault-id names this vault (ConfirmMasterSecret). A .prev
+// without that record (written before the record existed, or after it was
+// deleted) is kept by every open, so "re-open the vault" would never clear it.
+func (p *FileProvider) pendingPrevError(prev string) error {
+	rec, err := secfile.OpenSecret(PrevOwnerPath(p.path), secfile.Options{MaxSize: 256, InsecureACL: p.opts.InsecureACL, Warn: p.opts.Warn})
+	if err == nil && strings.TrimSpace(string(rec)) == p.vaultID {
+		return fmt.Errorf("file provider: refusing to rotate: %s exists from an earlier rotation that was not "+
+			"confirmed. Re-open the vault once (that removes it when the current key works), then rotate again", prev)
+	}
+	return fmt.Errorf("file provider: refusing to rotate: %s exists from an earlier rotation, and it is not recorded as "+
+		"this vault's previous key (%s is missing or names another vault), so opening the vault keeps it. Check that "+
+		"the vault opens with the current key and that %s is not needed, then remove %s and %s and rotate again",
+		prev, PrevOwnerPath(p.path), prev, prev, PrevOwnerPath(p.path))
 }
 
 // PreviousMasterSecret returns the key kept in <key>.prev.
@@ -500,6 +516,7 @@ func (p *FileProvider) ConfirmMasterSecret(vaultID string, master []byte) error 
 	}
 	prev := PrevPath(p.path)
 	if _, err := os.Lstat(prev); err != nil {
+		p.removeStalePrevOwner(prev)
 		return nil // nothing to remove: no lock needed (if .prev appears now, it is not removed)
 	}
 	unlock := func() {}
@@ -532,6 +549,32 @@ func (p *FileProvider) ConfirmMasterSecret(vaultID string, master []byte) error 
 	}
 	_ = os.Remove(PrevOwnerPath(p.path))
 	return nil
+}
+
+// removeStalePrevOwner removes <key>.prev.vault-id when no <key>.prev exists:
+// a crash between writing the record and creating .prev leaves it behind
+// (RotateMasterSecret writes the record first). It is harmless, the next
+// rotation overwrites it, but it is cleaned on the next open. A rotation in
+// progress elsewhere holds <key>.lock between the record and .prev, so the
+// removal happens only under that lock and after looking at .prev again. When
+// the lock is not free or the directory is read-only it does nothing. No lock
+// (and no lock file) is needed in the usual case, where there is no record.
+func (p *FileProvider) removeStalePrevOwner(prev string) {
+	owner := PrevOwnerPath(p.path)
+	if _, err := os.Lstat(owner); err != nil {
+		return
+	}
+	if p.held == nil {
+		unlock, err := secfile.TryLock(LockPath(p.path), confirmLockTimeout)
+		if err != nil {
+			return
+		}
+		defer unlock()
+	}
+	if _, err := os.Lstat(prev); err == nil {
+		return // .prev appeared while the lock was taken: not stale
+	}
+	_ = os.Remove(owner)
 }
 
 // RecoveryHint says how to roll back to the previous key.

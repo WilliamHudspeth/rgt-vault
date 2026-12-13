@@ -1,0 +1,242 @@
+package providers
+
+import (
+	"bufio"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
+)
+
+// RGT-545 (PR #67 review) follow-ups.
+
+// The refusal of a rotation while <key>.prev exists must give advice that
+// works. "Re-open the vault" clears .prev only when <key>.prev.vault-id names
+// the vault; a .prev without that record is kept by every open, so the advice
+// there is to check and remove it by hand.
+func TestRotateRefusalAdviceMatchesWhatOpenDoes(t *testing.T) {
+	a, b, path, oldKey := boundPair(t)
+	if _, err := a.RotateMasterSecret(); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.Close() // crashed before the re-wrap: .prev + its record exist
+
+	_, err := b.RotateMasterSecret()
+	if err == nil || !strings.Contains(err.Error(), "Re-open the vault once") || strings.Contains(err.Error(), "remove "+PrevPath(path)) {
+		t.Fatalf("recorded .prev: %v", err)
+	}
+
+	// Legacy / orphaned .prev: no record.
+	if err := os.Remove(PrevOwnerPath(path)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.RotateMasterSecret()
+	if err == nil {
+		t.Fatal("rotated with a pending .prev")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "Re-open the vault") {
+		t.Errorf("advice that does not work (re-opening keeps an unrecorded .prev): %v", err)
+	}
+	for _, want := range []string{PrevPath(path), PrevOwnerPath(path), "opening the vault keeps it", "remove"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("advice lacks %q: %v", want, err)
+		}
+	}
+	// The premise of the advice: an open really does keep it.
+	cur, _ := b.GetMasterSecret()
+	if err := b.ConfirmMasterSecret("vault-1", cur); err != nil {
+		t.Fatal(err)
+	}
+	if prev, err := b.PreviousMasterSecret(); err != nil || string(prev) != string(oldKey) {
+		t.Fatalf("open removed an unrecorded .prev: %v", err)
+	}
+}
+
+// A crash between writing <key>.prev.vault-id and creating <key>.prev leaves
+// a harmless stale record. The next open removes it, but only under the key
+// lock (a rotation elsewhere is between the two writes while it holds it).
+func TestConfirmCleansStalePrevOwner(t *testing.T) {
+	_, b, path, key := boundPair(t)
+	owner := PrevOwnerPath(path)
+	stale := func() {
+		t.Helper()
+		if err := secfile.ReplaceSecret(owner, []byte("vault-1\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gone := func() bool { _, err := os.Lstat(owner); return errors.Is(err, os.ErrNotExist) }
+
+	stale()
+	if err := b.ConfirmMasterSecret("vault-1", key); err != nil {
+		t.Fatal(err)
+	}
+	if !gone() {
+		t.Fatal("a stale .prev.vault-id survived an open")
+	}
+
+	// Another process holds the lock (it may be between the record and
+	// .prev): the record is not touched.
+	stale()
+	unlock, err := secfile.Lock(LockPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ConfirmMasterSecret("vault-1", key); err != nil {
+		t.Fatal(err)
+	}
+	if gone() {
+		t.Fatal("the record was removed while another process held the key lock")
+	}
+	unlock()
+	if err := b.ConfirmMasterSecret("vault-1", key); err != nil {
+		t.Fatal(err)
+	}
+	if !gone() {
+		t.Fatal("the record survived once the lock was free")
+	}
+
+	// A record whose .prev exists is not stale.
+	a, b2, p2, old2 := boundPair(t)
+	if _, err := a.RotateMasterSecret(); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.Close()                                                   // crashed before the re-wrap
+	if err := b2.ConfirmMasterSecret("vault-1", old2); err != nil { // the key moved on: .prev stays
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(PrevOwnerPath(p2)); err != nil {
+		t.Fatalf("the record of an existing .prev was removed: %v", err)
+	}
+}
+
+// The "release the key" advice of a vault-binding refusal warns against
+// doing it while an unfinished rotation's .prev exists (text pinned).
+func TestBindVaultPrevWarning(t *testing.T) {
+	a, _, path, _ := boundPair(t)
+	other := func() *FileProvider {
+		mp, err := NewFileProvider(FileOptions{Path: path, Getenv: env(nil)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mp.(*FileProvider)
+	}
+	err := other().BindVault("vault-2")
+	if err == nil || !strings.Contains(err.Error(), "remove "+VaultIDPath(path)+" to release the key") ||
+		strings.Contains(err.Error(), "Do NOT") {
+		t.Fatalf("no pending .prev: %v", err)
+	}
+	if _, err := a.RotateMasterSecret(); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.Close()
+	err = other().BindVault("vault-2")
+	want := ". Do NOT do this now: " + PrevPath(path) + " exists (the previous key of an unfinished rotation, " +
+		"which that vault may still need): open that vault first"
+	if err == nil || !strings.HasSuffix(err.Error(), want) {
+		t.Fatalf("with a pending .prev: %v", err)
+	}
+}
+
+// --- a real second process (RGT-545 item 5) ---------------------------------
+
+const holdLockEnv = "RGT_TEST_HOLD_LOCK"
+
+// TestHelperHoldLock is the second process: it takes the key lock, says so,
+// and holds it until stdin closes (or it is killed). It does nothing in a
+// normal run.
+func TestHelperHoldLock(t *testing.T) {
+	path := os.Getenv(holdLockEnv)
+	if path == "" {
+		t.Skip("helper process of TestKeyLockAcrossProcesses")
+	}
+	unlock, err := secfile.TryLock(path, 5*time.Second)
+	if err != nil {
+		os.Stdout.WriteString("error: " + err.Error() + "\n")
+		os.Exit(3)
+	}
+	os.Stdout.WriteString("locked\n")
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	unlock()
+	os.Exit(0)
+}
+
+// <key>.lock really excludes another PROCESS (flock on Unix, LockFileEx on
+// Windows: the CI matrix runs this on both), a rotation fails fast with
+// ErrKeyLocked while it is held, and the lock is free again when that
+// process dies without releasing it (kill -9).
+func TestKeyLockAcrossProcesses(t *testing.T) {
+	a, _, path, _ := boundPair(t)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHoldLock$", "-test.v")
+	cmd.Env = append(os.Environ(), holdLockEnv+"="+LockPath(path))
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	killed := false
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		if !killed {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	locked := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			if l := sc.Text(); l == "locked" || strings.HasPrefix(l, "error:") {
+				locked <- l
+				return
+			}
+		}
+		locked <- "exited"
+	}()
+	select {
+	case l := <-locked:
+		if l != "locked" {
+			t.Fatalf("helper process: %s", l)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("helper process did not take the lock")
+	}
+
+	old := rotationLockWait
+	t.Cleanup(func() { rotationLockWait = old })
+	rotationLockWait = 300 * time.Millisecond
+	before, _ := os.ReadFile(path)
+	if _, err := a.RotateMasterSecret(); !errors.Is(err, ErrKeyLocked) {
+		t.Fatalf("rotation while another process holds the lock: %v", err)
+	}
+	if _, err := a.LockForRotation(); !errors.Is(err, ErrKeyLocked) {
+		t.Fatalf("LockForRotation while another process holds the lock: %v", err)
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Fatal("a refused rotation changed the key")
+	}
+	if _, err := os.Lstat(PrevPath(path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(".prev written by a refused rotation")
+	}
+
+	// kill -9: the OS drops the lock with the process.
+	_ = cmd.Process.Kill()
+	_, _ = cmd.Process.Wait()
+	killed = true
+	rotationLockWait = 10 * time.Second
+	if _, err := a.RotateMasterSecret(); err != nil {
+		t.Fatalf("rotation after the lock holder was killed: %v", err)
+	}
+	_ = a.Close()
+}

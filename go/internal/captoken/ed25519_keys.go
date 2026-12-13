@@ -4,10 +4,15 @@ import (
 	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"runtime"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
 // maxKeyFile bounds what is read from an Ed25519 key file.
@@ -22,16 +27,26 @@ const maxKeyFile = 16 * 1024
 //	private key: PEM "PRIVATE KEY" (PKCS #8, as `openssl genpkey -algorithm
 //	             ed25519` writes) or exactly 32 raw bytes (the seed).
 //
-// Permissions and ownership (not checked on Windows, where mode bits do not
-// describe the ACL): both files must be owned by the user running the
-// process or by root; a private key file must not be accessible to group or
-// others (0600 or stricter); a public key file must not be writable by group
-// or others (anyone who can replace it can mint tokens).
+// Permissions and ownership:
+//
+//   - A private key file is read with secfile.OpenSecret, as every other
+//     secret file is: owned by the user running the process or by root, not
+//     accessible to group or others (0600 or stricter), a single hard link,
+//     and in a directory chain only the user or root can write to. On Windows
+//     secfile checks the file's ACL instead of mode bits (owner, SYSTEM and
+//     Administrators only) and refuses reparse points.
+//   - A public key file may be world-readable, but whoever can replace it can
+//     mint tokens the server accepts. So it must be owned by the user running
+//     the process or by root, not writable by group or others, and neither
+//     it nor the symlinks leading to it may sit in a directory chain that
+//     anyone else can write to (the same folder check as a secret, without
+//     the read restriction). The mode and owner checks are Unix only; on
+//     Windows only the folder check (a real directory) applies.
 
 // LoadEd25519PublicKeyFile reads a trusted public key. A file holding a
 // private key is refused: a verifier-only deployment never holds one.
 func LoadEd25519PublicKeyFile(path string) (ed25519.PublicKey, error) {
-	raw, err := readKeyFile(path, 0o022)
+	raw, err := readPublicKeyFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -64,9 +79,9 @@ func LoadEd25519PublicKeyFile(path string) (ed25519.PublicKey, error) {
 
 // LoadEd25519PrivateKeyFile reads an issuer's private key.
 func LoadEd25519PrivateKeyFile(path string) (ed25519.PrivateKey, error) {
-	raw, err := readKeyFile(path, 0o077)
+	raw, err := secfile.OpenSecret(path, secfile.Options{MaxSize: maxKeyFile})
 	if err != nil {
-		return nil, err
+		return nil, keyErr(path, privateKeyRefusal(err))
 	}
 	defer wipe(raw)
 	if blk, rest := pem.Decode(raw); blk != nil {
@@ -105,6 +120,42 @@ func NewEd25519VerifierFromFiles(paths []string, opts ...Ed25519Option) (*Ed2551
 		keys[KeyID(pub)] = pub
 	}
 	return NewEd25519Verifier(keys, opts...)
+}
+
+// privateKeyRefusal is the text of a refused private key file: secfile's own
+// reason (it names the fix, e.g. chmod 600), or a short one for a missing or
+// oversized file.
+func privateKeyRefusal(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "cannot open (no such file)"
+	case errors.Is(err, secfile.ErrTooLarge):
+		return "file too large for a key"
+	}
+	return err.Error()
+}
+
+// readPublicKeyFile reads a public key file after checking the folders it is
+// reached through: the directory it is named in and, when the name is a
+// symlink, the directory of the file it points to. Both must pass
+// secfile.CheckDir (owned by the user or root, not writable by group or
+// others, ancestors included): otherwise someone who can write there can
+// swap the key or re-point the link.
+func readPublicKeyFile(path string) ([]byte, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, keyErr(path, "cannot resolve")
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, keyErr(path, "cannot open")
+	}
+	for _, dir := range []string{filepath.Dir(abs), filepath.Dir(resolved)} {
+		if err := secfile.CheckDir(dir); err != nil {
+			return nil, keyErr(path, "unsafe directory: "+err.Error())
+		}
+	}
+	return readKeyFile(resolved, 0o022)
 }
 
 // readKeyFile opens path, checks the permission bits of the OPENED file
