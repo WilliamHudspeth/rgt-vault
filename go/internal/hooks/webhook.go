@@ -39,7 +39,10 @@ type WebhookHook struct {
 	timeout     time.Duration
 	bearer      string
 	allowRemote bool
-	client      *http.Client
+	// allowInsecure is the explicit override for plain http:// to a
+	// non-loopback host (RGT-509).
+	allowInsecure bool
+	client        *http.Client
 }
 
 // WebhookOption configures NewWebhookHook.
@@ -61,11 +64,34 @@ func WithBearerToken(token string) WebhookOption { return func(h *WebhookHook) {
 // metadata addresses stay forbidden).
 func WithAllowRemote(allow bool) WebhookOption { return func(h *WebhookHook) { h.allowRemote = allow } }
 
-// NewWebhookHook returns a hook calling rawURL (http or https).
+// WithAllowInsecureHTTP is the explicit override that lets the hook use
+// plain http:// to a non-loopback host (RGT-509). The request carries the
+// operation envelope and the bearer token, so this sends both unencrypted:
+// prefer an https:// URL.
+func WithAllowInsecureHTTP(allow bool) WebhookOption {
+	return func(h *WebhookHook) { h.allowInsecure = allow }
+}
+
+// NewWebhookHook returns a hook calling rawURL: https, or http only to a
+// loopback host unless WithAllowInsecureHTTP (RGT-509). The URL is refused
+// here, at construction, so a bad scheme stops the server at startup rather
+// than denying every operation later.
 func NewWebhookHook(rawURL string, opts ...WebhookOption) (*WebhookHook, error) {
+	h := &WebhookHook{timeout: DefaultWebhookTimeout}
+	for _, o := range opts {
+		o(h)
+	}
+	if err := netguard.CheckOutboundURL(rawURL, h.allowInsecure); err != nil {
+		// The netguard error never contains the URL (it may carry a token).
+		msg := "webhook hook url (webhook.url): " + err.Error()
+		if strings.HasPrefix(strings.ToLower(rawURL), "http:") && !h.allowInsecure {
+			msg += "; or set webhook.allow_insecure_http to accept an unencrypted channel (not recommended)"
+		}
+		return nil, validationErr(msg)
+	}
 	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, validationErr("webhook hook url must be an absolute http(s) URL")
+	if err != nil {
+		return nil, validationErr("webhook hook url (webhook.url) is not parseable")
 	}
 	// The hook id goes into every audit row and denial message, so it is
 	// only scheme://host[:port]. Everything else may carry a credential:
@@ -73,15 +99,9 @@ func NewWebhookHook(rawURL string, opts ...WebhookOption) (*WebhookHook, error) 
 	// the fragment, and the path (Slack/Teams-style webhook URLs embed
 	// their secret there). Python used the full URL.
 	idURL := url.URL{Scheme: u.Scheme, Host: u.Host}
-	h := &WebhookHook{
-		Base:    NewBase("webhook:" + idURL.String()),
-		url:     rawURL,
-		timeout: DefaultWebhookTimeout,
-	}
-	for _, o := range opts {
-		o(h)
-	}
-	dialer := netguard.NewDialer(h.allowRemote)
+	h.Base = NewBase("webhook:" + idURL.String())
+	h.url = rawURL
+	dialer := netguard.NewDialer(remoteAllowed(rawURL, h.allowRemote, h.allowInsecure))
 	h.client = &http.Client{
 		Timeout: h.timeout,
 		// Never follow redirects: a redirect could pivot the request (and
@@ -213,4 +233,34 @@ func jsonKind(v any) string {
 	default:
 		return "number"
 	}
+}
+
+// remoteAllowed is the allowRemote the dialer gets for rawURL. A plain http://
+// URL that passed CheckOutboundURL only because its host NAME is loopback
+// ("localhost") must also DIAL loopback, whatever allow_remote says: otherwise
+// a name that resolves elsewhere would be reached in clear text with the
+// bearer token. Remote hosts over plain http need the explicit insecure
+// override; https is unaffected (RGT-510 review).
+func remoteAllowed(rawURL string, allowRemote, allowInsecure bool) bool {
+	if !allowRemote {
+		return false
+	}
+	if u, err := url.Parse(rawURL); err == nil && strings.EqualFold(u.Scheme, "http") && !allowInsecure {
+		return false
+	}
+	return true
+}
+
+// EnvBool reads a boolean switch from the environment: 1, true, yes, on (any
+// case) are true; 0, false, no, off and the empty string are false. Anything
+// else is an error naming the variable, so a typo such as "ture" is not read
+// as "off" in silence (RGT-509 review).
+func EnvBool(name, value string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "0", "false", "f", "no", "n", "off":
+		return false, nil
+	case "1", "true", "t", "yes", "y", "on":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s=%q is not a boolean (use 1, true, yes, on, or 0, false, no, off)", name, value)
 }

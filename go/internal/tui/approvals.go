@@ -276,6 +276,20 @@ func destinationLine(r PendingRequest) string {
 	return out
 }
 
+// contextLine is "token <id>, expires in <n>s" for the confirmation prompts
+// (RGT-510): who really asked (the server's authentication) and how long is
+// left. Empty when the server sent neither.
+func contextLine(r PendingRequest) string {
+	var parts []string
+	if r.RequesterTokenID != "" {
+		parts = append(parts, "requested by token "+safeText(r.RequesterTokenID, maxNameRunes))
+	}
+	if r.ExpiresIn != nil {
+		parts = append(parts, fmt.Sprintf("auto-denied in %ds", int(*r.ExpiresIn)))
+	}
+	return strings.Join(parts, ", ")
+}
+
 func yesNo(b bool) string {
 	if b {
 		return "yes"
@@ -333,6 +347,9 @@ func (m Model) viewRequests() string {
 			if m.target.UseAction != "" || m.target.Destination != "" {
 				sb.WriteString("  " + destinationLine(*m.target) + "\n")
 			}
+			if c := contextLine(*m.target); c != "" {
+				sb.WriteString("  " + c + "\n")
+			}
 			sb.WriteString("\n")
 		}
 		sb.WriteString("[y] approve | [n/esc] cancel")
@@ -343,6 +360,9 @@ func (m Model) viewRequests() string {
 				safeText(m.target.Namespace, maxFieldRunes)))
 			if m.target.UseAction != "" || m.target.Destination != "" {
 				sb.WriteString("  " + destinationLine(*m.target) + "\n")
+			}
+			if c := contextLine(*m.target); c != "" {
+				sb.WriteString("  " + c + "\n")
 			}
 		}
 		// The code is masked: it is a live credential for one more window.

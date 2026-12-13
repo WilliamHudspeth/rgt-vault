@@ -33,8 +33,13 @@ type TwoFactorHook struct {
 	v2     *captoken.HMACTokenVerifier
 
 	seenMu   sync.Mutex
-	seen     map[string]int64 // token id -> expires_at
+	seen     map[string]int64  // token id -> expires_at
+	owner    map[string]string // token id -> agent (RGT-510)
+	perAgent map[string]int    // agent -> live ids
 	maxCache int
+	quota    int
+	observer captoken.ReplayObserver
+	alerts   *captoken.ReplayAlerts
 }
 
 // TwoFactorOption configures NewTwoFactorHook.
@@ -56,6 +61,27 @@ func WithReplayCacheSize(n int) TwoFactorOption {
 	}
 }
 
+// WithReplayAgentQuota sets how many live ids one agent may hold in the replay
+// cache (minimum 1; default captoken.DefaultReplayAgentQuota, RGT-510). An
+// agent at its quota is denied until its ids expire; other agents are not
+// affected.
+func WithReplayAgentQuota(n int) TwoFactorOption {
+	return func(h *TwoFactorHook) {
+		if n < 1 {
+			n = 1
+		}
+		h.quota = n
+	}
+}
+
+// WithReplayObserver sets the observer told when an agent hits its quota in the
+// hook's replay cache (the same ReplayEvent, rate limits and class of event as
+// the vault's capability replay cache; the cache-level kinds are not raised,
+// this cache evicts instead of refusing). It must not block.
+func WithReplayObserver(o captoken.ReplayObserver) TwoFactorOption {
+	return func(h *TwoFactorHook) { h.observer = o }
+}
+
 // NewTwoFactorHook returns a hook for the shared secret (at least 32 bytes;
 // copied).
 func NewTwoFactorHook(sharedSecret []byte, opts ...TwoFactorOption) (*TwoFactorHook, error) {
@@ -68,7 +94,10 @@ func NewTwoFactorHook(sharedSecret []byte, opts ...TwoFactorOption) (*TwoFactorH
 		maxTTL:   captoken.DefaultMaxTTLSeconds,
 		now:      time.Now,
 		seen:     map[string]int64{},
+		owner:    map[string]string{},
+		perAgent: map[string]int{},
 		maxCache: DefaultReplayCacheSize,
+		quota:    captoken.DefaultReplayAgentQuota,
 	}
 	for _, o := range opts {
 		o(h)
@@ -78,6 +107,7 @@ func NewTwoFactorHook(sharedSecret []byte, opts ...TwoFactorOption) (*TwoFactorH
 		return nil, err
 	}
 	h.v2 = v2
+	h.alerts = captoken.NewReplayAlerts(func() time.Time { return h.now() })
 	return h, nil
 }
 
@@ -149,7 +179,7 @@ func (h *TwoFactorHook) consultV1(req vault.HookRequest) vault.HookResponse {
 	if !tok.Covers(req.Operation, req.Namespace, h.now()) {
 		return deny(fmt.Sprintf("capability_token does not cover %s on %s", req.Operation, req.Namespace))
 	}
-	return h.accept(tok.TokenID, tok.ExpiresAt, "v1 token valid")
+	return h.accept(tok.Agent, tok.TokenID, tok.ExpiresAt, "v1 token valid")
 }
 
 func (h *TwoFactorHook) consultV2(req vault.HookRequest) vault.HookResponse {
@@ -185,22 +215,36 @@ func (h *TwoFactorHook) consultV2(req vault.HookRequest) vault.HookResponse {
 	if err := pyfmt.CheckContext(tok, payload); err != nil {
 		return deny("v2 token context binding failed: " + err.Error())
 	}
-	return h.accept(tok.TokenID, tok.ExpiresAt, "v2 token valid")
+	return h.accept(tok.AgentID, tok.TokenID, tok.ExpiresAt, "v2 token valid")
 }
 
 // accept is the bounded replay cache shared by v1 and v2 (python
 // _accept_token): expired ids are purged on every call; when still full,
-// the half with the earliest expiry is dropped (an evicted, still-valid id
-// can then be replayed: the documented trade-off of an in-process cache;
-// the signature check stays authoritative).
-func (h *TwoFactorHook) accept(tokenID string, expiresAt int64, reason string) vault.HookResponse {
+// the earliest-expiring half of the entries of the agent holding the most is
+// dropped (an evicted, still-valid id can then be replayed: the documented
+// trade-off of an in-process cache; the signature check stays authoritative).
+//
+// RGT-510: each agent may hold at most h.quota live ids; one more is denied
+// ("replay quota reached") without touching the cache, so an agent that mints
+// tokens for itself in a loop fills only its own quota and cannot make the
+// cache evict another agent's ids. Eviction on a full cache takes the
+// heaviest agent's entries, not a global half, for the same reason.
+func (h *TwoFactorHook) accept(agent, tokenID string, expiresAt int64, reason string) vault.HookResponse {
+	resp, ev := h.acceptLocked(agent, tokenID, expiresAt, reason)
+	if ev != nil && h.observer != nil {
+		h.observer(*ev) // after the lock: the observer may be slow
+	}
+	return resp
+}
+
+func (h *TwoFactorHook) acceptLocked(agent, tokenID string, expiresAt int64, reason string) (vault.HookResponse, *captoken.ReplayEvent) {
 	h.seenMu.Lock()
 	defer h.seenMu.Unlock()
 	// Go-only hardening: Python evicts BEFORE the duplicate check, so
 	// replaying a cached id into a full cache could evict that id and be
 	// accepted. Check first, then purge expired ids, then evict.
 	if _, dup := h.seen[tokenID]; dup {
-		return deny("capability_token replay detected")
+		return deny("capability_token replay detected"), nil
 	}
 	// Purge expired ids on every accept (at most maxCache entries, so this
 	// is cheap), so stale ids never pile up until the cache is full. An
@@ -209,13 +253,31 @@ func (h *TwoFactorHook) accept(tokenID string, expiresAt int64, reason string) v
 	now := h.now().Unix()
 	for id, exp := range h.seen {
 		if exp > 0 && exp < now {
-			delete(h.seen, id)
+			h.forget(id)
 		}
 	}
+	if h.perAgent[agent] >= h.quota {
+		var ev *captoken.ReplayEvent
+		if h.observer != nil && h.alerts.Allow(captoken.ReplayAgentQuota, agent) {
+			ev = &captoken.ReplayEvent{Kind: captoken.ReplayAgentQuota, Agent: agent, Live: len(h.seen), Max: h.maxCache,
+				AgentLive: h.perAgent[agent], AgentQuota: h.quota}
+		}
+		return deny("capability_token replay quota reached for this agent"), ev
+	}
 	if len(h.seen) >= h.maxCache {
-		ids := make([]string, 0, len(h.seen))
-		for id := range h.seen {
-			ids = append(ids, id)
+		// The heaviest agent pays (ties: the smaller agent id, so the choice
+		// is deterministic).
+		heavy, most := "", -1
+		for a, n := range h.perAgent {
+			if n > most || (n == most && a < heavy) {
+				heavy, most = a, n
+			}
+		}
+		ids := make([]string, 0, most)
+		for id, a := range h.owner {
+			if a == heavy {
+				ids = append(ids, id)
+			}
 		}
 		// exp <= 0 never expires: evict those last.
 		key := func(id string) int64 {
@@ -230,10 +292,26 @@ func (h *TwoFactorHook) accept(tokenID string, expiresAt int64, reason string) v
 			}
 			return ids[i] < ids[j]
 		})
-		for _, id := range ids[:h.maxCache/2] {
-			delete(h.seen, id)
+		n := h.maxCache / 2
+		if n > len(ids) {
+			n = len(ids)
+		}
+		for _, id := range ids[:n] {
+			h.forget(id)
 		}
 	}
 	h.seen[tokenID] = expiresAt
-	return vault.HookResponse{Decision: vault.HookAllow, Reason: reason, Extra: map[string]any{"token_id": tokenID}}
+	h.owner[tokenID] = agent
+	h.perAgent[agent]++
+	return vault.HookResponse{Decision: vault.HookAllow, Reason: reason, Extra: map[string]any{"token_id": tokenID}}, nil
+}
+
+// forget removes one replay-cache entry (the caller holds seenMu).
+func (h *TwoFactorHook) forget(id string) {
+	a := h.owner[id]
+	delete(h.seen, id)
+	delete(h.owner, id)
+	if h.perAgent[a]--; h.perAgent[a] <= 0 {
+		delete(h.perAgent, a)
+	}
 }

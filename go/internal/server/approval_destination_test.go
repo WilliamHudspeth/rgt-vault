@@ -163,7 +163,7 @@ func TestApprovalRequestDestinationDoesNotSeparateDecoyFromMissing(t *testing.T)
 			t.Errorf("the decoy entry lacks %q", k)
 		}
 		switch k {
-		case "request_id", "secret_name", "created_at":
+		case "request_id", "secret_name", "created_at", "expires_at", "expires_in": // times differ between two requests (RGT-510)
 		default:
 			if fmt.Sprint(decoy[k]) != fmt.Sprint(v) {
 				t.Errorf("entry field %q differs: decoy %v, missing %v", k, decoy[k], v)

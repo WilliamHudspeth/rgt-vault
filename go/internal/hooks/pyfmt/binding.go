@@ -79,6 +79,8 @@ func TokenErrorClass(err error) string {
 		return "TokenBindingError"
 	case errors.Is(err, captoken.ErrReplay):
 		return "TokenReplayError"
+	case errors.Is(err, captoken.ErrReplayQuota):
+		return "TokenReplayQuotaError" // Go-only: not a replay, see ErrReplayQuota
 	}
 	return "TokenError"
 }

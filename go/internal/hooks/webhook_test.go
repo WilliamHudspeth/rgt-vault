@@ -172,13 +172,13 @@ func TestWebhookUnreachableAndNetguard(t *testing.T) {
 	}
 	// Metadata / link-local addresses are always refused by netguard, even
 	// with AllowRemote.
-	wh, _ = NewWebhookHook("http://169.254.169.254/latest", WithAllowRemote(true), WithTimeout(time.Second))
+	wh, _ = NewWebhookHook("http://169.254.169.254/latest", WithAllowRemote(true), WithAllowInsecureHTTP(true), WithTimeout(time.Second))
 	r, _ = wh.Consult(ctx, vault.HookRequest{Operation: "list"})
 	if r.Decision != vault.HookDeny || !strings.Contains(r.Reason, "netguard") {
 		t.Fatalf("metadata address: %+v", r)
 	}
 	// A non-loopback address needs AllowRemote.
-	wh, _ = NewWebhookHook("http://192.0.2.1/hook", WithTimeout(time.Second))
+	wh, _ = NewWebhookHook("http://192.0.2.1/hook", WithAllowInsecureHTTP(true), WithTimeout(time.Second))
 	r, _ = wh.Consult(ctx, vault.HookRequest{Operation: "list"})
 	if r.Decision != vault.HookDeny || !strings.Contains(r.Reason, "non-loopback") {
 		t.Fatalf("remote without opt-in: %+v", r)

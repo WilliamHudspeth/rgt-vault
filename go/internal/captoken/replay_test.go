@@ -93,7 +93,7 @@ func TestReplayGuardPurgesExpiredOnEveryAccept(t *testing.T) {
 	}
 	// Full of live ids: a new token fails closed instead of evicting one.
 	fresh, _ := g.Sign("agent", "cap", 1, map[string]any{"i": 99}, 10)
-	if _, err := g.Verify(fresh); !errors.Is(err, ErrReplay) || !strings.Contains(err.Error(), "cache full") {
+	if _, err := g.Verify(fresh); !errors.Is(err, ErrReplayQuota) || errors.Is(err, ErrReplay) || !strings.Contains(err.Error(), "full") {
 		t.Fatalf("full cache = %v", err)
 	}
 	// The ids that were accepted stay replay-protected while the cache is full.
@@ -215,7 +215,7 @@ func TestReplayGuardDeferredConsume(t *testing.T) {
 	if err := g2.Consume(ca); err != nil {
 		t.Fatal(err)
 	}
-	if err := g2.Consume(cb); !errors.Is(err, ErrReplay) || !strings.Contains(err.Error(), "cache full") {
+	if err := g2.Consume(cb); !errors.Is(err, ErrReplayQuota) || errors.Is(err, ErrReplay) || !strings.Contains(err.Error(), "full") {
 		t.Fatalf("Consume on a full cache = %v", err)
 	}
 	// Inner errors pass through VerifyUnconsumed.

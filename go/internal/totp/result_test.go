@@ -100,7 +100,7 @@ func TestStateFileSurvivesRestart(t *testing.T) {
 	const now = 1_700_000_000
 	code, _ := Generate(secret, at(now))
 
-	v1, err := NewReplayGuardedVerifier(secret, WithStateFile(state))
+	v1, err := NewReplayGuardedVerifier(secret, stateOpts(state)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestStateFileSurvivesRestart(t *testing.T) {
 		}
 	}
 	// A "restart": a new verifier over the same file still refuses the code.
-	v2, err := NewReplayGuardedVerifier(secret, WithStateFile(state))
+	v2, err := NewReplayGuardedVerifier(secret, stateOpts(state)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestStateFileSurvivesRestart(t *testing.T) {
 	}
 	// State of another (replaced) secret is ignored.
 	other := b32Secret("abcdefghijklmnopqrst")
-	v4, err := NewReplayGuardedVerifier(other, WithStateFile(state))
+	v4, err := NewReplayGuardedVerifier(other, stateOpts(state)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,28 +149,28 @@ func TestStateFileErrors(t *testing.T) {
 		if err := os.WriteFile(bad, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := NewReplayGuardedVerifier(secret, WithStateFile(bad)); err == nil {
+		if _, err := NewReplayGuardedVerifier(secret, stateOpts(bad)...); err == nil {
 			t.Errorf("%s: corrupt state accepted", name)
 		}
 	}
 	// A directory where the file should be: unreadable.
-	if _, err := NewReplayGuardedVerifier(secret, WithStateFile(dir)); err == nil {
+	if _, err := NewReplayGuardedVerifier(secret, stateOpts(dir)...); err == nil {
 		t.Error("directory as a state file accepted")
 	}
 	// An unwritable location fails at construction.
-	if _, err := NewReplayGuardedVerifier(secret, WithStateFile(filepath.Join(dir, "nodir", "state"))); err == nil {
+	if _, err := NewReplayGuardedVerifier(secret, stateOpts(filepath.Join(dir, "nodir", "state"))...); err == nil {
 		t.Error("state file in a missing directory accepted")
 	}
 	// If the state cannot be written when a code arrives, the code is refused.
 	state := filepath.Join(dir, "state")
-	v, err := NewReplayGuardedVerifier(secret, WithStateFile(state))
+	v, err := NewReplayGuardedVerifier(secret, stateOpts(state)...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	const now = 1_700_000_000
 	code, _ := Generate(secret, at(now))
 	v.p.stateFile = filepath.Join(dir, "gone", "state")
-	if r := v.VerifyResultAt(code, at(now)); r != ResultInvalid {
+	if r := v.VerifyResultAt(code, at(now)); r != ResultUnavailable {
 		t.Fatalf("code accepted although its step could not be recorded: %v", r)
 	}
 	v.p.stateFile = state

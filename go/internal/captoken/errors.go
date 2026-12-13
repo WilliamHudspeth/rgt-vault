@@ -19,6 +19,7 @@ const (
 	kindValidation
 	kindReplay
 	kindNoSigningKey
+	kindReplayQuota
 )
 
 // Error is the error type returned by this package. Use errors.Is with
@@ -46,7 +47,7 @@ func (e *Error) Is(target error) bool {
 	}
 	if t.kind == kindAny {
 		switch e.kind {
-		case kindExpired, kindSignature, kindMalformed, kindVersion, kindBinding, kindAudience, kindReplay:
+		case kindExpired, kindSignature, kindMalformed, kindVersion, kindBinding, kindAudience, kindReplay, kindReplayQuota:
 			return true
 		}
 		return false
@@ -76,6 +77,8 @@ func (k Kind) String() string {
 		return "token replay"
 	case kindNoSigningKey:
 		return "no signing key"
+	case kindReplayQuota:
+		return "replay quota exceeded"
 	}
 	return "token error"
 }
@@ -103,6 +106,11 @@ var (
 	// single-use) or the replay cache cannot take another one (it fails
 	// closed). Go-only (batch H2).
 	ErrReplay = &Error{kind: kindReplay}
+	// ErrReplayQuota: the replay cache would not take another token: the
+	// agent is at its quota of live ids, or the cache is full. Not a replay
+	// (the token was not consumed): a harness may retry after some entries
+	// expire. It is an ErrToken but never an ErrReplay. Go-only.
+	ErrReplayQuota = &Error{kind: kindReplayQuota}
 	// ErrNotImplemented: an unconfigured (zero-value) Ed25519Verifier.
 	ErrNotImplemented = &Error{kind: kindNotImplemented}
 	// ErrValidation: invalid caller input to Sign / constructors

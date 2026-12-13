@@ -58,6 +58,8 @@ type EventWebhook struct {
 	honeySem chan struct{}
 	tokenSem chan struct{}
 	logf     func(format string, args ...any)
+	// allowInsecure: plain http:// to a non-loopback host (RGT-509).
+	allowInsecure bool
 	// done is signalled after each delivery attempt (tests).
 	done chan struct{}
 }
@@ -76,19 +78,28 @@ func WithEventTimeout(d time.Duration) EventWebhookOption {
 	}
 }
 
-// NewEventWebhook returns a notifier posting to rawURL (absolute http(s)).
-// allowRemote lets it reach non-loopback hosts.
+// WithEventAllowInsecureHTTP is the explicit override that lets the notifier
+// use plain http:// to a non-loopback host (RGT-509). The body names agents
+// and operators and travels unencrypted: prefer https://.
+func WithEventAllowInsecureHTTP(allow bool) EventWebhookOption {
+	return func(w *EventWebhook) { w.allowInsecure = allow }
+}
+
+// NewEventWebhook returns a notifier posting to rawURL: https, or http only
+// to a loopback host unless WithEventAllowInsecureHTTP (RGT-509). allowRemote
+// lets it reach non-loopback hosts. The URL is refused at construction so a
+// bad scheme stops startup instead of silently losing alerts.
 func NewEventWebhook(rawURL string, allowRemote bool, opts ...EventWebhookOption) (*EventWebhook, error) {
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, errors.New("security webhook url must be an absolute http(s) URL")
-	}
 	w := &EventWebhook{url: rawURL, timeout: DefaultWebhookTimeout, sem: make(chan struct{}, maxEventsInFlight), critSem: make(chan struct{}, maxCriticalInFlight),
 		honeySem: make(chan struct{}, maxHoneyInFlight), tokenSem: make(chan struct{}, maxHoneytokenInFlight), logf: logging.AsLogf(logging.For("webhook"))}
 	for _, o := range opts {
 		o(w)
 	}
-	dialer := netguard.NewDialer(allowRemote)
+	if err := netguard.CheckOutboundURL(rawURL, w.allowInsecure); err != nil {
+		// The netguard error never contains the URL (it may carry a token).
+		return nil, fmt.Errorf("security webhook url: %w", err)
+	}
+	dialer := netguard.NewDialer(remoteAllowed(rawURL, allowRemote, w.allowInsecure))
 	w.client = &http.Client{
 		Timeout:       w.timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

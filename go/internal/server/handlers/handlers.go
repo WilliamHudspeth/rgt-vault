@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
@@ -1093,6 +1094,21 @@ func (h *Handlers) ListRequests(w http.ResponseWriter, r *http.Request) {
 			"require_2fa": p.Require2FA,
 			// Python: time.time() float seconds.
 			"created_at": float64(p.CreatedAt.UnixNano()) / 1e9,
+		}
+		// RGT-510: who really asked and how long the operator has. The
+		// authenticated identity (the token that made the request) beside the
+		// agent name the request states: they differ only in legacy
+		// shared-token mode, where the name is self-asserted. The expiry is
+		// when the request is auto-denied.
+		if p.Requester.TokenID != "" {
+			entry["requester_token_id"] = p.Requester.TokenID
+		}
+		if p.Requester.Agent != "" {
+			entry["requester_agent"] = p.Requester.Agent
+		}
+		if !p.ExpiresAt.IsZero() {
+			entry["expires_at"] = float64(p.ExpiresAt.UnixNano()) / 1e9
+			entry["expires_in"] = max(0, int(time.Until(p.ExpiresAt).Seconds()))
 		}
 		// RGT-543: for a request made through an action, the action's name
 		// and the validated host:port the secret will be sent to. Absent for
