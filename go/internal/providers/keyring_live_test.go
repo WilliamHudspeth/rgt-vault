@@ -16,6 +16,7 @@ func TestLiveKeyring(t *testing.T) {
 	if os.Getenv("RGT_TEST_REAL_KEYRING") != "1" {
 		t.Skip("set RGT_TEST_REAL_KEYRING=1 to test against the real OS keyring")
 	}
+	prepareLiveKeychain(t) // macOS: a throw-away keychain, never the login keychain (RGT-507)
 	service := fmt.Sprintf("rgt_vault_test_%d", time.Now().UnixNano())
 	t.Cleanup(func() { cleanupLiveKeyring(service, "master_key") })
 

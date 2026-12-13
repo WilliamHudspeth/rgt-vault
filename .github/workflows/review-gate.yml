@@ -307,10 +307,7 @@ jobs:
 
   # Windows: Credential Manager keyring + DPAPI against real Python, on the
   # hosted runner. Not in the required aggregate until it has a track record.
-  # macOS is deliberately absent: `security add-generic-password` (called by
-  # the Go provider's live tests) hangs on the hosted macos-latest runner even
-  # with an unlocked temporary default keychain, so the macOS Keychain stays a
-  # human checklist item (docs/guides/migration-python-to-go.md, appendix).
+  # macOS has its own job below (macos-keychain, RGT-507).
   providers:
     name: providers (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -349,12 +346,24 @@ jobs:
           go test -count=1 -v -timeout 15m ./internal/compat \
             -run 'TestPythonDPAPIInterop|TestKeyringInPlaceMigration'
 
-  # RGT-507: the macOS Keychain live tests, against a THROWAWAY keychain.
-  # DIAGNOSTIC STEPS (to be replaced once the cause is known).
+  # RGT-507: the macOS Keychain live tests, against a THROW-AWAY keychain file
+  # that the tests create, unlock and delete themselves (never the runner's login
+  # keychain, whose default and search list are checked unchanged). Every
+  # security(1) call fails after 15 s instead of hanging. Not in the required
+  # aggregate until it has a track record, like the Windows providers job.
+  #
+  # Why this job used to hang: the Go seal path passed `-T /usr/bin/security`,
+  # and `-U -T` on an EXISTING item rewrites its ACL, which makes macOS raise a
+  # SecurityAgent confirmation dialog. A hosted runner has nobody to click it, and
+  # securityd then blocks every other keychain request (plain adds, other
+  # keychains) until the dialog is gone. Measured on macos-latest (macOS 26),
+  # run 49169834709: add, `-U` update and find without -T all return at once;
+  # `-U -T` on an existing item never does. The flag was redundant (the creating
+  # tool is trusted already) and is gone.
   macos-keychain:
     name: macos keychain (macos-latest)
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     defaults:
       run:
         shell: bash
@@ -364,44 +373,38 @@ jobs:
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
-      - name: Diagnose security(1) on the hosted runner
-        continue-on-error: true
-        run: |
-          set +e
-          to() { perl -e 'alarm shift; exec @ARGV' "$@"; echo "   -> rc=$?"; }
-          snap() { echo "-- ps:"; ps -axo pid,etime,stat,command | grep -i "SecurityAgent\|security -i\|/usr/bin/security\|osascript\|coreauth" | grep -v grep | cut -c1-150; }
-          KC="$RUNNER_TEMP/rgt-diag.keychain-db"
-          security create-keychain -p pw "$KC"; security set-keychain-settings -lut 3600 "$KC"; security unlock-keychain -p pw "$KC"
-          add()  { printf 'add-generic-password %s\n' "$*" | to 20 security -i; }
-          echo "#### P3: login keychain, no -T: add, -U update, find"
-          add -s rgt-p3 -a acct -w first
-          add -U -s rgt-p3 -a acct -w second
-          to 20 security find-generic-password -s rgt-p3 -a acct -w </dev/null
-          echo "#### P5: temp keychain, no -T: add, -U update, find"
-          add -s rgt-p5 -a acct -w first "$KC"
-          add -U -s rgt-p5 -a acct -w second "$KC"
-          to 20 security find-generic-password -s rgt-p5 -a acct -w "$KC" </dev/null
-          echo "#### P2: login keychain, -T: add (new)"
-          add -s rgt-p2 -a acct -w first -T /usr/bin/security
-          echo "#### P1: login keychain, -U -T: new item"
-          add -U -s rgt-p1 -a acct -w first -T /usr/bin/security; snap
-          echo "#### P1b: login keychain, -U -T: UPDATE of the item P2 made"
-          add -U -s rgt-p2 -a acct -w second -T /usr/bin/security; snap
-          echo "#### P4: temp keychain, -T: add, then -U -T update"
-          add -s rgt-p4 -a acct -w first -T /usr/bin/security "$KC"
-          add -U -s rgt-p4 -a acct -w second -T /usr/bin/security "$KC"; snap
-          echo "#### P7: after the above, plain add into the login keychain again"
-          add -s rgt-p7 -a acct -w first
-          echo "#### log of the security daemons"
-          log show --last 6m --style compact --predicate 'process == "securityd" OR process == "SecurityAgent" OR process == "security" OR process == "authd"' 2>&1 | tail -40 | cut -c1-260
-          security delete-keychain "$KC"
-      - name: Live keychain tests as they are today
-        continue-on-error: true
+      - name: Go provider live tests against a throw-away keychain
         working-directory: go
         env:
           RGT_TEST_MACOS_KEYCHAIN: "1"
           RGT_TEST_REAL_KEYRING: "1"
-        run: go test -count=1 -v -timeout 4m -run 'TestLiveMacOSKeychain' ./internal/providers
+          # A keychain that cannot be created or written is a failure here, not a skip.
+          RGT_TEST_MACOS_KEYCHAIN_REQUIRED: "1"
+        run: |
+          out=$(go test -count=1 -v -timeout 6m \
+            -run 'TestLiveKeyring|TestLiveMacOSKeychain|TestLiveKeychainRequiresThrowaway|TestCheckThrowawayKeychain' \
+            ./internal/providers 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          # A renamed or filtered test prints "no tests to run" and exits 0, and a
+          # skipped one hides: each live test must be seen to PASS, none to SKIP.
+          for t in TestLiveKeyring TestLiveKeyringTwoVaults TestLiveMacOSKeychain TestLiveKeychainRequiresThrowaway TestCheckThrowawayKeychain; do
+            if ! echo "$out" | grep -q -- "--- PASS: $t "; then
+              echo "::error::$t did not run and pass (renamed, moved, filtered out or skipped?)"
+              exit 1
+            fi
+          done
+          if echo "$out" | grep -q -- "--- SKIP"; then
+            echo "::error::a live keychain test was skipped"
+            exit 1
+          fi
+      - name: Nothing leaked into the login keychain
+        if: always()
+        run: |
+          if security dump-keychain "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | grep -Eq 'rgt[-_](vault|canary)'; then
+            echo "::error::the live tests left items in the login keychain"
+            exit 1
+          fi
+          echo "login keychain is clean"
 
   required-status:
     name: required-status-checks

@@ -126,3 +126,7 @@ func SetPrevReadBackHook(t testing.TB, h func() bool) {
 	prevReadBackHook = h
 	t.Cleanup(func() { prevReadBackHook = old })
 }
+
+// PrepareLiveKeychainForTest aims the live tests at a throw-away keychain on
+// macOS (RGT-507); it does nothing elsewhere.
+func PrepareLiveKeychainForTest(t *testing.T) { t.Helper(); prepareLiveKeychain(t) }
