@@ -270,7 +270,7 @@ func TestReadLineVisible(t *testing.T) {
 	_, _ = w.WriteString("yes\r\n123456\n")
 	w.Close()
 	var out strings.Builder
-	got, err := readLineVisible(r, &out, "Approve? ")
+	got, err := readLineVisible(context.Background(), r, &out, "Approve? ")
 	if err != nil || got != "yes" || out.String() != "Approve? " {
 		t.Fatalf("got %q, %v, prompt %q", got, err, out.String())
 	}

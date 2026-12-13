@@ -28,14 +28,8 @@ esac
 
 REAL_HOME=${HOME:?HOME is not set}
 DEMO=${DEMO:-$REAL_HOME/rgt-demo}
-case $DEMO in /*) ;; *) die "DEMO must be an absolute path (got: $DEMO)" ;; esac
+guard_demo_dir   # before anything is created, chmod'ed or deleted; DEMO is now its physical path
 mkdir -p "$DEMO"
-DEMO=$(cd "$DEMO" && pwd -P)
-# Never stage on top of the real vault, the real config, or the home directory itself.
-for forbidden in "$REAL_HOME" "$REAL_HOME/.secure-vault" "$REAL_HOME/.config" "$REAL_HOME/.config/rgt-vault" /; do
-  [ "$DEMO" != "$forbidden" ] || die "refusing to stage in $DEMO"
-done
-case $DEMO in "$REAL_HOME/.secure-vault"/*|"$REAL_HOME/.config/rgt-vault"/*) die "refusing to stage inside the real vault or config: $DEMO" ;; esac
 chmod 700 "$DEMO"
 if [ -f "$DEMO/.kit" ]; then
   # A directory this kit staged earlier: stop it first, then stage over it from scratch
@@ -46,6 +40,15 @@ if [ -f "$DEMO/.kit" ]; then
   find "$DEMO" -mindepth 1 -maxdepth 1 ! -name .kit ! -name .stamp ! -name transcript.log -exec rm -rf {} +
 fi
 : > "$DEMO/.kit"
+# From here on this script owns what it starts: a failure must not leave the server or the mock running.
+stage_failed() {
+  trap - EXIT
+  stop_pidfile "$DEMO/serve.pid"; stop_pidfile "$DEMO/upstream.pid"
+  printf '%s   stage.sh failed; the processes it started were stopped. Logs are in %s; ./teardown.sh --purge removes the directory.%s\n' "$_R" "$DEMO" "$_0" >&2
+  exit 1
+}
+stage_exit() { local rc=$?; [ "$rc" -eq 0 ] || stage_failed; }
+trap stage_exit EXIT
 
 mkdir -p "$DEMO"/{bin,home,vault,upstream}
 chmod 700 "$DEMO"/{bin,home,vault,upstream}

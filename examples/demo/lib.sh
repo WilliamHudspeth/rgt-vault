@@ -79,7 +79,8 @@ assert_has() {
 }
 assert_lacks() {
   local label=$1 needle=$2 text=${3-$OUT}
-  case $text in *"$needle"*) die "$label: must not contain: $needle" ;; *) ok "$label" ;; esac
+  # The needle is often a credential: never print it.
+  case $text in *"$needle"*) die "$label: forbidden text found (value withheld)" ;; *) ok "$label" ;; esac
 }
 
 # count_lines FILE PATTERN: number of lines matching a fixed string (0 if no file).
@@ -93,6 +94,52 @@ wait_for() {
     i=$((i + 1)); [ "$i" -le "$max" ] || die "timed out waiting for $label"
     sleep 0.1
   done
+}
+
+# ---- the demo directory guard ----------------------------------------------------
+
+# physical_path PATH: the physical (symlink-free) absolute path, for a path that need not exist yet:
+# the nearest existing ancestor is resolved, the missing rest is appended unchanged.
+physical_path() {
+  local p=$1 rest="" base
+  while [ ! -d "$p" ]; do
+    base=${p##*/}; rest="/$base$rest"; p=${p%/*}
+    [ -n "$p" ] || p=/
+  done
+  p=$(cd "$p" && pwd -P)
+  if [ "$p" = / ]; then p=""; fi
+  printf '%s%s' "$p" "$rest"
+}
+
+# guard_demo_dir: check $DEMO before anything creates, chmods or deletes in it, and set DEMO to
+# its physical path. Dies when
+#   - DEMO is not absolute, or is /, the home directory, ~/.config, ~/.secure-vault,
+#     ~/.config/rgt-vault or anything inside the last two (home directories are resolved, so a
+#     symlinked $HOME does not get around this; the raw and the resolved spellings are both checked);
+#   - DEMO exists, was not staged by this kit (no .kit marker) and holds anything but the two files
+#     run-all.sh creates before it calls stage.sh (.stamp, transcript.log): stage.sh and
+#     teardown.sh --purge delete what is in a directory they staged, never in one a person owns.
+guard_demo_dir() {
+  case ${DEMO:-} in /*) ;; *) die "DEMO must be an absolute path (got: ${DEMO:-<unset>})" ;; esac
+  DEMO=$(physical_path "$DEMO")
+  [ -n "$DEMO" ] || die "refusing to use /"
+  local h home forbidden
+  for h in "${HOME:?HOME is not set}" "${RGT_DEMO_REAL_HOME:-$HOME}"; do
+    home=$(physical_path "$h")
+    for forbidden in "$h" "$home" "$h/.secure-vault" "$home/.secure-vault" "$h/.config" "$home/.config" \
+        "$h/.config/rgt-vault" "$home/.config/rgt-vault"; do
+      [ "$DEMO" != "$(physical_path "$forbidden")" ] || die "refusing to use $DEMO (the home directory or the real vault/config)"
+    done
+    case $DEMO in
+      "$home/.secure-vault"/*|"$home/.config/rgt-vault"/*|"$(physical_path "$h/.secure-vault")"/*|"$(physical_path "$h/.config/rgt-vault")"/*)
+        die "refusing to use $DEMO (inside the real vault or config)" ;;
+    esac
+  done
+  if [ -d "$DEMO" ] && [ ! -f "$DEMO/.kit" ]; then
+    local stray
+    stray=$(find "$DEMO" -mindepth 1 -maxdepth 1 ! -name .stamp ! -name transcript.log -print -quit)
+    [ -z "$stray" ] || die "$DEMO exists, was not staged by this kit and is not empty (found $stray): pick an empty or new directory for DEMO"
+  fi
 }
 
 # ---- the server and the approval flow ------------------------------------------
