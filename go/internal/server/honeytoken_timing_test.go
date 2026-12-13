@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -85,11 +86,45 @@ func bestGuessAccuracy(a, b []time.Duration) float64 {
 	return best
 }
 
-// spread describes one side of a measurement for a failure message.
+// spread describes one side of a measurement: p10 / median / p90.
 func spread(d []time.Duration) string {
 	c := append([]time.Duration(nil), d...)
 	sort.Slice(c, func(i, j int) bool { return c[i] < c[j] })
-	return fmt.Sprintf("p10 %v med %v p90 %v", c[len(c)/10], c[len(c)/2], c[len(c)*9/10])
+	return fmt.Sprintf("%v / %v / %v", c[len(c)/10].Round(100*time.Nanosecond), c[len(c)/2].Round(100*time.Nanosecond), c[len(c)*9/10].Round(100*time.Nanosecond))
+}
+
+// timingRow is one line of the results table.
+type timingRow struct {
+	route, ns    string
+	pairs        int
+	acc          float64
+	decoy, plain string
+	retried      bool
+}
+
+// writeTimingTable logs the table and, when $GITHUB_STEP_SUMMARY is set,
+// appends it there as markdown, whether the test passed or failed, so every
+// CI run leaves its numbers (PR #88 review).
+func writeTimingTable(t *testing.T, rows []timingRow) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "### Honeytoken timing: decoy vs plain name, per-agent token over HTTP (%s/%s, %d CPU, %s)\n\n",
+		runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), os.Getenv("GITHUB_SHA"))
+	b.WriteString("Best single-shot guess (50% = no information; limit " + fmt.Sprintf("%.0f%%", 100*timingLimit) + "). Latencies p10 / median / p90.\n\n")
+	b.WriteString("| route | namespace | pairs | best guess | decoy | plain |\n|---|---|---|---|---|---|\n")
+	for _, r := range rows {
+		retry := ""
+		if r.retried {
+			retry = " (re-run with more samples)"
+		}
+		fmt.Fprintf(&b, "| %s | %s | %d | %.1f%%%s | %s | %s |\n", r.route, r.ns, r.pairs, 100*r.acc, retry, r.decoy, r.plain)
+	}
+	t.Log("\n" + b.String())
+	if path := os.Getenv("GITHUB_STEP_SUMMARY"); path != "" {
+		if f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644); err == nil {
+			_, _ = f.WriteString(b.String() + "\n")
+			_ = f.Close()
+		}
+	}
 }
 
 func median(d []time.Duration) time.Duration {
@@ -198,7 +233,9 @@ func TestHoneytokenTimingOverHTTPPerAgentToken(t *testing.T) {
 			return do("POST", "/v1/secrets", map[string]any{"name": name, "value": "x", "namespace": ns, "purpose": "p"})
 		}},
 	}
-	measure := func(call func(ns, name string) int, ns string, n int) (float64, string) {
+	var rows []timingRow
+	defer func() { writeTimingTable(t, rows) }()
+	measure := func(call func(ns, name string) int, ns string, n int) (acc float64, dec, pl string) {
 		var dd, pp []time.Duration
 		for i := 0; i < 100; i++ { // warm-up
 			call(ns, "decoy")
@@ -216,7 +253,7 @@ func TestHoneytokenTimingOverHTTPPerAgentToken(t *testing.T) {
 				}
 			}
 		}
-		return bestGuessAccuracy(dd, pp), "decoy [" + spread(dd) + "] plain [" + spread(pp) + "]"
+		return bestGuessAccuracy(dd, pp), spread(dd), spread(pp)
 	}
 	only := os.Getenv("RGT_TIMING_ROUTES") // e.g. "revoke,fingerprint"
 	for _, rt := range routes {
@@ -227,13 +264,17 @@ func TestHoneytokenTimingOverHTTPPerAgentToken(t *testing.T) {
 			if rt.name == "set" && c.ns == "open" {
 				continue // by design: a set cannot pretend (refused vs stored)
 			}
-			acc, st := measure(rt.call, c.ns, n)
+			pairs := n
+			acc, dec, pl := measure(rt.call, c.ns, pairs)
+			retried := false
 			if acc >= timingLimit { // noise on a busy machine: once more, with more samples
-				acc, st = measure(rt.call, c.ns, 2*n)
+				pairs, retried = 2*n, true
+				acc, dec, pl = measure(rt.call, c.ns, pairs)
 			}
-			t.Logf("HTTP per-agent %-11s %-7s best single-shot guess %.1f%%  %s", rt.name, c.label, 100*acc, st)
+			rows = append(rows, timingRow{rt.name, c.label, pairs, acc, dec, pl, retried})
 			if acc >= timingLimit {
-				t.Errorf("%s in the %s namespace: a decoy is told from a plain name by its timing, %.1f%% of single guesses (%s)", rt.name, c.label, 100*acc, st)
+				t.Errorf("%s in the %s namespace: a decoy is told from a plain name by its timing, %.1f%% of single guesses (decoy %s, plain %s)",
+					rt.name, c.label, 100*acc, dec, pl)
 			}
 		}
 	}
