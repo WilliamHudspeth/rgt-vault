@@ -30,8 +30,8 @@ provider's key lock from before the transaction until it ends.
 2. Check that `keychain.json` still unwraps under the current master at this
    epoch (both rotations do), and remove a leftover `keychain.json.new` that
    this proves is not the only copy of anything.
-3. `RotateMaster`, for a provider that can split its switch (the file and
-   keyring providers): generate the new master **without storing it**, write
+3. `RotateMaster`, for a provider that can split its switch (the file,
+   keyring, DPAPI and TPM providers): generate the new master **without storing it**, write
    `keychain.json.new` wrapped under it (exclusively), and only then have the
    provider keep the old master as `<key>.prev` / `:prev` and switch. A kill
    after the switch therefore always leaves a `.new` that Open completes, and a
@@ -55,7 +55,7 @@ provider's key lock from before the transaction until it ends.
 | `RotateMaster`, `.new` written, provider not yet switched (or `.prev` written but the key not yet replaced) | old `keychain.json` and old master (a `.prev` equal to the key) | opens as before; Open confirms and removes the `.prev`; the next rotation discards the `.new` |
 | `RotateMaster`, provider switched, epoch not committed | `keychain.json` no longer unwraps under the provider's master; `.new` does, at epoch + 1 | completes the rotation from `.new` (commits the epoch, renames) |
 | after step 4 (either) | database at epoch + 1, `keychain.json` at epoch, `.new` at epoch + 1 | renames `.new` into place |
-| a provider that cannot split its switch (DPAPI, TPM, test providers), after the switch and before `.new` is written | `keychain.json` under the previous master only | **refuses**, says that the previous master opens it, and changes nothing. File provider: keep the current key (`cp -p <key> <key>.current`), then `mv <key>.prev <key>`; keyring: `rgt-vault --db <vault.db> provider keyring restore-previous` |
+| a rotator that cannot split its switch (not one of the providers above), after the switch and before `.new` is written | `keychain.json` under the previous master only | **refuses**, says that the previous master opens it (only if the provider keeps one: the file and keyring providers do) and changes nothing. File provider: keep the current key (`cp -p <key> <key>.current`), then `mv <key>.prev <key>`; keyring: `rgt-vault --db <vault.db> provider keyring restore-previous`. A provider that keeps no previous secret loses the vault here, which is why every provider in this repository is two-phase |
 
 `.new` is trusted only if it unwraps under the provider's current master for
 this vault and (for a rotation that did not commit) decrypts the stored rows.
@@ -88,6 +88,25 @@ rotation, and the vault then failed to open with `Rollback attack detected!`
 A vault must still be opened by one process at a time while a **DEK** rotation
 runs for the rows to be re-encrypted consistently; the epoch check turns the
 silent corruption of a forgotten second process into a refusal.
+
+A refused rotation, a refused write and a read that fails to decrypt while the
+database's key epoch has moved all **mark the handle stale**; its next call
+reloads the keys by the path Open takes (completing a pending rotation) and,
+for a read or a write, retries once. A reload that cannot finish (another
+process is rotating right now: `ErrRotationInProgress`, "retry") leaves the
+handle stale, so the next call tries again. So with two `serve` processes on
+one vault, `rotate --target dek` on one of them no longer takes the other down.
+
+## Cleaning up after an aborted rotation
+
+A rotation removes its own `keychain.json.new` only while it still holds the
+database write lock (otherwise another rotation could have staged its own in
+between and the late remove would delete it), and only if it never asked the
+provider to switch. Once the provider was asked, the `.new` stays even if the
+provider reports an error: it may then be the only wrap under the new master.
+It is harmless (the next rotation discards it after proving `keychain.json`).
+The rename after a commit retries for the write lock for up to 30 s before it
+gives up and leaves the completion to the next Open.
 
 ## Orphan temp files
 

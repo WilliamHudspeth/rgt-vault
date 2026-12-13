@@ -140,53 +140,57 @@ func (v *Vault) setSecret(ctx context.Context, req SetSecretRequest) (needRotate
 	// Encrypt and store under one shared-lock hold, so the row is written
 	// under the DEK that is current when it lands.
 	staleWrite := false
-	err = v.withR(func() error {
-		ct, err := crypto.Encrypt(req.Value, v.dek, v.aad(req.Namespace, name))
-		if err != nil {
-			return err
-		}
-		_, downgraded, err := v.store.SetSecretChecked(ctx, store.SetSecretParams{
-			Namespace:                req.Namespace,
-			Name:                     name,
-			Ciphertext:               ct,
-			DEKVersion:               1,
-			PolicyHash:               v.policyHash,
-			Note:                     req.Note,
-			Require2FA:               req.Require2FA,
-			AllowRequire2FADowngrade: req.AllowRequire2FADowngrade,
-			ExpectKeyEpoch:           v.keyEpoch,
-		})
-		if errors.Is(err, store.ErrKeyEpochChanged) {
-			staleWrite = true
-			return v.staleHandleErr(err)
-		}
-		if errors.Is(err, store.ErrRequire2FADowngrade) {
-			if aerr := v.logAudit(ctx, "REQUIRE_2FA_DOWNGRADE_DENIED", store.Name(name),
-				fmt.Sprintf("Agent: %s, Namespace: %s, Reason: the secret requires 2FA; dropping it needs the operator scope", req.Agent, req.Namespace)); aerr != nil {
-				return aerr
-			}
-			return deniedErr("Agent '%s' may not drop require_2fa from '%s' (%s): a new version must keep it (operator scope required)", req.Agent, name, req.Namespace)
-		}
-		if err != nil {
-			return err
-		}
-		if downgraded {
-			if err := v.logAudit(ctx, "REQUIRE_2FA_DOWNGRADED", store.Name(name),
-				fmt.Sprintf("Agent: %s, Namespace: %s, Reason: operator dropped require_2fa", req.Agent, req.Namespace)); err != nil {
+	for attempt := 0; ; attempt++ {
+		staleWrite = false
+		err = v.withR(func() error {
+			ct, err := crypto.Encrypt(req.Value, v.dek, v.aad(req.Namespace, name))
+			if err != nil {
 				return err
 			}
+			_, downgraded, err := v.store.SetSecretChecked(ctx, store.SetSecretParams{
+				Namespace:                req.Namespace,
+				Name:                     name,
+				Ciphertext:               ct,
+				DEKVersion:               1,
+				PolicyHash:               v.policyHash,
+				Note:                     req.Note,
+				Require2FA:               req.Require2FA,
+				AllowRequire2FADowngrade: req.AllowRequire2FADowngrade,
+				ExpectKeyEpoch:           v.keyEpoch,
+			})
+			if errors.Is(err, store.ErrKeyEpochChanged) {
+				staleWrite = true
+				return v.staleHandleErr(err)
+			}
+			if errors.Is(err, store.ErrRequire2FADowngrade) {
+				if aerr := v.logAudit(ctx, "REQUIRE_2FA_DOWNGRADE_DENIED", store.Name(name),
+					fmt.Sprintf("Agent: %s, Namespace: %s, Reason: the secret requires 2FA; dropping it needs the operator scope", req.Agent, req.Namespace)); aerr != nil {
+					return aerr
+				}
+				return deniedErr("Agent '%s' may not drop require_2fa from '%s' (%s): a new version must keep it (operator scope required)", req.Agent, name, req.Namespace)
+			}
+			if err != nil {
+				return err
+			}
+			if downgraded {
+				if err := v.logAudit(ctx, "REQUIRE_2FA_DOWNGRADED", store.Name(name),
+					fmt.Sprintf("Agent: %s, Namespace: %s, Reason: operator dropped require_2fa", req.Agent, req.Namespace)); err != nil {
+					return err
+				}
+			}
+			count, nbytes, err := v.store.IncrementDEKUsage(ctx, int64(len(req.Value)))
+			if err != nil {
+				return err
+			}
+			needRotate = count >= v.dekMaxEncryptions || nbytes >= v.dekMaxBytes
+			return nil
+		})
+		if staleWrite && attempt == 0 {
+			v.stale.Store(true) // reload the keys, encrypt again under the new DEK
+			continue
 		}
-		count, nbytes, err := v.store.IncrementDEKUsage(ctx, int64(len(req.Value)))
-		if err != nil {
-			return err
-		}
-		needRotate = count >= v.dekMaxEncryptions || nbytes >= v.dekMaxBytes
-		return nil
-	})
-	if staleWrite {
-		v.markStale(err)
+		return needRotate, err
 	}
-	return needRotate, err
 }
 
 // Lease unseals a secret and passes the plaintext to fn (python
@@ -321,66 +325,79 @@ func (v *Vault) unseal(ctx context.Context, req LeaseRequest) ([]byte, error) {
 	}
 
 	var pt []byte
-	err := v.withR(func() error {
-		// The approval ran unlocked: re-check what may have changed
-		// meanwhile (a write flagging 2FA, an import adding a honeytoken).
-		// One lookup for every name, decoy or not (the decoy's answer must
-		// cost what a plain name's costs); only a decoy found NOW, which the
-		// first check did not see, is recorded here.
-		hit, err := v.store.IsHoneytoken(ctx, ns, name)
-		if err != nil {
-			return err
-		}
-		if hit && !decoy {
-			if err := v.recordTrip(ctx, ns, name, agent, req.Purpose, 0, 0); err != nil {
+	var err error
+	for attempt := 0; ; attempt++ {
+		err = v.withR(func() error {
+			// The approval ran unlocked: re-check what may have changed
+			// meanwhile (a write flagging 2FA, an import adding a honeytoken).
+			// One lookup for every name, decoy or not (the decoy's answer must
+			// cost what a plain name's costs); only a decoy found NOW, which the
+			// first check did not see, is recorded here.
+			hit, err := v.store.IsHoneytoken(ctx, ns, name)
+			if err != nil {
 				return err
 			}
-			if !decoysHidden(ctx) {
-				return honeytokenErr(ns, name)
-			}
-			decoy = true
-		}
-		if decoy {
-			// Nothing is read: a row that shares a decoy's name (an import can
-			// produce one) is never handed out, and the HONEYTOKEN_TRIGGERED
-			// row stands in for the one write a missing name's lookup makes.
-			return notFoundErr(ns, name, store.ErrNotFound)
-		}
-		ct, dekVersion, err := v.fetch(ctx, ns, name, req.Version)
-		if err != nil {
-			return err
-		}
-		// Checked AFTER the fetch: a write that flagged 2FA and landed
-		// before it is seen here (fail closed), one after it did not
-		// produce the row we hold.
-		if !require2FA {
-			now, rerr := v.require2FA(ctx, ns, name, req.Version)
-			if rerr != nil {
-				return rerr
-			}
-			if now {
-				reason := "second factor required (flag changed during approval)"
-				if err := v.logAudit(ctx, "APPROVAL_DENIED", store.Name(name),
-					fmt.Sprintf("Agent: %s, Namespace: %s, Reason: %s", agent, ns, reason)); err != nil {
+			if hit && !decoy {
+				if err := v.recordTrip(ctx, ns, name, agent, req.Purpose, 0, 0); err != nil {
 					return err
 				}
-				return deniedErr("Agent '%s' approval denied for '%s' (%s/%s): %s", agent, name, ns, req.Purpose, reason)
+				if !decoysHidden(ctx) {
+					return honeytokenErr(ns, name)
+				}
+				decoy = true
 			}
+			if decoy {
+				// Nothing is read: a row that shares a decoy's name (an import can
+				// produce one) is never handed out, and the HONEYTOKEN_TRIGGERED
+				// row stands in for the one write a missing name's lookup makes.
+				return notFoundErr(ns, name, store.ErrNotFound)
+			}
+			ct, dekVersion, err := v.fetch(ctx, ns, name, req.Version)
+			if err != nil {
+				return err
+			}
+			// Checked AFTER the fetch: a write that flagged 2FA and landed
+			// before it is seen here (fail closed), one after it did not
+			// produce the row we hold.
+			if !require2FA {
+				now, rerr := v.require2FA(ctx, ns, name, req.Version)
+				if rerr != nil {
+					return rerr
+				}
+				if now {
+					reason := "second factor required (flag changed during approval)"
+					if err := v.logAudit(ctx, "APPROVAL_DENIED", store.Name(name),
+						fmt.Sprintf("Agent: %s, Namespace: %s, Reason: %s", agent, ns, reason)); err != nil {
+						return err
+					}
+					return deniedErr("Agent '%s' approval denied for '%s' (%s/%s): %s", agent, name, ns, req.Purpose, reason)
+				}
+			}
+			if dekVersion != 1 {
+				return unsupportedDEKErr(dekVersion)
+			}
+			if pt, err = crypto.Decrypt(ct, v.dek, v.aad(ns, name)); err != nil {
+				if v.epochMoved(ctx) { // not tampering: another process re-keyed the vault
+					v.stale.Store(true)
+					return errStaleRead
+				}
+				return err
+			}
+			if err := v.logAudit(ctx, "LEASE_GRANTED", store.Name(name), "Agent: "+agent); err != nil {
+				keychain.Wipe(pt)
+				pt = nil
+				return err
+			}
+			return nil
+		})
+		if errors.Is(err, errStaleRead) {
+			if attempt == 0 {
+				continue // the keys are reloaded by the next withR
+			}
+			err = v.staleHandleErr(err)
 		}
-		if dekVersion != 1 {
-			return unsupportedDEKErr(dekVersion)
-		}
-		if pt, err = crypto.Decrypt(ct, v.dek, v.aad(ns, name)); err != nil {
-			return err
-		}
-		if err := v.logAudit(ctx, "LEASE_GRANTED", store.Name(name), "Agent: "+agent); err != nil {
-			keychain.Wipe(pt)
-			pt = nil
-			return err
-		}
-		return nil
-	})
-	return pt, err
+		return pt, err
+	}
 }
 
 // fetch reads the newest ACTIVE version (version 0) or a given version.

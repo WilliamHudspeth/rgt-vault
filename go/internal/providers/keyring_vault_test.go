@@ -472,7 +472,7 @@ func TestKeyringCrashHelper(t *testing.T) {
 		op, acctSuffix, phase = "set", ":prev", "after"
 	case "rotate-before-active", "rotate-shared-before-active":
 		op, acctSuffix, phase = "set", "@active", "before"
-	case "rotate-after-active", "rotate-shared-after-active":
+	case "rotate-after-active", "rotate-shared-after-active", "rotate-onephase-after-active":
 		op, acctSuffix, phase = "set", "@active", "after"
 	case "rotate-confirm-before-del":
 		op, acctSuffix, phase = "del", ":prev", "before"
@@ -495,7 +495,11 @@ func TestKeyringCrashHelper(t *testing.T) {
 	d := filepath.Join(root, "v")
 	switch {
 	case strings.HasPrefix(sc, "rotate"):
-		v, err := openWith(d, p)
+		var prov vault.MasterProvider = p
+		if sc == "rotate-onephase-after-active" {
+			prov = oneStep{p} // a rotator that cannot split its switch: wrap AFTER it
+		}
+		v, err := openWith(d, prov)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "open:", err)
 			os.Exit(3)
@@ -516,6 +520,14 @@ func TestKeyringCrashHelper(t *testing.T) {
 	}
 	os.Exit(4) // must not get here
 }
+
+// oneStep hides the two-phase methods of the keyring provider (the shadowing
+// methods have other signatures), so the vault rotates it the old way: switch
+// the secret, then wrap the keychain.
+type oneStep struct{ *providers.KeyringProvider }
+
+func (oneStep) NewMasterSecret()    {}
+func (oneStep) CommitMasterSecret() {}
 
 func runKRCrash(t *testing.T, root, scenario string) {
 	t.Helper()
@@ -547,6 +559,10 @@ func TestKeyringCrashSafety(t *testing.T) {
 		{"rotate-confirm-before-del", false, false},
 		{"rotate-shared-before-active", true, false},
 		{"rotate-shared-after-active", true, false},
+		// A rotator that wraps after it switches (the one-call path every provider
+		// that is not two-phase takes): the window exists, and restore-previous
+		// is the way out.
+		{"rotate-onephase-after-active", false, true},
 		{"migrate-after-own", true, false},
 		{"bootstrap-after-own", false, false},
 	}

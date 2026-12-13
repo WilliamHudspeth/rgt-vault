@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -905,5 +906,41 @@ func TestTokenIDFromContext(t *testing.T) {
 	h.ServeHTTP(httptest.NewRecorder(), req)
 	if got != auth.TokenID(e.agentTok) {
 		t.Errorf("token id = %q", got)
+	}
+}
+
+// RGT-562 review: two `serve` processes on one vault. B runs `rotate --target
+// dek`; A's next requests must work (A reloads its keys), instead of a 500
+// "ciphertext is invalid or tampered with" on a read and a 503 on every
+// request after one write attempt.
+func TestStaleServeProcessAfterRotationElsewhere(t *testing.T) {
+	keyFile := filepath.Join(t.TempDir(), "master.bin")
+	prov := providerstest.File{Path: keyFile}
+	if _, err := prov.RotateMasterSecret(); err != nil { // writes a random master
+		t.Fatal(err)
+	}
+	e := newEnv(t, envOpts{provider: prov})
+	e.set("default", "k", "before-rotation", nil)
+
+	b, err := vault.Open(context.Background(), vault.Config{
+		DBPath: filepath.Join(e.dir, "vault", "vault.db"), Provider: prov, KDFParams: testKDF,
+		PolicyYAML: testPolicy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RotateDEK(context.Background()); err != nil { // another process: rotate --target dek
+		t.Fatal(err)
+	}
+	_ = b.Close()
+
+	// A read through the stale server answers with the value.
+	if m := e.mustOK("POST", "/v1/secrets/default/k/lease", map[string]any{"agent": "bot", "purpose": "ci"}); m["value"] != "before-rotation" {
+		t.Fatalf("read on the stale server: %v", m)
+	}
+	// So does a write, and what it stored reads back.
+	e.set("default", "k2", "after-rotation", nil)
+	if m := e.mustOK("POST", "/v1/secrets/default/k2/lease", map[string]any{"agent": "bot", "purpose": "ci"}); m["value"] != "after-rotation" {
+		t.Fatalf("write on the stale server: %v", m)
 	}
 }

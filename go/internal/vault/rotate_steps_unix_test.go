@@ -27,26 +27,47 @@ import (
 const envStepPhase = "RGT_STEP_PHASE"
 
 // stepKind returns k, with the provider built so that the process kills itself
-// at the step of the provider's own rotation that phase names ("" for none).
+// at the step of the provider's own rotation that phase names: "prevonly"
+// (inside the switch, before the old secret is gone) and "afterswitch" (right
+// after the provider holds the new secret); any other phase leaves k alone.
 func stepKind(dir string, k provKind, phase string) provKind {
-	if phase != "prevonly" {
+	if phase != "prevonly" && phase != "afterswitch" {
 		return k
 	}
 	switch k.name {
 	case "file":
 		return provKind{"file", func(t testing.TB, d string) MasterProvider {
 			p := k.mk(t, d)
-			p.(*providers.FileProvider).BeforeKeyReplace = selfKill // .prev written, key not replaced
+			fp := p.(*providers.FileProvider)
+			if phase == "prevonly" {
+				fp.BeforeKeyReplace = selfKill // .prev written, key not replaced
+			} else {
+				fp.AfterKeyReplace = selfKill // key replaced, nothing else done
+			}
 			return p
 		}}
+	case "dpapi":
+		return dpapiKind(func(p *dpapiLike) {
+			if phase == "prevonly" {
+				p.BeforeRename = selfKill
+			} else {
+				p.AfterRename = selfKill
+			}
+		})
 	default:
 		return provKind{"keyring", func(t testing.TB, d string) MasterProvider {
 			p := k.mk(t, d).(*providers.KeyringProvider)
 			be := dirKeyring(filepath.Join(dir, "fake-keyring"))
 			own := be.OwnSet
 			be.OwnSet = func(service, account, value string) error {
+				isPrev := strings.HasSuffix(account, ":prev")
+				if phase == "afterswitch" && !isPrev { // the active entry switched
+					err := own(service, account, value)
+					selfKill()
+					return err
+				}
 				err := own(service, account, value)
-				if strings.HasSuffix(account, ":prev") {
+				if phase == "prevonly" && isPrev {
 					selfKill() // :prev written, the active entry not yet switched
 				}
 				return err
@@ -137,7 +158,7 @@ func TestRotateKillAtEveryStep(t *testing.T) {
 	}
 	reps := rtRounds(1)
 	for r := 0; r < reps; r++ {
-		for _, k := range realProviders() {
+		for _, k := range append(realProviders(), dpapiKind(nil)) {
 			for _, st := range steps {
 				for _, holderOp := range []string{"master", "dek"} {
 					label := fmt.Sprintf("%s %s:%s>%s@%s holder=%s", k.name, st.pre, st.preOp, st.op, st.phase, holderOp)

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -142,20 +143,25 @@ type Vault struct {
 	keyEpoch int64
 	closed   bool
 	broken   error
+	// stale is set (from any goroutine) when this handle learned that another
+	// process rotated keys since it loaded its own: the next call reloads the
+	// keys under mu (reloadKeys) before it does anything else.
+	stale atomic.Bool
 
 	// Auto-rotation thresholds (DEKMax*); tests lower them.
 	dekMaxEncryptions int64
 	dekMaxBytes       int64
 
 	// Test seams for the rotation atomicity tests. nil in production.
-	testRewriteRow      func(n int) error // called before each row is rewritten
-	testBeforeSwap      func() error      // called after commit, before the rename
-	testAfterCommit     func()
-	testMasterPreCommit func() error // RotateMaster: after the provider switched, before the commit
-	testAfterNewWritten func() error // RotateMaster: keychain.json.new written, provider not yet switched
-	testAfterRename     func()       // after installPending renamed .new over keychain.json
-	testAfterDiscard    func()       // after a rotation removed a leftover .new
-	testBeforeDEKTx     func()       // RotateDEK: before its transaction begins
+	testRewriteRow         func(n int) error // called before each row is rewritten
+	testBeforeSwap         func() error      // called after commit, before the rename
+	testAfterCommit        func()
+	testMasterPreCommit    func() error // RotateMaster: after the provider switched, before the commit
+	testAfterNewWritten    func() error // RotateMaster: keychain.json.new written, provider not yet switched
+	testAfterRename        func()       // after installPending renamed .new over keychain.json
+	testAfterDiscard       func()       // after a rotation removed a leftover .new
+	testBeforeDEKTx        func()       // RotateDEK: before its transaction begins
+	testBeforeOwnNewRemove func()       // RotateMaster's abort: just before it removes its own .new
 }
 
 // testRecoverBeforeInstall runs in recoverRotation just before the rename of
@@ -492,14 +498,20 @@ func (v *Vault) dekDecryptsRows(ctx context.Context, dek []byte) (bool, error) {
 // casEpoch moves key_epoch from old to new in one durable transaction; an
 // epoch already at new (another process recovered first) is accepted.
 func (v *Vault) casEpoch(ctx context.Context, old, new int64) error {
+	// A rotation in flight in another process holds the database write lock
+	// from its provider switch to its commit (well under a second): wait a
+	// bounded time, then say so, instead of the 5 s of the busy timeout and a
+	// bare "database is locked".
+	ctx, cancel := context.WithTimeout(ctx, recoverLockWait)
+	defer cancel()
 	tx, err := v.aux.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("vault: recover epoch: %w", err)
+		return busyErr(fmt.Errorf("vault: recover epoch: %w", err))
 	}
 	defer func() { _ = tx.Rollback() }()
 	cur, err := readEpoch(ctx, tx)
 	if err != nil {
-		return err
+		return busyErr(err)
 	}
 	switch cur {
 	case new:
@@ -507,12 +519,32 @@ func (v *Vault) casEpoch(ctx context.Context, old, new int64) error {
 	case old:
 		if _, err := tx.ExecContext(ctx, "UPDATE metadata SET value = ? WHERE key = 'key_epoch'",
 			strconv.FormatInt(new, 10)); err != nil {
-			return fmt.Errorf("vault: recover epoch: %w", err)
+			return busyErr(fmt.Errorf("vault: recover epoch: %w", err))
 		}
-		return tx.Commit()
+		return busyErr(tx.Commit())
 	default:
 		return fmt.Errorf("vault: key_epoch is %d during recovery (expected %d)", cur, old)
 	}
+}
+
+// recoverLockWait bounds how long Open's recovery waits for the database write
+// lock of a rotation that is still running in another process.
+var recoverLockWait = 2 * time.Second
+
+// busyErr turns a "database is locked" failure into ErrRotationInProgress: the
+// lock a recovery waits on is held by a rotation (it is the only long writer
+// of the key epoch), so say that and that a retry is the answer.
+func busyErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked") ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return newErr([]error{ErrRotationInProgress, ErrInconsistent}, err,
+			"vault: another process is rotating keys right now; retry in a moment (%v)", err)
+	}
+	return err
 }
 
 // Close wipes the key material and closes the database.
@@ -543,14 +575,89 @@ func (v *Vault) usable() error {
 	return nil
 }
 
-// rlock takes the shared lock and checks the vault is usable.
+// rlock takes the shared lock and checks the vault is usable. A handle marked
+// stale first reloads its keys (RGT-562).
 func (v *Vault) rlock() error {
 	v.mu.RLock()
+	if v.stale.Load() {
+		v.mu.RUnlock()
+		if err := v.reloadKeys(context.Background()); err != nil {
+			return err
+		}
+		v.mu.RLock()
+	}
 	if err := v.usable(); err != nil {
 		v.mu.RUnlock()
 		return err
 	}
 	return nil
+}
+
+// reloadKeys re-reads the key epoch and keychain.json after another process
+// rotated keys, by the same path Open takes (including the completion of a
+// rotation that was committed but not yet installed), and swaps the new DEK in.
+// If the keys cannot be reloaded the handle stays stale (the next call tries
+// again) and the call fails with ErrStaleHandle.
+func (v *Vault) reloadKeys(ctx context.Context) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.stale.Load() {
+		return nil // another goroutine reloaded first
+	}
+	if v.closed {
+		return ErrClosed
+	}
+	if v.broken != nil {
+		return v.usable()
+	}
+	fail := func(err error) error {
+		return newErr([]error{ErrStaleHandle, ErrInconsistent}, err,
+			"vault: this handle is stale (another process rotated keys) and its keys could not be reloaded: %v. Retry, or re-open the vault", err)
+	}
+	dbEpoch, err := readEpoch(ctx, v.aux)
+	if err != nil {
+		return fail(err)
+	}
+	oldEpoch := v.keyEpoch
+	v.keyEpoch = dbEpoch
+	master, err := v.provider.GetMasterSecret()
+	if err != nil {
+		v.keyEpoch = oldEpoch
+		return fail(err)
+	}
+	defer keychain.Wipe(master)
+	km := keychain.New(v.keychainPath)
+	dek, err := km.Load(master, v.vaultID, dbEpoch)
+	if err != nil && (errors.Is(err, keychain.ErrRollback) || errors.Is(err, keychain.ErrUnwrapFailed) ||
+		errors.Is(err, fs.ErrNotExist)) {
+		km, dek, err = v.recoverRotation(ctx, master, err)
+	}
+	if err != nil {
+		v.keyEpoch = oldEpoch
+		return fail(err)
+	}
+	if r, ok := v.provider.(MasterRecovery); ok {
+		if err := r.ConfirmMasterSecret(v.vaultID, master); err != nil {
+			_ = km.Close()
+			keychain.Wipe(dek)
+			v.keyEpoch = oldEpoch
+			return fail(err)
+		}
+	}
+	keychain.Wipe(v.dek)
+	if v.km != nil {
+		_ = v.km.Close()
+	}
+	v.km, v.dek = km, dek
+	v.stale.Store(false)
+	return nil
+}
+
+// epochMoved reports whether the database's key epoch is no longer the one
+// this handle loaded its keys at; the caller holds v.mu.
+func (v *Vault) epochMoved(ctx context.Context) bool {
+	got, err := readEpoch(ctx, v.aux)
+	return err == nil && got != v.keyEpoch
 }
 
 // withR runs fn holding the shared lock on a usable vault.

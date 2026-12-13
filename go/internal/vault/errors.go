@@ -61,12 +61,21 @@ var (
 	// rollback attack. It also matches ErrInconsistent (HTTP 503).
 	ErrStaleHandle = errors.New("vault: this handle is stale, re-open the vault")
 
+	// ErrRotationInProgress means a recovery could not take the database write
+	// lock because another process is rotating keys right now. Nothing was
+	// changed; retry in a moment. It also matches ErrInconsistent (HTTP 503).
+	ErrRotationInProgress = errors.New("vault: another process is rotating keys, retry")
+
 	// ErrRotationPending means a rotation was refused because
 	// keychain.json.new holds a rotation that was committed (or switched the
 	// master) but not yet installed. Nothing was changed; re-open the vault,
 	// which completes it. It also matches ErrInconsistent (HTTP 503).
 	ErrRotationPending = errors.New("vault: another rotation is pending, re-open the vault to complete it")
 )
+
+// errStaleRead: a decryption failed because another process re-keyed the
+// vault (the database's key epoch moved), not because the ciphertext is bad.
+var errStaleRead = errors.New("vault: stale read")
 
 // Error is the concrete error type of this package. Its message is Python's;
 // kinds are the sentinels it matches; cause (optional) is the wrapped error.

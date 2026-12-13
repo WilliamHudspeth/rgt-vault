@@ -20,6 +20,7 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/keychain"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
 
 const (
@@ -177,8 +178,8 @@ func TestKeyringRaceRestoreDuringRotationFailsFast(t *testing.T) {
 	// waits for the rotator's database lock (5 s) and fails, or it finds the
 	// keyring lock held. Either way nothing is changed.
 	err := e.restorePrevious(d)
-	if !errors.Is(err, providers.ErrKeyringBusy) && (err == nil || !strings.Contains(err.Error(), "database is locked")) {
-		t.Fatalf("restore-previous during a rotation: %v (want ErrKeyringBusy or a busy database)", err)
+	if !errors.Is(err, providers.ErrKeyringBusy) && !errors.Is(err, vault.ErrRotationInProgress) {
+		t.Fatalf("restore-previous during a rotation: %v (want ErrKeyringBusy or ErrRotationInProgress)", err)
 	}
 	after := e.fake.Entries()
 	for _, k := range []string{e.ownKey(id), e.prevKey(id)} {
@@ -211,8 +212,8 @@ func TestKeyringRaceRestoreRechecksUnderLock(t *testing.T) {
 	// The first open fails (the entry already holds the new secret and the
 	// rotator still holds the database write lock); then the lock is awaited.
 	p := e.provider()
-	if _, err := openWith(d, p); err == nil {
-		t.Fatal("an open during the rotator's pause succeeded")
+	if _, err := openWith(d, p); !errors.Is(err, vault.ErrRotationInProgress) {
+		t.Fatalf("an open during the rotator's pause: %v (want ErrRotationInProgress, \"another process is rotating keys\")", err)
 	}
 	done := make(chan int, 1)
 	go func() { done <- r.resume(t) }()

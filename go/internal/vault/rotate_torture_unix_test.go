@@ -50,6 +50,9 @@ const (
 )
 
 func rtKind(name string) provKind {
+	if name == "dpapi" {
+		return dpapiKind(nil)
+	}
 	for _, k := range realProviders() {
 		if k.name == name {
 			return k

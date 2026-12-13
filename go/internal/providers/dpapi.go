@@ -87,17 +87,32 @@ func (p *DPAPIProvider) GetMasterSecret() ([]byte, error) {
 }
 
 // RotateMasterSecret seals a fresh 32-byte secret over the existing blob file
-// (write to a temp file in the same directory, then rename).
+// (write to a temp file in the same directory, then rename): NewMasterSecret,
+// then CommitMasterSecret.
 func (p *DPAPIProvider) RotateMasterSecret() ([]byte, error) {
-	secret, err := newMasterSecret()
+	secret, err := p.NewMasterSecret()
 	if err != nil {
 		return nil, err
 	}
-	if err := SealDPAPI(secret, p.BlobPath, p.Entropy); err != nil {
+	if err := p.CommitMasterSecret(secret); err != nil {
 		Wipe(secret)
 		return nil, err
 	}
 	return secret, nil
+}
+
+// NewMasterSecret returns a fresh random secret without sealing it
+// (vault.TwoPhaseRotator).
+func (p *DPAPIProvider) NewMasterSecret() ([]byte, error) { return newMasterSecret() }
+
+// CommitMasterSecret seals secret over the existing blob file (the atomic
+// replacement of SealDPAPI). The DPAPI provider keeps no previous secret, so
+// the vault calls this only after the keychain wrapped under secret is on disk
+// as keychain.json.new: a kill after the blob is replaced then leaves a vault
+// that Open completes, not one whose master no longer exists (RGT-562). On an
+// error the blob is unchanged.
+func (p *DPAPIProvider) CommitMasterSecret(secret []byte) error {
+	return SealDPAPI(secret, p.BlobPath, p.Entropy)
 }
 
 // SealDPAPI protects masterSecret with CryptProtectData (flags=4, description

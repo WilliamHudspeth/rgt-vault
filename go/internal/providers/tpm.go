@@ -227,27 +227,43 @@ func zeroAndRemove(path string) {
 }
 
 // RotateMasterSecret seals a fresh 32-byte secret with the same PCR policy
-// into a scratch directory and installs the new blobs over the existing ones.
-// Unlike Python, the previous blobs are backed up until every file is
-// installed, and restored if any step fails, so a failure part-way
-// (for example a public blob on another filesystem) cannot leave a private
-// blob that no longer matches its public blob.
+// into a scratch directory and installs the new blobs over the existing ones:
+// NewMasterSecret, then CommitMasterSecret.
 func (p *TPMProvider) RotateMasterSecret() ([]byte, error) {
-	secret, err := newMasterSecret()
+	secret, err := p.NewMasterSecret()
 	if err != nil {
 		return nil, err
 	}
+	if err := p.CommitMasterSecret(secret); err != nil {
+		Wipe(secret)
+		return nil, err
+	}
+	return secret, nil
+}
+
+// NewMasterSecret returns a fresh random secret without sealing it
+// (vault.TwoPhaseRotator).
+func (p *TPMProvider) NewMasterSecret() ([]byte, error) { return newMasterSecret() }
+
+// CommitMasterSecret seals secret with the same PCR policy into a scratch
+// directory and installs the new blobs over the existing ones. Unlike Python,
+// the previous blobs are backed up until every file is installed, and restored
+// if any step fails, so a failure part-way (for example a public blob on
+// another filesystem) cannot leave a private blob that no longer matches its
+// public blob. The TPM provider keeps no previous secret, so the vault calls
+// this only after the keychain wrapped under secret is on disk as
+// keychain.json.new (RGT-562): a kill after the blobs are installed then leaves
+// a vault that Open completes.
+func (p *TPMProvider) CommitMasterSecret(secret []byte) error {
 	tmpDir, err := os.MkdirTemp(filepath.Dir(p.PrivatePath), ".rgt-rotate-")
 	if err != nil {
-		Wipe(secret)
-		return nil, fmt.Errorf("%w: cannot create rotation scratch dir: %w", ErrTPM, err)
+		return fmt.Errorf("%w: cannot create rotation scratch dir: %w", ErrTPM, err)
 	}
 	defer os.RemoveAll(tmpDir)
 
 	newPriv, newPub, err := sealTPM(context.Background(), p.run, secret, tmpDir, p.PCRList, p.PCRBank)
 	if err != nil {
-		Wipe(secret)
-		return nil, err
+		return err
 	}
 	installs := []installFile{
 		{newPriv, p.PrivatePath, false},
@@ -255,10 +271,9 @@ func (p *TPMProvider) RotateMasterSecret() ([]byte, error) {
 		{pcrsPath(newPriv), pcrsPath(p.PrivatePath), true},
 	}
 	if err := installAll(installs); err != nil {
-		Wipe(secret)
-		return nil, fmt.Errorf("%w: install rotated blobs: %w", ErrTPM, err)
+		return fmt.Errorf("%w: install rotated blobs: %w", ErrTPM, err)
 	}
-	return secret, nil
+	return nil
 }
 
 type installFile struct {

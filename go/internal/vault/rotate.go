@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	// The pure-Go SQLite driver the store already uses (registered as
 	// "sqlite"); imported here for the vault's own rotation connection.
@@ -68,9 +69,19 @@ func syncDir(dir string) {
 func (v *Vault) installPending(master []byte, epoch int64) (*keychain.Manager, []byte, error) {
 	newPath := v.keychainPath + ".new"
 	ctx := context.Background()
-	tx, err := v.aux.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("install new keychain: take the database write lock: %w", err)
+	// Each attempt waits at most the 5 s busy timeout; a rotation that already
+	// committed keeps trying for installLockBudget before it gives up (and
+	// Open completes it later): the lock is held by another rotation's
+	// transaction, which ends.
+	var tx *sql.Tx
+	var err error
+	for deadline := time.Now().Add(installLockBudget); ; {
+		if tx, err = v.aux.BeginTx(ctx, nil); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return nil, nil, busyErr(fmt.Errorf("install new keychain: take the database write lock: %w", err))
+		}
 	}
 	defer func() { _ = tx.Rollback() }()
 	cur, err := readEpoch(ctx, tx)
@@ -80,7 +91,7 @@ func (v *Vault) installPending(master []byte, epoch int64) (*keychain.Manager, [
 	if cur != epoch {
 		return nil, nil, fmt.Errorf("install new keychain: the database is at key epoch %d, not %d: another rotation committed; re-open the vault", cur, epoch)
 	}
-	if pe, ok := pendingEpoch(newPath); ok && pe == epoch {
+	if pe, ok := pendingEpoch(newPath); ok && pe == epoch && v.pendingUnwraps(newPath, master, epoch) {
 		if err := os.Rename(newPath, v.keychainPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, nil, fmt.Errorf("install new keychain: %w", err)
 		}
@@ -96,6 +107,21 @@ func (v *Vault) installPending(master []byte, epoch int64) (*keychain.Manager, [
 		return nil, nil, fmt.Errorf("reload new keychain: %w", err)
 	}
 	return km, dek, nil
+}
+
+// installLockBudget is how long installPending keeps trying to take the
+// database write lock (a seam for tests).
+var installLockBudget = 30 * time.Second
+
+// pendingUnwraps reports whether the .new at path unwraps under master for this
+// vault at epoch: only such a file is renamed over keychain.json, so a .new that
+// carries the right epoch but belongs to another key or vault never replaces it.
+func (v *Vault) pendingUnwraps(path string, master []byte, epoch int64) bool {
+	m := keychain.New(path)
+	defer func() { _ = m.Close() }()
+	dek, err := m.Load(master, v.vaultID, epoch)
+	keychain.Wipe(dek)
+	return err == nil
 }
 
 // pendingEpoch reads the key_epoch recorded in a keychain file without
@@ -183,9 +209,10 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 	// and a leftover of a rotation that did not commit is replaced only after
 	// keychain.json is proven to still hold the committed state.
 	newPath := v.keychainPath + ".new"
-	created := false   // this call created newPath
-	switched := false  // the provider now holds the new master
-	rewrapped := false // newPath holds the DEK wrapped under the new master
+	created := false     // this call created newPath
+	switched := false    // the provider now holds the new master
+	rewrapped := false   // newPath holds the DEK wrapped under the new master
+	commitTried := false // CommitMasterSecret was called: the provider may hold the new master
 	tp, twoPhase := rot.(TwoPhaseRotator)
 	// The provider is rotated inside the transaction, after the epoch
 	// checks, so a failure before that point changes nothing.
@@ -224,8 +251,14 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 					return err
 				}
 			}
+			commitTried = true
 			if err := tp.CommitMasterSecret(newMaster); err != nil {
-				return err // the provider is unchanged: the .new is ours to remove
+				// The provider is meant to be unchanged, but a backend that
+				// applied the write and then failed (or failed to undo it)
+				// may hold the new master: keep the .new, it is then the only
+				// wrap under it. A leftover is harmless (the next rotation
+				// discards it once keychain.json is proven).
+				return err
 			}
 			switched = true
 		} else {
@@ -240,21 +273,29 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 				return err
 			}
 			created, rewrapped = true, true
+			commitTried = true // nothing to remove once the provider was asked to switch
 			syncDir(filepath.Dir(newPath))
 		}
 		if v.testMasterPreCommit != nil {
 			return v.testMasterPreCommit()
 		}
 		return nil
-	}, nil)
+	}, func() {
+		// Runs with the database write lock still held: no other rotation can
+		// have staged a .new meanwhile. Removed later, after the lock is
+		// released, this would delete the .new of whoever took it (RGT-562).
+		if created && !commitTried {
+			if v.testBeforeOwnNewRemove != nil {
+				v.testBeforeOwnNewRemove()
+			}
+			_ = os.Remove(newPath)
+		}
+	})
 	if err != nil {
 		switch {
 		case !switched:
-			if created {
-				_ = os.Remove(newPath) // ours, and the provider was not touched
-			}
 			if errors.Is(err, ErrStaleHandle) {
-				v.broken = err
+				v.stale.Store(true) // the next call reloads the keys
 			}
 			return err
 		case rewrapped:
@@ -412,7 +453,7 @@ func (v *Vault) rotateDEK(ctx context.Context, onlyIfOver bool) error {
 			return v.failAfterCommit(err) // keep .new; Open decides from the epochs
 		}
 		if errors.Is(err, ErrStaleHandle) {
-			v.broken = err // its DEK may be retired: nothing it writes could be read back
+			v.stale.Store(true) // its DEK may be retired: the next call reloads the keys
 		}
 		return err
 	}
@@ -454,23 +495,12 @@ func (v *Vault) staleHandleError(dbEpoch int64) error {
 			"opened at epoch %d). Nothing was changed: re-open the vault", dbEpoch, v.keyEpoch)
 }
 
-// staleHandleErr is the error of a write refused because the database moved
-// to another key epoch after this handle loaded its DEK.
+// staleHandleErr is the error of a call that met keys another process retired:
+// the handle reloads its keys on the next call.
 func (v *Vault) staleHandleErr(cause error) error {
 	return newErr([]error{ErrStaleHandle, ErrInconsistent}, cause,
-		"vault: this handle is stale: another process rotated keys since it was opened, so the secret was not "+
-			"stored (it would have been encrypted under a retired key). Re-open the vault")
-}
-
-// markStale stops this handle for good: its DEK may be retired, so nothing it
-// writes could be read back (RGT-562). Re-opening picks up the new keys. The
-// caller does not hold v.mu.
-func (v *Vault) markStale(err error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.broken == nil {
-		v.broken = err
-	}
+		"vault: this handle's keys are stale: another process rotated them since it loaded them. Nothing was "+
+			"written; retry (the keys are reloaded on the next call)")
 }
 
 // explainStagingFailure turns the failure to load keychain.json under the
@@ -599,7 +629,11 @@ func (v *Vault) inRotationTx(ctx context.Context, fn func(tx *sql.Tx, newEpoch i
 			return newEpoch, nil
 		case err == nil && got == epoch:
 			if onAbort != nil {
-				onAbort()
+				// The transaction is over, so its write lock is gone: take it
+				// again and only act if nobody committed meanwhile, so the
+				// cleanup cannot remove the .new of a rotation that took the
+				// lock in between.
+				v.underWriteLockAt(bg, epoch, onAbort)
 			}
 			return 0, fmt.Errorf("vault: rotation: commit: %w", cerr)
 		default:
@@ -607,6 +641,21 @@ func (v *Vault) inRotationTx(ctx context.Context, fn func(tx *sql.Tx, newEpoch i
 		}
 	}
 	return newEpoch, nil
+}
+
+// underWriteLockAt runs fn with the database write lock held, only if the
+// database is still at epoch. If the lock cannot be taken or the epoch moved,
+// fn is skipped (what fn would clean up is harmless left behind).
+func (v *Vault) underWriteLockAt(ctx context.Context, epoch int64, fn func()) {
+	tx, err := v.aux.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	if got, err := readEpoch(ctx, tx); err != nil || got != epoch {
+		return
+	}
+	fn()
 }
 
 // commitUnknownError: the rotation commit failed and its outcome could not

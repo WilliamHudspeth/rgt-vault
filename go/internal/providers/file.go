@@ -93,6 +93,9 @@ type FileProvider struct {
 	// is written and before the key file is replaced. A test seam (kill -9
 	// at that point); nil in production.
 	BeforeKeyReplace func()
+	// AfterKeyReplace, when set, runs in CommitMasterSecret right after the
+	// key file was replaced. A test seam; nil in production.
+	AfterKeyReplace func()
 }
 
 // PrevPath is where the key from before an unconfirmed rotation is kept.
@@ -471,6 +474,9 @@ func (p *FileProvider) CommitMasterSecret(raw []byte) (err error) {
 	}
 	if err = replaceSecret(p.path, text); err != nil {
 		return fmt.Errorf("write master key file: %w", err)
+	}
+	if p.AfterKeyReplace != nil {
+		p.AfterKeyReplace()
 	}
 	return nil
 }

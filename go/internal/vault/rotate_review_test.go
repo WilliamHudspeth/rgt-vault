@@ -4,6 +4,7 @@ package vault
 // writers. Every case here failed before the fix that goes with it.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 )
 
 func dirNames(dir string) []string {
@@ -193,6 +196,21 @@ func TestInstallPendingChecksEpochs(t *testing.T) {
 	if _, err := os.Stat(newPath); err != nil {
 		t.Fatal("installPending removed a .new it did not install")
 	}
+	// A .new at the right epoch that does not unwrap under this master (another
+	// key or vault) is not renamed either.
+	if err := os.Remove(newPath); err != nil {
+		t.Fatal(err)
+	}
+	other := bytes.Repeat([]byte{9}, 32)
+	if err := junk.RewrapNew(newPath, other, v.vaultID, v.keyEpoch, testParams); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := v.installPending(master, v.keyEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(v.keychainPath); string(after) != string(before) {
+		t.Fatal("installPending renamed a .new that does not unwrap under the master")
+	}
 	// The database at another epoch: refused.
 	if _, _, err := v.installPending(master, v.keyEpoch+1); err == nil || !strings.Contains(err.Error(), "another rotation committed") {
 		t.Fatalf("installPending at a wrong epoch: %v", err)
@@ -261,11 +279,12 @@ func TestRotateDEKRefusedInTheSwitchWindow(t *testing.T) {
 	}
 }
 
-// MED-3: a handle that is stale after a rotation elsewhere must not write
-// under its retired DEK (the row would be unreadable and would abort every
-// later RotateDEK). The write is refused inside the write transaction and the
-// handle stops.
-func TestStaleHandleCannotWriteUnderRetiredDEK(t *testing.T) {
+// MED-3: a handle that is stale after a rotation elsewhere (two `serve`
+// processes on one vault, `rotate --target dek` on the other) reloads its keys
+// by itself: reads work again (not "ciphertext is invalid or tampered with"),
+// and a write is encrypted under the NEW DEK, never stored under the retired
+// one.
+func TestStaleHandleReloadsItsKeys(t *testing.T) {
 	for _, first := range []string{"dek", "master"} {
 		for _, refuseFirst := range []bool{false, true} {
 			name := first
@@ -286,48 +305,73 @@ func TestStaleHandleCannotWriteUnderRetiredDEK(t *testing.T) {
 					t.Fatal(err)
 				}
 				_ = b.Close()
+				epoch := a.KeyEpoch()
 				if refuseFirst {
 					if err := a.RotateMaster(context.Background()); !errors.Is(err, ErrStaleHandle) {
 						t.Fatalf("refused rotation: %v", err)
 					}
 				}
-				err := a.SetSecret(context.Background(), SetSecretRequest{Name: "s2", Namespace: "ns", Agent: SystemAgent, Value: []byte("value-2")})
-				if !errors.Is(err, ErrStaleHandle) || !errors.Is(err, ErrInconsistent) {
-					t.Fatalf("a stale handle stored a secret: %v", err)
+				if err := a.SetSecret(context.Background(), SetSecretRequest{Name: "s2", Namespace: "ns", Agent: SystemAgent, Value: []byte("value-2")}); err != nil {
+					t.Fatalf("a stale handle must reload and store the secret: %v", err)
 				}
-				// The handle is stopped: nothing else works on it either.
-				if _, err := get(t, a, "ns", "s1", 0); !errors.Is(err, ErrInconsistent) {
-					t.Fatalf("a stale handle still serves: %v", err)
+				if a.KeyEpoch() == epoch {
+					t.Fatal("the handle did not reload its key epoch")
+				}
+				for n, want := range map[string]string{"s1": "value-1", "s2": "value-2"} {
+					if got, err := get(t, a, "ns", n, 0); err != nil || got != want {
+						t.Fatalf("%s on the reloaded handle: %q %v", n, got, err)
+					}
 				}
 				_ = a.Close()
 				v := mustOpenReal(t, dir, k)
 				defer func() { _ = v.Close() }()
-				if got, err := get(t, v, "ns", "s1", 0); err != nil || got != "value-1" {
-					t.Fatalf("s1: %q %v", got, err)
+				for n, want := range map[string]string{"s1": "value-1", "s2": "value-2"} {
+					if got, err := get(t, v, "ns", n, 0); err != nil || got != want {
+						t.Fatalf("after re-open %s: %q %v", n, got, err)
+					}
 				}
-				if _, err := get(t, v, "ns", "s2", 0); !errors.Is(err, ErrNotFound) {
-					t.Fatalf("the refused secret exists: %v", err)
-				}
-				set(t, v, "ns", "s2", "value-2")
 				if err := v.RotateDEK(context.Background()); err != nil {
 					t.Fatalf("later RotateDEK: %v", err)
-				}
-				if got, err := get(t, v, "ns", "s2", 0); err != nil || got != "value-2" {
-					t.Fatalf("s2: %q %v", got, err)
 				}
 			})
 		}
 	}
 }
 
-// A stale refusal of a rotation stops the handle too (its DEK may be retired).
-func TestStaleRotationRefusalStopsTheHandle(t *testing.T) {
+// A read on a handle whose DEK was retired reloads and answers; it is not
+// reported as a tampered ciphertext.
+func TestStaleHandleReadReloads(t *testing.T) {
+	k := realProviders()[0]
+	dir := t.TempDir()
+	a := mustOpenReal(t, dir, k)
+	defer func() { _ = a.Close() }()
+	set(t, a, "ns", "s1", "value-1")
+	b := mustOpenReal(t, dir, k)
+	if err := b.RotateDEK(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Close()
+	if got, err := get(t, a, "ns", "s1", 0); err != nil || got != "value-1" {
+		t.Fatalf("read on a stale handle: %q %v", got, err)
+	}
+	// A real tamper (the epoch did not move) is still a decryption failure.
+	if _, err := a.aux.Exec("UPDATE secrets SET ciphertext = zeroblob(40) WHERE name = 's1'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := get(t, a, "ns", "s1", 0); err == nil || errors.Is(err, ErrStaleHandle) {
+		t.Fatalf("a tampered ciphertext must stay a decryption failure: %v", err)
+	}
+}
+
+// A refused stale rotation marks the handle; its next call reloads the keys.
+func TestStaleRotationRefusalThenReload(t *testing.T) {
 	for _, op := range []rotateOp{opMaster, opDEK} {
 		t.Run(op.name, func(t *testing.T) {
 			k := realProviders()[0]
 			dir := t.TempDir()
 			a := mustOpenReal(t, dir, k)
 			defer func() { _ = a.Close() }()
+			set(t, a, "ns", "s1", "value-1")
 			b := mustOpenReal(t, dir, k)
 			if err := b.RotateDEK(context.Background()); err != nil {
 				t.Fatal(err)
@@ -336,8 +380,11 @@ func TestStaleRotationRefusalStopsTheHandle(t *testing.T) {
 			if err := op.run(a); !errors.Is(err, ErrStaleHandle) {
 				t.Fatal(err)
 			}
-			if _, err := get(t, a, "ns", "absent", 0); !errors.Is(err, ErrInconsistent) {
-				t.Fatalf("a refused stale handle still serves: %v", err)
+			if got, err := get(t, a, "ns", "s1", 0); err != nil || got != "value-1" {
+				t.Fatalf("the next call must reload: %q %v", got, err)
+			}
+			if err := op.run(a); err != nil { // and a rotation now goes through
+				t.Fatalf("rotation after the reload: %v", err)
 			}
 		})
 	}
@@ -390,5 +437,206 @@ func TestRotateDEKReadsTheMasterUnderTheLock(t *testing.T) {
 			_ = z.Close()
 			checkNoLoss(t, dir, k, map[string]string{"s1": "value-1"})
 		})
+	}
+}
+
+// A RotateMaster that fails between staging its .new and asking the provider
+// to switch removes the .new WHILE it still holds the database write lock.
+// Removed after the lock was released, the remove could delete the .new of a
+// RotateDEK that took the lock in between: the DB at the new epoch, every row
+// under the new DEK, no wrap of that DEK anywhere (RGT-562 review).
+func TestFailedStagingRemovesItsNewUnderTheLock(t *testing.T) {
+	for _, k := range realProviders() {
+		t.Run(k.name, func(t *testing.T) {
+			dir := t.TempDir()
+			v0 := mustOpenReal(t, dir, k)
+			set(t, v0, "ns", "s1", "value-1")
+			set(t, v0, "ns", "s2", "value-2")
+			_ = v0.Close()
+			a := mustOpenReal(t, dir, k)
+			b := mustOpenReal(t, dir, k)
+			a.testAfterNewWritten = func() error { return errors.New("injected failure before the switch") }
+			bStaged := make(chan struct{})
+			bDone := make(chan error, 1)
+			var once sync.Once
+			hooked := false
+			a.testBeforeOwnNewRemove = func() {
+				hooked = true
+				// A is descheduled here (a GC pause, SIGSTOP, load): B tries to
+				// run a DEK rotation. It must not get the lock until A's
+				// transaction is over, i.e. until A's .new is gone.
+				once.Do(func() {
+					b.testRewriteRow = func(n int) error {
+						if n == 0 {
+							close(bStaged)
+						}
+						return nil
+					}
+					go func() { bDone <- b.RotateDEK(context.Background()) }()
+					select {
+					case <-bStaged:
+						t.Error("B staged its .new while A still held the write lock")
+					case <-time.After(700 * time.Millisecond):
+					}
+				})
+			}
+			if err := a.RotateMaster(context.Background()); err == nil {
+				t.Fatal("RotateMaster must fail")
+			}
+			if !hooked {
+				t.Fatal("A never removed its own .new")
+			}
+			if bErr := <-bDone; bErr != nil {
+				t.Fatalf("B's RotateDEK: %v", bErr)
+			}
+			_ = a.Close()
+			_ = b.Close()
+			checkNoLoss(t, dir, k, map[string]string{"s1": "value-1", "s2": "value-2"})
+		})
+	}
+}
+
+// The provider refusing the switch (a .prev / :prev of an earlier, unconfirmed
+// rotation exists) leaves the staged .new in place (the provider may have
+// applied part of it): harmless, the next rotation discards it, and it is never
+// deleted behind another rotation's back.
+func TestRefusedSwitchLeavesAHarmlessNew(t *testing.T) {
+	for _, k := range realProviders() {
+		t.Run(k.name, func(t *testing.T) {
+			dir := t.TempDir()
+			a := mustOpenReal(t, dir, k)
+			set(t, a, "ns", "s1", "value-1")
+			switch k.name {
+			case "file":
+				key := filepath.Join(dir, "master.key")
+				kb, _ := os.ReadFile(key)
+				_ = os.WriteFile(key+".prev", kb, 0o600)
+				_ = os.WriteFile(key+".prev.vault-id", []byte(a.VaultID()+"\n"), 0o600)
+			case "keyring":
+				be := dirKeyring(filepath.Join(dir, "fake-keyring"))
+				if err := be.OwnSet("rgt_vault_test", "master_key:"+strings.ToLower(a.VaultID())+":prev", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := a.RotateMaster(context.Background()); err == nil {
+				t.Fatal("RotateMaster must be refused by the provider")
+			}
+			// A DEK rotation (by anyone) goes through and replaces the leftover.
+			if err := a.RotateDEK(context.Background()); err != nil {
+				t.Fatalf("RotateDEK after the refusal: %v", err)
+			}
+			_ = a.Close()
+			checkNoLoss(t, dir, k, map[string]string{"s1": "value-1"})
+		})
+	}
+}
+
+// Once the provider was asked to switch, RotateMaster never removes its .new,
+// even when the provider reports an error (a backend that applied the write
+// and failed to undo it may hold the new master: the .new is then the only wrap
+// under it).
+func TestRotateMasterKeepsNewAfterAFailedCommit(t *testing.T) {
+	dir := t.TempDir()
+	k := realProviders()[1] // keyring
+	a := mustOpenReal(t, dir, k)
+	defer func() { _ = a.Close() }()
+	set(t, a, "ns", "s", "x")
+	prov := a.provider.(*providers.KeyringProvider)
+	be := dirKeyring(filepath.Join(dir, "fake-keyring"))
+	acct := providers.OwnAccount("master_key", a.VaultID())
+	own := be.OwnSet
+	be.OwnSet = func(service, account, value string) error { // the write lands, then the backend fails (also the undo)
+		err := own(service, account, value)
+		if account == acct {
+			return errors.New("backend failed after applying the write")
+		}
+		return err
+	}
+	prov.Backend = be
+	if err := a.RotateMaster(context.Background()); err == nil {
+		t.Fatal("must fail")
+	}
+	if _, err := os.Stat(a.KeychainPath() + ".new"); err != nil {
+		t.Fatalf("the .new (the only wrap under the new master) was removed: %v", err)
+	}
+	_ = a.Close()
+	checkNoLoss(t, dir, realProviders()[1], map[string]string{"s": "x"}) // Open completes it from .new
+}
+
+// installPending keeps trying for the database write lock while another
+// rotation's transaction holds it (beyond the 5 s busy timeout of one attempt):
+// a rotation that already committed must not give up and break its handle.
+func TestInstallPendingWaitsForTheWriteLock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("holds the database write lock for 6 s")
+	}
+	k := realProviders()[0]
+	dir := t.TempDir()
+	v := mustOpenReal(t, dir, k)
+	defer func() { _ = v.Close() }()
+	set(t, v, "ns", "s", "x")
+	master, _ := v.provider.GetMasterSecret()
+	holder, err := openAux(v.store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Close() }()
+	tx, err := holder.BeginTx(context.Background(), nil) // BEGIN IMMEDIATE
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { time.Sleep(6 * time.Second); _ = tx.Rollback() }()
+	km, dek, err := v.installPending(master, v.keyEpoch)
+	if err != nil {
+		t.Fatalf("installPending gave up on a lock that was released after 6 s: %v", err)
+	}
+	_ = km.Close()
+	if len(dek) == 0 {
+		t.Fatal("no DEK")
+	}
+}
+
+// A recovery that meets a rotation still holding the write lock says so.
+func TestRecoveryBusyIsRotationInProgress(t *testing.T) {
+	old := recoverLockWait
+	recoverLockWait = 300 * time.Millisecond
+	defer func() { recoverLockWait = old }()
+	k := realProviders()[0]
+	dir := t.TempDir()
+	v0 := mustOpenReal(t, dir, k)
+	set(t, v0, "ns", "s", "x")
+	_ = v0.Close()
+	b := mustOpenReal(t, dir, k)
+	b.testBeforeSwap = func() error { return errors.New("B killed before its rename") }
+	if err := b.RotateMaster(context.Background()); !errors.Is(err, ErrInconsistent) {
+		t.Fatal(err)
+	}
+	_ = b.Close()
+	// A rotation elsewhere holds the write lock.
+	holder, err := openAux(filepath.Join(dir, "vault.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Close() }()
+	tx, err := holder.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// B committed epoch 2, so Open does not need the lock to bump it; hold it
+	// while the next recovery (a master rotation killed before its commit)
+	// needs to.
+	_ = tx.Rollback()
+	c := mustOpenReal(t, dir, k) // completes B's rotation
+	c.testMasterPreCommit = func() error { return errors.New("C killed before its commit") }
+	_ = c.RotateMaster(context.Background())
+	_ = c.Close()
+	tx, err = holder.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = openReal(t, dir, k)
+	if !errors.Is(err, ErrRotationInProgress) || !strings.Contains(err.Error(), "another process is rotating keys") {
+		t.Fatalf("open while a rotation holds the write lock: %v", err)
 	}
 }

@@ -106,3 +106,79 @@ var (
 	opMaster = rotateOp{"master", func(v *Vault) error { return v.RotateMaster(context.Background()) }}
 	opDEK    = rotateOp{"dek", func(v *Vault) error { return v.RotateDEK(context.Background()) }}
 )
+
+// dpapiLike is a master-secret provider with the semantics of the DPAPI and TPM
+// providers: the secret lives in one file that is replaced atomically, no
+// previous secret is kept (no MasterRecovery), no lock. It is a two-phase
+// rotator, like them. The hooks let a test (or a child process) die inside the
+// replacement.
+type dpapiLike struct {
+	path                      string
+	BeforeRename, AfterRename func()
+}
+
+func (p *dpapiLike) GetMasterSecret() ([]byte, error) { return os.ReadFile(p.path) }
+
+func (p *dpapiLike) BootstrapMasterSecret() error {
+	raw, _ := p.NewMasterSecret()
+	f, err := os.OpenFile(p.path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
+		return err
+	}
+	_, werr := f.Write(raw)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	return werr
+}
+
+func (p *dpapiLike) NewMasterSecret() ([]byte, error) {
+	b := make([]byte, 32)
+	_, err := rand.Read(b)
+	return b, err
+}
+
+func (p *dpapiLike) CommitMasterSecret(raw []byte) error {
+	var r [6]byte
+	_, _ = rand.Read(r[:])
+	tmp := p.path + ".tmp-" + hex.EncodeToString(r[:])
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	if p.BeforeRename != nil {
+		p.BeforeRename()
+	}
+	if err := os.Rename(tmp, p.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if p.AfterRename != nil {
+		p.AfterRename()
+	}
+	return nil
+}
+
+func (p *dpapiLike) RotateMasterSecret() ([]byte, error) {
+	raw, err := p.NewMasterSecret()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.CommitMasterSecret(raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+// dpapiKind builds a dpapiLike provider; hooks may set its kill points.
+func dpapiKind(hooks func(*dpapiLike)) provKind {
+	return provKind{"dpapi", func(t testing.TB, dir string) MasterProvider {
+		p := &dpapiLike{path: filepath.Join(dir, "dpapi.blob")}
+		if hooks != nil {
+			hooks(p)
+		}
+		return p
+	}}
+}
