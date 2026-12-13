@@ -83,6 +83,10 @@ var statusRules = []statusRule{
 	// RGT-527: the request was sent, the audit write failed: a stable class
 	// so clients do not retry it like an ordinary upstream failure.
 	{actions.ErrAuditAfterSend, http.StatusInternalServerError, "AuditFailureAfterSendError"},
+	// RGT-537: a bad parameter or a destination the SSRF guard refuses
+	// (private address, plain http://, ...) is the caller's error, before the
+	// generic action execution rule (500) that it also matches.
+	{actions.ErrActionRejected, http.StatusUnprocessableEntity, "ActionRejectedError"},
 	{capabilities.ErrActionExecution, http.StatusInternalServerError, "ActionExecutionError"},
 	{actions.ErrActionExecution, http.StatusInternalServerError, "ActionExecutionError"},
 	// Hardening kinds before the ErrApproval catch-all (H2): a request

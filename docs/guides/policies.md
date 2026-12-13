@@ -32,6 +32,88 @@ has no time-bound leases, so it **ignores `ttl`**: the key still parses, and `rg
 ("ttl is ignored by the Go server") when a rule sets it.
 
 
+## Purposes used by capabilities (Go server)
+
+A capability call (`POST /v1/capabilities/execute`) is authorized by the
+capability token the harness minted for it. The policy is not asked whether the
+agent may run the capability *by name*, with one exception (below). It is asked
+when the capability's handler touches a secret.
+
+`secrets.use` leases a secret for the agent, like `GET`/`lease`, with the action
+`read` and a **fixed purpose, `capability:<name>`**: for `secrets.use` that is
+`capability:secrets.use`. The agent cannot choose it. A rule that allows the
+lease must therefore match that purpose:
+
+```yaml
+rules:
+  # Lets coder use secrets in the github namespace through secrets.use.
+  - effect: allow
+    agent: coder
+    namespace: github
+    purpose: "capability:secrets.use"   # or "capability:*", or "*"
+    action: read
+
+  # No agent may use anything in production through any capability.
+  - effect: deny
+    namespace: production
+    purpose: "capability:*"
+```
+
+A rule with `purpose: ci` or any other value does **not** apply to a capability
+call, because the purpose sent is never `ci`. A rule with no `purpose` key (or
+`"*"`) matches every capability, and so does `purpose: "capability:*"`.
+`allowed_hosts` (see Destinations) narrows a capability's lease the same way, for
+the rules that match this purpose.
+
+If no rule allows the lease, `secrets.use` answers `403 PolicyDeniedError`
+(this was a `500` before) and the message names the purpose to write:
+
+```
+capability 'secrets.use' was denied by policy: its secret access uses the purpose 'capability:secrets.use'; see docs/guides/policies.md (Purposes used by capabilities)
+```
+
+**One rule by name.** A `deny` rule whose `action` matches the capability name
+(`action: secrets.use`, or `"*"`) and that covers every namespace and purpose
+(no `namespace` or `purpose` key, or `"*"`) refuses the call before the handler
+runs: `403 PolicyDeniedError`, audited as `CAPABILITY_DENIED` with the reason
+`policy deny`. An `allow` rule with `action: <capability name>` does nothing.
+
+**What the API answers when a capability handler refuses.**
+
+| Cause | Status | `error` |
+| --- | --- | --- |
+| The policy denies the lease (or a hook or approval denies it) | 403 | `PolicyDeniedError` (for `secrets.use` the message names the purpose to write; any other capability gets "denied by policy") |
+| The destination is not on the secret's list | 403 | `DestinationRefusedError` |
+| A bad action parameter, or the SSRF guard refuses the URL (`http://`, private or internal address, credentials in the URL) | 422 | `ActionRejectedError` |
+| A payload field of `secrets.use` is missing or has the wrong type (`secret_name`, `action`, `namespace`, `params`) | 400 | `ValidationError` (fixed text naming the field) |
+| The named action or secret does not exist | 404 | `ActionNotFoundError`, `SecretNotFoundError` |
+| The agent's rate limit is used up | 429 | `PermissionError` |
+| The request was sent but its audit row could not be written | 500 | `AuditFailureAfterSendError` (fixed text: do not retry) |
+| The handler failed (an upstream error, a panic, a DNS failure, a refusal after the request went out) | 500 | `ActionExecutionError` (the text is only logged) |
+
+The HTTP actions answer the same way on `POST /v1/secrets/{namespace}/{name}/use`.
+
+### `GET /v1/capabilities/list`
+
+Lists the registered capabilities **the agent can run**, so a capability in the
+list runs and one that is not, does not:
+
+- a capability that leases no secret (`secrets.echo`) is listed for every agent
+  unless a `deny` rule refuses it by name (above);
+- `secrets.use` is listed only when the policy lets the agent lease under the
+  purpose `capability:secrets.use` (action `read`). With `?namespace=ns` the
+  answer is for that namespace. Without it, it is for at least one namespace:
+  an `allow` rule for one named namespace counts when the policy allows that
+  namespace (a `deny` for it removes it); an `allow` rule with a glob namespace
+  (`*`, `team-*`) counts unless a `deny` rule with the same pattern, or one that
+  covers every namespace, matches. A narrower `deny` inside a glob does not
+  remove it. The lease still has the last word on each secret.
+
+The `purpose` query parameter is accepted and checked, but it does not change the
+answer, since a capability's purpose is fixed. The list does not say whether the
+harness will mint a token: a token is still needed to run anything.
+
+
 ## Destinations: where a secret may be sent (Go server, v0.4.0)
 
 The HTTP actions (`http_get_with_auth`, `http_post_with_auth`, `openai_chat`)

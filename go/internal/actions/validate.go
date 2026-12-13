@@ -77,10 +77,10 @@ func ValidateHeaders(headers any, allowed map[string]struct{}) (map[string]strin
 			m[k] = v
 		}
 	default:
-		return nil, execErr("'headers' must be a JSON object if provided.")
+		return nil, rejectErr("'headers' must be a JSON object if provided.")
 	}
 	if len(m) > MaxHeaderCount {
-		return nil, execErr("'headers' has too many entries (max %d).", MaxHeaderCount)
+		return nil, rejectErr("'headers' has too many entries (max %d).", MaxHeaderCount)
 	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -90,11 +90,11 @@ func ValidateHeaders(headers any, allowed map[string]struct{}) (map[string]strin
 	total := 0
 	for _, k := range keys {
 		if k == "" || len(k) > MaxHeaderNameBytes {
-			return nil, execErr("Header names must be 1-%d bytes.", MaxHeaderNameBytes)
+			return nil, rejectErr("Header names must be 1-%d bytes.", MaxHeaderNameBytes)
 		}
 		for i := 0; i < len(k); i++ {
 			if !isTokenChar(k[i]) {
-				return nil, execErr("Header name %s contains an invalid character.", strconv.Quote(sanitizeForMsg(k)))
+				return nil, rejectErr("Header name %s contains an invalid character.", strconv.Quote(sanitizeForMsg(k)))
 			}
 		}
 		lower := strings.ToLower(k)
@@ -103,36 +103,36 @@ func ValidateHeaders(headers any, allowed map[string]struct{}) (map[string]strin
 			continue
 		}
 		if why, bad := deniedHeaders[lower]; bad {
-			return nil, execErr("Header %q %s.", k, why)
+			return nil, rejectErr("Header %q %s.", k, why)
 		}
 		if len(allowed) > 0 {
 			if _, ok := allowed[lower]; !ok {
-				return nil, execErr("Header %q is not on the allow-list.", k)
+				return nil, rejectErr("Header %q is not on the allow-list.", k)
 			}
 		}
 		val, ok := headerString(m[k])
 		if !ok {
-			return nil, execErr("Header %q must be a string, number or boolean.", k)
+			return nil, rejectErr("Header %q must be a string, number or boolean.", k)
 		}
 		if len(val) > MaxHeaderValueBytes {
-			return nil, execErr("Header %q value is too long (max %d bytes).", k, MaxHeaderValueBytes)
+			return nil, rejectErr("Header %q value is too long (max %d bytes).", k, MaxHeaderValueBytes)
 		}
 		for i := 0; i < len(val); i++ {
 			c := val[i]
 			if c == '\r' || c == '\n' || c == 0 {
-				return nil, execErr("Header %q value contains a forbidden control character.", k)
+				return nil, rejectErr("Header %q value contains a forbidden control character.", k)
 			}
 			if (c < 0x20 && c != '\t') || c >= 0x7f {
-				return nil, execErr("Header %q value must be printable ASCII.", k)
+				return nil, rejectErr("Header %q value must be printable ASCII.", k)
 			}
 		}
 		canon := textproto.CanonicalMIMEHeaderKey(k)
 		if _, dup := out[canon]; dup {
-			return nil, execErr("Header %q is given more than once.", k)
+			return nil, rejectErr("Header %q is given more than once.", k)
 		}
 		total += len(canon) + len(val)
 		if total > MaxHeadersTotal {
-			return nil, execErr("'headers' is too large (max %d bytes in total).", MaxHeadersTotal)
+			return nil, rejectErr("'headers' is too large (max %d bytes in total).", MaxHeadersTotal)
 		}
 		out[canon] = val
 	}

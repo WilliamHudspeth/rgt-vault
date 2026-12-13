@@ -14,6 +14,14 @@ var (
 	// could not be written, so the result is withheld (RGT-527). Callers must
 	// not retry: a retry would send the request again.
 	ErrAuditAfterSend = errors.New("audit write failed after the request was sent")
+	// ErrActionRejected marks an action refused because of what the caller
+	// asked for, before anything was sent: a bad parameter, an oversized
+	// body, or a destination the SSRF guard refuses (private address, plain
+	// http://, userinfo, allow-list). It is a client error (HTTP 422). Such an
+	// error also matches ErrActionExecution, so existing callers keep working;
+	// check ErrActionRejected first. Upstream failures and server faults are
+	// plain ErrActionExecution (HTTP 500). RGT-537.
+	ErrActionRejected = errors.New("action rejected")
 )
 
 // Error is an action error whose text is safe to return to the caller: it is
@@ -21,16 +29,25 @@ var (
 // upstream body, a header, or the secret.
 type Error struct {
 	kind error
-	msg  string
+	// class is an optional second kind (ErrActionRejected).
+	class error
+	msg   string
 }
 
 func (e *Error) Error() string { return e.msg }
 
 // Is matches the kind sentinel.
-func (e *Error) Is(target error) bool { return target == e.kind }
+func (e *Error) Is(target error) bool {
+	return target == e.kind || (e.class != nil && target == e.class)
+}
 
 func execErr(format string, args ...any) error {
 	return &Error{kind: ErrActionExecution, msg: fmt.Sprintf(format, args...)}
+}
+
+// rejectErr is execErr for a refusal caused by the request itself (RGT-537).
+func rejectErr(format string, args ...any) error {
+	return &Error{kind: ErrActionExecution, class: ErrActionRejected, msg: fmt.Sprintf(format, args...)}
 }
 
 func notFound(format string, args ...any) error {

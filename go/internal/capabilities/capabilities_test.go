@@ -405,6 +405,11 @@ func TestSecretsUse(t *testing.T) {
 		if !errors.Is(err, c.kind) || !errors.Is(err, vault.ErrCapabilityFailed) || (c.msg != "" && err.Error() != c.msg) {
 			t.Errorf("%v: %v", c.payload, err)
 		}
+		// RGT-537: a missing or mistyped payload field is also a validation
+		// error (HTTP 400), without changing its Python class or text.
+		if c.kind == ErrActionExecution && !errors.Is(err, vault.ErrValidation) {
+			t.Errorf("%v: not a validation error: %v", c.payload, err)
+		}
 	}
 	act.badArgs = true
 	if _, err := execCap(t, v, ver, UseCapability, "bot", map[string]any{"secret_name": "gh", "action": "http_get"}, nil); !errors.Is(err, vault.ErrValidation) {
