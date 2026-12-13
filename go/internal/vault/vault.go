@@ -567,7 +567,7 @@ func (v *Vault) dekDecryptsRows(ctx context.Context, dek []byte) (bool, error) {
 			return false, fmt.Errorf("vault: read secrets: %w", err)
 		}
 		seen = true
-		pt, err := c.Decrypt(ct, v.aad(ns, name))
+		pt, err := c.Open(ct, v.aad(ns, name))
 		memwipe.Wipe(pt)
 		if err == nil {
 			return true, nil

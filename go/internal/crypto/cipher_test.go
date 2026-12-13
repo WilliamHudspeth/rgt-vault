@@ -18,7 +18,7 @@ func TestCipherInteroperatesWithPackageFunctions(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, pt := range [][]byte{{}, []byte("x"), bytes.Repeat([]byte("secret"), 1000)} {
-		tok, err := c.Encrypt(pt, aad)
+		tok, err := c.Seal(pt, aad)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -33,7 +33,7 @@ func TestCipherInteroperatesWithPackageFunctions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err = c.Decrypt(tok2, aad)
+		got, err = c.Open(tok2, aad)
 		if err != nil || !bytes.Equal(got, pt) {
 			t.Fatalf("Cipher.Decrypt(Encrypt) = %q, %v", got, err)
 		}
@@ -48,20 +48,20 @@ func TestCipherErrors(t *testing.T) {
 		t.Fatalf("nil DEK: %v", err)
 	}
 	c, _ := NewCipher(testDEK())
-	tok, _ := c.Encrypt([]byte("hello"), []byte("aad"))
-	if _, err := c.Decrypt(tok[:minTokenSize-1], []byte("aad")); !errors.Is(err, ErrInvalidToken) {
+	tok, _ := c.Seal([]byte("hello"), []byte("aad"))
+	if _, err := c.Open(tok[:minTokenSize-1], []byte("aad")); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("short token: %v", err)
 	}
-	if _, err := c.Decrypt(tok, []byte("other")); !errors.Is(err, ErrDecryptionFailed) {
+	if _, err := c.Open(tok, []byte("other")); !errors.Is(err, ErrDecryptionFailed) {
 		t.Fatalf("wrong AAD: %v", err)
 	}
 	bad := bytes.Clone(tok)
 	bad[len(bad)-1] ^= 1
-	if _, err := c.Decrypt(bad, []byte("aad")); !errors.Is(err, ErrDecryptionFailed) {
+	if _, err := c.Open(bad, []byte("aad")); !errors.Is(err, ErrDecryptionFailed) {
 		t.Fatalf("tampered: %v", err)
 	}
 	other, _ := NewCipher(bytes.Repeat([]byte{7}, dekSize))
-	if _, err := other.Decrypt(tok, []byte("aad")); !errors.Is(err, ErrDecryptionFailed) {
+	if _, err := other.Open(tok, []byte("aad")); !errors.Is(err, ErrDecryptionFailed) {
 		t.Fatalf("wrong key: %v", err)
 	}
 }
@@ -71,9 +71,9 @@ func TestCipherErrors(t *testing.T) {
 func TestCipherDoesNotAliasDEK(t *testing.T) {
 	dek := testDEK()
 	c, _ := NewCipher(dek)
-	tok, _ := c.Encrypt([]byte("hello"), nil)
+	tok, _ := c.Seal([]byte("hello"), nil)
 	clear(dek)
-	got, err := c.Decrypt(tok, nil)
+	got, err := c.Open(tok, nil)
 	if err != nil || string(got) != "hello" {
 		t.Fatalf("Cipher depends on the caller's DEK bytes: %q %v", got, err)
 	}
@@ -92,12 +92,12 @@ func TestCipherConcurrentUse(t *testing.T) {
 			defer wg.Done()
 			pt := bytes.Repeat([]byte{byte(w)}, 64)
 			for i := 0; i < per; i++ {
-				tok, err := c.Encrypt(pt, []byte("aad"))
+				tok, err := c.Seal(pt, []byte("aad"))
 				if err != nil {
 					t.Error(err)
 					return
 				}
-				got, err := c.Decrypt(tok, []byte("aad"))
+				got, err := c.Open(tok, []byte("aad"))
 				if err != nil || !bytes.Equal(got, pt) {
 					t.Errorf("round trip: %v", err)
 					return
@@ -122,12 +122,12 @@ func TestCipherConcurrentUse(t *testing.T) {
 func TestCipherAllocatesLessThanPackageEncrypt(t *testing.T) {
 	dek, pt, aad := testDEK(), []byte("some secret value"), []byte("ns:name")
 	c, _ := NewCipher(dek)
-	cached := testing.AllocsPerRun(50, func() { _, _ = c.Encrypt(pt, aad) })
+	cached := testing.AllocsPerRun(50, func() { _, _ = c.Seal(pt, aad) })
 	fresh := testing.AllocsPerRun(50, func() { _, _ = Encrypt(pt, dek, aad) })
 	if cached >= fresh {
 		t.Fatalf("Cipher.Encrypt allocs/op = %v, package Encrypt = %v: the cache saves nothing", cached, fresh)
 	}
-	cachedD := testing.AllocsPerRun(50, func() { tok, _ := c.Encrypt(pt, aad); _, _ = c.Decrypt(tok, aad) })
+	cachedD := testing.AllocsPerRun(50, func() { tok, _ := c.Seal(pt, aad); _, _ = c.Open(tok, aad) })
 	freshD := testing.AllocsPerRun(50, func() { tok, _ := Encrypt(pt, dek, aad); _, _ = Decrypt(tok, dek, aad) })
 	if cachedD >= freshD {
 		t.Fatalf("round trip allocs: cached %v, fresh %v", cachedD, freshD)
@@ -149,7 +149,7 @@ func BenchmarkEncryptCipher(b *testing.B) {
 	pt, aad := bytes.Repeat([]byte("s"), 256), []byte("ns:name")
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		if _, err := c.Encrypt(pt, aad); err != nil {
+		if _, err := c.Seal(pt, aad); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -169,10 +169,10 @@ func BenchmarkDecryptPackage(b *testing.B) {
 func BenchmarkDecryptCipher(b *testing.B) {
 	c, _ := NewCipher(testDEK())
 	pt, aad := bytes.Repeat([]byte("s"), 256), []byte("ns:name")
-	tok, _ := c.Encrypt(pt, aad)
+	tok, _ := c.Seal(pt, aad)
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		if _, err := c.Decrypt(tok, aad); err != nil {
+		if _, err := c.Open(tok, aad); err != nil {
 			b.Fatal(err)
 		}
 	}

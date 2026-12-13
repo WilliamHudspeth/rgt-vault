@@ -142,7 +142,7 @@ func (v *Vault) setSecret(ctx context.Context, req SetSecretRequest) (needRotate
 	for attempt := 0; ; attempt++ {
 		staleWrite = false
 		err = v.withR(func() error {
-			ct, err := v.dekCipher.Encrypt(req.Value, v.aad(req.Namespace, name))
+			ct, err := v.dekCipher.Seal(req.Value, v.aad(req.Namespace, name))
 			if err != nil {
 				return err
 			}
@@ -375,7 +375,7 @@ func (v *Vault) unseal(ctx context.Context, req LeaseRequest) ([]byte, error) {
 			if dekVersion != 1 {
 				return unsupportedDEKErr(dekVersion)
 			}
-			if pt, err = v.dekCipher.Decrypt(ct, v.aad(ns, name)); err != nil {
+			if pt, err = v.dekCipher.Open(ct, v.aad(ns, name)); err != nil {
 				if v.epochMoved(ctx) { // not tampering: another process re-keyed the vault
 					v.stale.Store(true)
 					return errStaleRead

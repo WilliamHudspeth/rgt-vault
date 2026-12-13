@@ -90,10 +90,10 @@ func NewCipher(dek []byte) (*Cipher, error) {
 	return &Cipher{aead: gcm}, nil
 }
 
-// Encrypt encrypts plaintext under the Cipher's DEK with the given AAD; see
+// Seal encrypts plaintext under the Cipher's DEK with the given AAD; see
 // the package-level Encrypt for the wire format. Each call draws a fresh
 // random 12-byte nonce from crypto/rand.
-func (c *Cipher) Encrypt(plaintext, aad []byte) ([]byte, error) {
+func (c *Cipher) Seal(plaintext, aad []byte) ([]byte, error) {
 	nonce := make([]byte, nonceSize)
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, fmt.Errorf("crypto: read nonce: %w", err)
@@ -108,9 +108,9 @@ func (c *Cipher) Encrypt(plaintext, aad []byte) ([]byte, error) {
 	return c.aead.Seal(sealed, nonce, plaintext, aad), nil
 }
 
-// Decrypt decrypts a token produced by Encrypt; see the package-level Decrypt
+// Open decrypts a token produced by Seal or Encrypt; see the package-level Decrypt
 // for the error contract.
-func (c *Cipher) Decrypt(token, aad []byte) ([]byte, error) {
+func (c *Cipher) Open(token, aad []byte) ([]byte, error) {
 	if len(token) < minTokenSize {
 		return nil, ErrInvalidToken
 	}
@@ -136,7 +136,7 @@ func Encrypt(plaintext, dek, aad []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.Encrypt(plaintext, aad)
+	return c.Seal(plaintext, aad)
 }
 
 // Decrypt decrypts a token produced by Encrypt and returns the original plaintext.
@@ -156,5 +156,5 @@ func Decrypt(token, dek, aad []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.Decrypt(token, aad)
+	return c.Open(token, aad)
 }

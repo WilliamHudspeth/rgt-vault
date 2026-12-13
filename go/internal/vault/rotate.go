@@ -779,7 +779,7 @@ func (v *Vault) reencrypt(r rewriteRow, newCipher *crypto.Cipher) (ct []byte, ok
 		return nil, false, nil
 	}
 	aad := v.aad(r.namespace, r.name)
-	pt, err := v.dekCipher.Decrypt(r.ciphertext, aad)
+	pt, err := v.dekCipher.Open(r.ciphertext, aad)
 	if err != nil {
 		if active {
 			return nil, false, fmt.Errorf("vault: rotation: decrypt %s/%s (row %d): %w", r.namespace, r.name, r.id, err)
@@ -787,7 +787,7 @@ func (v *Vault) reencrypt(r rewriteRow, newCipher *crypto.Cipher) (ct []byte, ok
 		return nil, false, nil
 	}
 	defer memwipe.Wipe(pt)
-	ct, err = newCipher.Encrypt(pt, aad)
+	ct, err = newCipher.Seal(pt, aad)
 	if err != nil {
 		return nil, false, err
 	}

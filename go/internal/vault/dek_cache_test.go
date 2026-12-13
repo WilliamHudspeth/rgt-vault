@@ -91,10 +91,10 @@ func TestDEKCipherCachedAndReplacedOnRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	aad := v.aad("ns", "a")
-	if pt, err := c1.Decrypt(newCT, aad); err != nil || string(pt) != "value-a2" {
+	if pt, err := c1.Open(newCT, aad); err != nil || string(pt) != "value-a2" {
 		t.Fatalf("the new cipher cannot read the rewritten row: %q %v", pt, err)
 	}
-	if _, err := c0.Decrypt(newCT, aad); err == nil {
+	if _, err := c0.Open(newCT, aad); err == nil {
 		t.Fatal("the OLD cipher still decrypts after RotateDEK: the cache would keep serving a retired key")
 	}
 	if got, err := get(t, v, "ns", "a", 0); err != nil || got != "value-a2" {
