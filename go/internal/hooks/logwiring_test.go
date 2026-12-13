@@ -79,3 +79,15 @@ func TestLogRedactionHookScrubsFreeTextByItsOwnKeyList(t *testing.T) {
 		}
 	}
 }
+
+// Same for the hook's agent-controlled fields.
+func TestLogRedactionHookPEMCutByTheBoundLeavesNoBody(t *testing.T) {
+	var buf bytes.Buffer
+	h := NewLogRedactionHook(slog.New(slog.NewTextHandler(&buf, nil)))
+	body := strings.Repeat("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n", 20)
+	pem := "agent " + strings.Repeat("x", 60) + " -----BEGIN PRIVATE KEY-----\n" + body + "-----END PRIVATE KEY-----"
+	h.OnSecretAccess(RequestContext{AgentID: pem}, pem, "lease")
+	if strings.Contains(buf.String(), "MIIEvQ") {
+		t.Errorf("PEM body logged:\n%.400s", buf.String())
+	}
+}

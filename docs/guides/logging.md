@@ -41,10 +41,15 @@ With `--log-file`:
   through it), and a missing directory is created 0700. A path that is a directory, a FIFO or a device is refused. An
   existing file with a looser mode is tightened to 0600, but a file **owned by another user** is refused (it would
   stay readable by its owner whatever its mode).
-- The directory and every parent must be owned by the daemon user or root and **not group- or world-writable**
-  (checked on open and again on every reopen; symlinks in the parents are resolved and the resolved path is used).
-  `/var/log/rgt-vault` from `LogsDirectory=` (0750) passes. A directory you own that is group-writable (typical with
-  a umask of 002: `~/logs` is 0775) is refused with the fix in the message: `chmod go-w DIR`.
+- The log **directory** must be owned by the daemon user or root and must not be group- or world-writable (checked on
+  open and again on every reopen). Its **parents** must be owned by the daemon user or root, and may be writable by
+  others only if the writer is a system group (gid below 1000, such as `root:syslog` 0775 on `/var/log`) or the
+  directory is a root-owned sticky one (`/tmp`); a symlink on the path must be owned by the daemon user or root, and
+  the file is opened through the resolved path. `/var/log/rgt-vault` from `LogsDirectory=` (0750, owned by the service
+  user) passes. A refused directory gets an error naming it: for the log directory itself, `chmod go-w DIR` (or
+  `chown` it to the daemon user, or let systemd make it with `LogsDirectory=`); a refused parent is never "fixed" by
+  changing a system directory: log below a directory only root or the daemon user can write. Your own `~/logs` with a
+  umask of 002 (mode 0775) is refused; `chmod 750 ~/logs`.
 - Records are single-line JSON with `time` (UTC, RFC 3339 nano), `level`, `msg` and typed fields (`component`,
   `http_method`, `http_path`, `http_status`, `duration_ms`, `incident_id`, `event`, `agent`, …).
 - **SIGHUP reopens the file** (`logging.FileWriter.Reopen`): rename or remove the active file, send SIGHUP, and the
@@ -131,3 +136,11 @@ The Redactor works on shape, not on meaning: it removes `key=value` pairs whose 
 and `Authorization:` values, URL passwords, PEM keys, `otpauth://` URIs and bare 43/44-character vault tokens after
 `=` or `:`. A bare token that is a path segment (`/v1/x/<token>`) is deliberately left alone, so paths stay readable:
 do not put a credential in a log message, and do not put it in a URL path.
+
+Two limits to know. A path segment is removed from a logged *path* when it is a vault token (44 characters ending in
+`=`; or an unpadded 43-character string that mixes upper case, lower case and digits with high entropy), but an
+ordinary 43-character secret name such as `stripe-live-key-billing-svc-2024-eu-west-1a` stays readable. And the
+security-event details are server-built `key=value` text: `token=<short id>` and `secret=<ns/name>` are logged as
+`token_id=` and `secret_name=` (public identifiers), but a *future* free-text detail that contains `?secret=…` or
+`token=…` with a non-id value would be redacted (the Redactor treats those keys as credentials), so build details
+with those two keys only for ids and names.

@@ -269,3 +269,47 @@ func safeTempDir(t *testing.T) string {
 	}
 	return d
 }
+
+// Ordinary secret names that happen to be 43 characters stay readable in a
+// logged path; real tokens (44 characters ending in '=', or the unpadded
+// 43-character form) are removed (RGT-512 review L-b).
+func TestSafePathKeepsSecretNamesAndRemovesTokens(t *testing.T) {
+	name := "stripe-live-key-billing-svc-2024-eu-west-1a"
+	if len(name) != 43 {
+		t.Fatalf("test setup: %d", len(name))
+	}
+	if got := SafePath("/v1/secrets/prod/" + name + "/lease"); got != "/v1/secrets/prod/"+name+"/lease" {
+		t.Errorf("a secret name was redacted: %q", got)
+	}
+	padded := "QaaK-IzaKbVwSpYfJxKSRmLJRm7epFHqaok-i5-MRGw="
+	raw := strings.TrimSuffix(padded, "=")
+	for _, tok := range []string{padded, raw} {
+		if got := SafePath("/v1/secrets/prod/" + tok + "/lease"); strings.Contains(got, tok) || got != "/v1/secrets/prod/[REDACTED]/lease" {
+			t.Errorf("token %q kept: %q", tok, got)
+		}
+	}
+}
+
+// A PEM key cut by the length bound must not leave its body behind (the BEGIN
+// line alone is what the Redactor recognises).
+func TestTruncateDropsAnUnfinishedPEMBlock(t *testing.T) {
+	body := strings.Repeat("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n", 40)
+	in := "prefix text -----BEGIN PRIVATE KEY-----\n" + body + "-----END PRIVATE KEY-----"
+	got := Truncate(in, 1024)
+	if strings.Contains(got, "MIIEvQ") || strings.Contains(got, "BEGIN") || !strings.Contains(got, "[TRUNCATED ") {
+		t.Errorf("PEM body survived the cut: %q", got)
+	}
+	// A block that fits entirely is kept (and scrubbed later).
+	small := "x -----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY----- y"
+	if got := Truncate(small, 1024); got != small {
+		t.Errorf("short value changed: %q", got)
+	}
+}
+
+// The marker with the dropped byte count survives the second cap of LogSafe.
+func TestSafePathMarkerFitsUnder256(t *testing.T) {
+	got := SafePath("/v1/" + strings.Repeat("a:pw/", 3000))
+	if len(got) >= 256 || !strings.HasSuffix(got, "]") || !strings.Contains(got, "[TRUNCATED 1") {
+		t.Errorf("%d bytes, %q", len(got), got[len(got)-30:])
+	}
+}

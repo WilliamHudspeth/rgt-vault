@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -33,5 +34,22 @@ func TestWriteErrorLogRedactsCredentials(t *testing.T) {
 	}
 	if n := strings.Count(out, "\n"); n != 2 || strings.Contains(out, "\nERROR forged") || strings.Contains(out, "\nlevel=ERROR") {
 		t.Errorf("log lines forged (%d lines):\n%s", n, out)
+	}
+}
+
+// The "[TRUNCATED n]" marker of a cut path survives LogSafe's own cap, with the
+// right count (RGT-512 review L-e).
+func TestLogPathKeepsTheTruncationMarker(t *testing.T) {
+	path := "/v1/" + strings.Repeat("a:pw/", 3000)
+	got := LogPath(path)
+	var n int
+	if i := strings.LastIndex(got, "[TRUNCATED "); i < 0 || !strings.HasSuffix(got, "]") {
+		t.Fatalf("marker lost: %q", got)
+	} else if _, err := fmt.Sscanf(got[i:], "[TRUNCATED %d]", &n); err != nil {
+		t.Fatalf("marker unreadable: %q", got[i:])
+	}
+	kept := len(got) - len(fmt.Sprintf("[TRUNCATED %d]", n))
+	if kept+n != len(path) || len(got) > 256 {
+		t.Errorf("kept %d + dropped %d != %d, or %d bytes > 256", kept, n, len(path), len(got))
 	}
 }

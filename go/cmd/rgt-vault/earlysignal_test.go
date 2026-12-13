@@ -29,3 +29,20 @@ func TestMainStartsFreezeSignalCaptureForServe(t *testing.T) {
 		t.Fatal("a non-serve command captured the freeze signals")
 	}
 }
+
+// RGT-512 review L-d: ArgsRunServe is a guess (any argument spelled "serve"), so
+// `mcp --agent serve` starts the capture; once the command is known to be mcp
+// the capture is given back, or SIGHUP would be swallowed for the whole run.
+func TestNonServeCommandWithServeArgumentGivesBackTheCapture(t *testing.T) {
+	isolateEnv(t)
+	t.Cleanup(servecmd.StopEarlyCapture)
+	var out, errb bytes.Buffer
+	args := []string{"--token", "x", "mcp", "--agent", "serve"}
+	if !servecmd.ArgsRunServe(args) {
+		t.Fatal("test setup: the guess no longer matches")
+	}
+	mainArgs(args, strings.NewReader(""), &out, &errb)
+	if servecmd.EarlyCaptureActive() {
+		t.Fatal("mcp --agent serve kept the signal capture: SIGHUP would be swallowed")
+	}
+}

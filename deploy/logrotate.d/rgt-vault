@@ -27,9 +27,11 @@
 #      therefore only asks systemd to send SIGHUP to the unit's main process
 #      (`systemctl kill`, which touches no file). It loops over both shipped
 #      units (rgt-vault-go.service, rgt-vault-go-file.service); rename the loop
-#      if you named your unit differently. A unit that is not running is skipped;
-#      a failed signal is reported to the journal (`logger`), because a daemon
-#      that missed the HUP keeps writing to the renamed (soon compressed) file.
+#      if you named your unit differently. A unit that is not running is skipped.
+#      If NO unit was signalled (none active, or renamed), or a signal failed,
+#      the script reports it to the journal (`logger -p daemon.err`) and exits
+#      non-zero: a daemon that missed the HUP keeps writing to the renamed (soon
+#      compressed, then deleted) file.
 #   4. What this does NOT give you: tamper-evidence against rgtvault. It owns the
 #      directory, so it can modify or delete its own archives. Use journald (the
 #      daemon keeps writing to stderr, so the journal holds a copy it cannot
@@ -50,10 +52,19 @@
     create 0600 rgtvault adm
     sharedscripts
     postrotate
+        signalled=0
         for u in rgt-vault-go.service rgt-vault-go-file.service; do
             if systemctl is-active --quiet "$u"; then
-                systemctl kill -s HUP --kill-whom=main "$u" || logger -t rgt-vault-logrotate -p daemon.err "SIGHUP to $u failed: the daemon keeps writing to the rotated log file"
+                if systemctl kill -s HUP --kill-whom=main "$u"; then
+                    signalled=1
+                else
+                    logger -t rgt-vault-logrotate -p daemon.err "SIGHUP to $u failed: the daemon keeps writing to the rotated log file"
+                fi
             fi
         done
+        if [ "$signalled" -eq 0 ]; then
+            logger -t rgt-vault-logrotate -p daemon.err "no rgt-vault unit was signalled (none active, or renamed): the daemon, if running, keeps writing to the rotated log file; edit the unit names in /etc/logrotate.d/rgt-vault"
+            exit 1
+        fi
     endscript
 }

@@ -8,8 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
-
-	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
 func openLogFileOS(path string) (*os.File, error) {
@@ -40,18 +38,18 @@ func openLogFileOS(path string) (*os.File, error) {
 		}
 	}
 
-	// The directory chain must be ours or root's and not group/world-writable
-	// (secfile.CheckDir resolves symlinks in the ancestors and checks the chain
-	// that is actually used), otherwise another user could swap or pre-create
-	// the file. The file is then opened through the RESOLVED directory. Re-run on
-	// every Reopen. If CheckDir refuses a directory you own (a umask of 002 makes
-	// group-writable directories), its message names the chmod that fixes it.
-	if err := secfile.CheckDir(dir); err != nil {
-		return nil, fmt.Errorf("logging: log directory is not safe: %w", err)
+	// Nobody else may be able to pre-create, swap or read the file or replace the
+	// directory (checkLogDir; the rules are in its comment). The file is then
+	// opened through the RESOLVED directory. Re-run on every Reopen.
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("logging: %w", err)
 	}
-	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-		path = filepath.Join(resolved, filepath.Base(path))
+	resolved, err := checkLogDir(absDir, osDirFS{}, os.Geteuid())
+	if err != nil {
+		return nil, fmt.Errorf("logging: %w", err)
 	}
+	path = filepath.Join(resolved, filepath.Base(path))
 
 	// Refuse anything but a regular file BEFORE opening: opening a FIFO for
 	// write blocks forever without a reader, and a device node is never a log.

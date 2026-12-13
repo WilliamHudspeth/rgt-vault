@@ -130,3 +130,16 @@ func TestLogNotifierBoundsHugeFields(t *testing.T) {
 		}
 	}
 }
+
+// A PEM private key longer than the field bound must not leave its body in the
+// log when the cut falls inside it (RGT-512 review L-a).
+func TestLogNotifierPEMCutByTheBoundLeavesNoBody(t *testing.T) {
+	var buf bytes.Buffer
+	n := LogNotifier{Logger: hardened(t, &buf)}
+	body := strings.Repeat("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n", 60) // ~3 KB
+	pem := "-----BEGIN PRIVATE KEY-----\n" + body + "-----END PRIVATE KEY-----"
+	n.Notify(context.Background(), Event{Kind: EventBadCode, Detail: "key leaked: " + pem, Agent: pem})
+	if strings.Contains(buf.String(), "MIIEvQ") || strings.Contains(buf.String(), "BEGIN PRIVATE") {
+		t.Errorf("PEM body logged:\n%.400s", buf.String())
+	}
+}
