@@ -23,6 +23,9 @@ type pendingRequest struct {
 	Action     string  `json:"action"`
 	Require2FA bool    `json:"require_2fa"`
 	CreatedAt  float64 `json:"created_at"`
+	// Decoy: the secret named is a honeytoken. Shown to the operator only;
+	// the agent that asked sees nothing different (RGT-548).
+	Decoy bool `json:"decoy,omitempty"`
 }
 
 func (c *cli) fetchRequests() ([]pendingRequest, error) {
@@ -69,10 +72,14 @@ func (c *cli) runRequestsListTo(reqs []pendingRequest) error {
 		if r.CreatedAt > 0 {
 			created = time.Unix(int64(r.CreatedAt), 0).UTC().Format(time.RFC3339)
 		}
-		fmt.Fprintf(c.stdout, "%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(c.stdout, "%s\t%s\t%s/%s\t%s\t%s\t%s\t%s",
 			safeText(r.ID, maxIDCol), safeText(r.Agent, maxNameCol),
 			safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol),
 			safeText(r.Action, maxNameCol), safeText(r.Purpose, maxDescCol), twoFA, created)
+		if r.Decoy {
+			fmt.Fprint(c.stdout, "\tDECOY")
+		}
+		fmt.Fprintln(c.stdout)
 	}
 	return nil
 }
@@ -118,6 +125,9 @@ func (c *cli) onlyPending(verb string, stderr io.Writer) (pendingRequest, error)
 		"  destination:  not part of the request (the server checks the secret's destination list when the action runs)\n",
 		safeText(r.ID, maxIDCol), safeText(r.Agent, maxNameCol), safeText(r.Namespace, maxNameCol), safeText(r.SecretName, maxNameCol),
 		safeText(r.Action, maxNameCol), safeText(r.Purpose, maxDescCol), twoFA, waiting)
+	if r.Decoy {
+		fmt.Fprintln(stderr, "  DECOY:        this name is a honeytoken (the alarm has already been raised); approving cannot store or revoke anything")
+	}
 	ans, err := term.readLine(c.context(), c.stdin, stderr, strings.ToUpper(verb[:1])+verb[1:]+" this request? [y/N] ")
 	if err != nil {
 		if errors.Is(err, errPromptCancelled) {

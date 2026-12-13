@@ -80,6 +80,39 @@ func WithDecoysHidden(ctx context.Context) context.Context {
 	return context.WithValue(ctx, decoysHiddenKey{}, true)
 }
 
+type honeytokenRecordedKey struct{}
+type honeytokenAlertOffKey struct{}
+
+// WithHoneytokenRecorded marks a request whose honeytoken touch has already
+// been written (and alerted) by an earlier step, such as the server's check
+// before it parks an approval request. The vault then neither writes a
+// second HONEYTOKEN_TRIGGERED row nor raises a second alert when the
+// approved operation runs.
+func WithHoneytokenRecorded(ctx context.Context) context.Context {
+	return context.WithValue(ctx, honeytokenRecordedKey{}, true)
+}
+
+// WithoutHoneytokenAlert makes the vault write the HONEYTOKEN_TRIGGERED row
+// but leave the alert to the caller (the frozen-vault gate raises its own).
+func WithoutHoneytokenAlert(ctx context.Context) context.Context {
+	return context.WithValue(ctx, honeytokenAlertOffKey{}, true)
+}
+
+func honeytokenRecorded(ctx context.Context) bool {
+	v, _ := ctx.Value(honeytokenRecordedKey{}).(bool)
+	return v
+}
+
+func honeytokenAlertOff(ctx context.Context) bool {
+	v, _ := ctx.Value(honeytokenAlertOffKey{}).(bool)
+	return v
+}
+
+// HoneytokenTrip describes one touch of a decoy secret, for Config.OnHoneytoken.
+type HoneytokenTrip struct {
+	Namespace, Name, Agent, Purpose string
+}
+
 func decoysHidden(ctx context.Context) bool {
 	v, _ := ctx.Value(decoysHiddenKey{}).(bool)
 	return v

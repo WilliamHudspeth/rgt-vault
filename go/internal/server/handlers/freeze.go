@@ -188,7 +188,9 @@ func (h *Handlers) recordFrozenHoneytoken(r *http.Request) {
 		}
 		ns, name = parts[0], parts[1]
 	}
-	ctx := context.WithoutCancel(r.Context())
+	// The vault writes the row; the alert below carries the token and address,
+	// so the vault's own alert is switched off for this call.
+	ctx := vault.WithoutHoneytokenAlert(context.WithoutCancel(r.Context()))
 	// Read-only lookup first (round-3 LOW-3): an ordinary request while
 	// frozen is never charged to any limiter, so a freeze cannot use up an
 	// agent's lease budget or hide a later decoy hit.

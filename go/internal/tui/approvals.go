@@ -287,6 +287,9 @@ func (m Model) viewRequests() string {
 			line := fmt.Sprintf("%-14s %-20s %-12s %-24s %-8s %s",
 				safeText(r.Agent, 14), safeText(r.SecretName, 20), safeText(r.Namespace, 12),
 				safeText(r.Purpose, 24), safeText(r.Action, 8), yesNo(r.Require2FA))
+			if r.Decoy {
+				line += "  DECOY (honeytoken)"
+			}
 			if i == m.reqCursor {
 				sb.WriteString(selectedStyle.Render("> "+line) + "\n")
 			} else {

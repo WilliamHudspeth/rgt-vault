@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/approval"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
@@ -188,16 +189,18 @@ func TestHoneytokenHitChangesNothing(t *testing.T) {
 	}
 }
 
-// With approval required for set and revoke: a decoy set is refused at once
-// like a policy denial (never parked); a decoy revoke is parked exactly like
-// the revoke of a missing name (an instant answer would single it out), but
-// the wire trips at once, before the operator is asked.
+// With approval required for set and revoke, a decoy is parked exactly like
+// any other name (an instant answer would single it out): the wire trips at
+// once, the operator sees the entry flagged as a decoy (and the agent sees
+// nothing of that), and after approval a decoy set is still refused and a
+// decoy revoke is a no-op, with no second HONEYTOKEN_TRIGGERED row.
 func TestHoneytokenWithApprovalRequired(t *testing.T) {
-	e := newEnv(t, envOpts{policy: honeyPolicy, approval: true, approvalTTL: 1})
+	e := newEnv(t, envOpts{policy: honeyPolicy, approval: true, operator: true, approvalTTL: 3})
 	// newEnv builds its handler without gated operations: rebuild it with set
 	// and revoke waiting for approval, as `serve --require-approval` does.
 	h, err := New(Config{
 		Vault: e.stack.Vault, AgentTokens: auth.NewTokenStore(filepath.Join(e.dir, "agent.token")),
+		OperatorTokens:         auth.NewTokenStore(filepath.Join(e.dir, "operator.token")),
 		LegacyPrivilegedRoutes: true, Broker: e.stack.Broker, Actions: e.stack.Actions,
 		Capabilities: e.stack.Capabilities, GatedOps: []approval.GatedOp{approval.OpSet, approval.OpRevoke},
 	})
@@ -212,24 +215,82 @@ func TestHoneytokenWithApprovalRequired(t *testing.T) {
 	for _, rt := range honeyRoutes() {
 		routes[rt.name] = rt
 	}
-	// Control: a real set is parked and, unanswered, denied by the timeout.
-	if _, b, _ := routes["set"].call(e, "open", "real"); !strings.Contains(fmt.Sprint(b["detail"]), "approval timed out") {
-		t.Fatalf("control: a real name was not parked for approval: %v", b)
+	trips := func() int { return countRows(e.auditRows(""), "HONEYTOKEN_TRIGGERED") }
+
+	// Unanswered, a decoy set and revoke time out like a real name's.
+	for _, name := range []string{"set", "revoke"} {
+		_, real, _ := routes[name].call(e, "open", "real")
+		code, body, _ := routes[name].call(e, "open", "decoy")
+		if code != http.StatusForbidden || !strings.Contains(fmt.Sprint(body["detail"]), "approval timed out") ||
+			stripID(body, "decoy") != stripID(real, "real") {
+			t.Errorf("%s of a decoy: %d %v, real name: %v", name, code, body, real)
+		}
 	}
-	// Set: refused at once, not parked.
-	code, body, _ := routes["set"].call(e, "open", "decoy")
-	if code != http.StatusForbidden || body["error"] != "PolicyDeniedError" || strings.Contains(fmt.Sprint(body["detail"]), "approval") {
-		t.Errorf("set of a decoy: %d %v", code, body)
+	if n := trips(); n != 2 {
+		t.Fatalf("HONEYTOKEN_TRIGGERED rows after two parked decoys: %d, want 2", n)
 	}
-	// Revoke: parked and timed out, the answer of a missing name.
-	_, missing, _ := routes["revoke"].call(e, "open", "nothing")
-	code, body, _ = routes["revoke"].call(e, "open", "decoy")
-	if code != http.StatusForbidden || stripID(body, "decoy") != stripID(missing, "nothing") ||
-		!strings.Contains(fmt.Sprint(body["detail"]), "approval timed out") {
-		t.Errorf("revoke of a decoy: %d %v, missing name: %v", code, body, missing)
+
+	// An operator answers: the decoy entry is flagged for the operator only.
+	for _, name := range []string{"set", "revoke"} {
+		type result struct {
+			code int
+			body map[string]any
+		}
+		decoyRes, realRes := make(chan result, 1), make(chan result, 1)
+		go func() { c, b, _ := routes[name].call(e, "open", "decoy"); decoyRes <- result{c, b} }()
+		go func() { c, b, _ := routes[name].call(e, "open", "real"); realRes <- result{c, b} }()
+		var seen map[string]map[string]any
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			_, m, _ := e.call("GET", "/v1/requests", e.opTok, nil)
+			list, _ := m["requests"].([]any)
+			seen = map[string]map[string]any{}
+			for _, x := range list {
+				r := x.(map[string]any)
+				seen[fmt.Sprint(r["secret_name"])] = r
+			}
+			if len(seen) == 2 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if len(seen) != 2 {
+			t.Fatalf("%s: queue has %d entries, want 2", name, len(seen))
+		}
+		if seen["decoy"]["decoy"] != true || seen["real"]["decoy"] != nil {
+			t.Errorf("%s: operator view: decoy entry %v, real entry %v", name, seen["decoy"], seen["real"])
+		}
+		for k := range seen["real"] {
+			if _, ok := seen["decoy"][k]; !ok {
+				t.Errorf("%s: the decoy entry lacks %q", name, k)
+			}
+		}
+		before := trips()
+		for _, r := range seen {
+			if c, m, _ := e.call("POST", "/v1/requests/"+fmt.Sprint(r["request_id"])+"/approve", e.opTok, map[string]any{}); c != 200 {
+				t.Fatalf("approve: %d %v", c, m)
+			}
+		}
+		d, rl := <-decoyRes, <-realRes
+		if rl.code != 200 {
+			t.Errorf("%s of a real name after approval: %d %v", name, rl.code, rl.body)
+		}
+		switch name {
+		case "set": // refused after approval: nothing can be stored under a decoy name
+			if d.code != 403 || d.body["detail"] != vault.WriteDenied("bot", "decoy", "open", "p").Error() {
+				t.Errorf("approved set of a decoy: %d %v", d.code, d.body)
+			}
+		case "revoke": // the answer of a missing name
+			if d.code != 200 || stripID(d.body, "decoy") != stripID(rl.body, "real") {
+				t.Errorf("approved revoke of a decoy: %d %v, real %v", d.code, d.body, rl.body)
+			}
+		}
+		if n := trips() - before; n != 0 {
+			t.Errorf("%s: the approved decoy request wrote %d more HONEYTOKEN_TRIGGERED rows, want 0 (tripped when parked)", name, n)
+		}
 	}
-	if n := countRows(e.auditRows(""), "HONEYTOKEN_TRIGGERED"); n != 2 {
-		t.Errorf("HONEYTOKEN_TRIGGERED rows: %d, want 2", n)
+	if n := trips(); n != 4 {
+		t.Errorf("HONEYTOKEN_TRIGGERED rows in total: %d, want 4 (one per parked decoy request)", n)
 	}
 }
 
@@ -290,5 +351,45 @@ func TestFingerprintOfDecoyInDeniedNamespaceTrips(t *testing.T) {
 	if len(rows) != 1 || rows[0].secret != "decoy" || !strings.Contains(rows[0].details, `"purpose": "fingerprint"`) ||
 		!strings.Contains(rows[0].details, `"agent": "alice"`) {
 		t.Fatalf("HONEYTOKEN_TRIGGERED rows: %+v", rows)
+	}
+}
+
+// RGT-548 review (LOW-2): a touch of a decoy raises a security event (the
+// serve log's "security event HONEYTOKEN_TRIGGERED"), not only an audit row:
+// once per agent and decoy per window, with the same detail rules as the other
+// events. While frozen the freeze gate raises its own (with the token and
+// address), so the vault's is off and the operator gets one, not two.
+func TestHoneytokenRaisesASecurityEvent(t *testing.T) {
+	f := newFreezeEnv(t, false, nil, nil)
+	if err := f.stack.Vault.AddHoneytoken(t.Context(), "prod", "decoy"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		f.do("POST", "/v1/secrets/prod/decoy/use", f.alice, map[string]any{"action": "echo", "purpose": "p"})
+	}
+	if n := f.notes.count("HONEYTOKEN_TRIGGERED"); n != 1 {
+		t.Fatalf("events for three touches in one window: %d, want 1 (coalesced)", n)
+	}
+	f.notes.mu.Lock()
+	ev := f.notes.events[0]
+	f.notes.mu.Unlock()
+	if ev.Agent != "alice" || !strings.Contains(ev.Detail, "prod/decoy") || strings.Contains(strings.ToLower(ev.Detail), "value") {
+		t.Fatalf("event: %+v", ev)
+	}
+	// Another decoy is its own key.
+	if err := f.stack.Vault.AddHoneytoken(t.Context(), "prod", "decoy2"); err != nil {
+		t.Fatal(err)
+	}
+	f.do("GET", "/v1/secrets/prod/decoy2", f.alice, nil)
+	if n := f.notes.count("HONEYTOKEN_TRIGGERED"); n != 2 {
+		t.Fatalf("events after a second decoy: %d, want 2", n)
+	}
+	f.freeze()
+	f.do("GET", "/v1/secrets/prod/decoy", f.alice, nil)
+	if n := f.notes.count("HONEYTOKEN_TRIGGERED"); n != 2 {
+		t.Fatalf("the vault alerted while frozen too: %d", n)
+	}
+	if n := f.h2Env.notes.count("HONEYTOKEN_TRIGGERED"); n != 1 {
+		t.Fatalf("the freeze gate's own event: %d, want 1", n)
 	}
 }

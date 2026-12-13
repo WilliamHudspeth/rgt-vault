@@ -276,3 +276,45 @@ func TestConcurrentFirstOpenKill9(t *testing.T) {
 		})
 	}
 }
+
+// Deterministic version of the race of review MED-1: the opener sees no
+// keychain.json, and before it can take the init lock another opener creates
+// the vault AND stores a secret. The late opener must then load that
+// keychain; it must not decide "keychain missing but the vault holds secrets"
+// from what it saw before it held the lock.
+func TestFirstOpenerLosesRaceAfterWinnerStoredASecret(t *testing.T) {
+	key := bytes.Repeat([]byte{0x3d}, 32)
+	dir := filepath.Join(t.TempDir(), "v")
+	dbPath := filepath.Join(dir, "vault.db")
+	cfg := func() Config {
+		return Config{DBPath: dbPath, Provider: providerstest.NewMemoryFixed(key), PolicyYAML: allowAllPolicy,
+			KDFParams: testParams, RateLimit: 1_000_000}
+	}
+	var won bool
+	testKeychainSeenMissing = func(string) {
+		if won {
+			return
+		}
+		won = true
+		w, err := Open(context.Background(), cfg()) // the winner, inside the loser's window
+		if err != nil {
+			t.Errorf("winner: %v", err)
+			return
+		}
+		defer func() { _ = w.Close() }()
+		if err := w.SetSecret(context.Background(), SetSecretRequest{
+			Name: concurrentName(0), Namespace: "ns", Agent: SystemAgent, Value: []byte(concurrentValue(0))}); err != nil {
+			t.Errorf("winner set: %v", err)
+		}
+	}
+	defer func() { testKeychainSeenMissing = nil }()
+
+	loser, err := Open(context.Background(), cfg())
+	if err != nil {
+		t.Fatalf("the late opener failed: %v", err)
+	}
+	defer func() { _ = loser.Close() }()
+	if got, err := get(t, loser, "ns", concurrentName(0), 0); err != nil || got != concurrentValue(0) {
+		t.Fatalf("the late opener cannot read the winner's secret: %q, %v", got, err)
+	}
+}

@@ -452,6 +452,7 @@ func (h *Handlers) SetSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	ns := deref(req.Namespace, vault.DefaultNamespace)
 	p, _ := PrincipalFromContext(r.Context())
+	reqCtx := r.Context()
 	if h.gated[approval.OpSet] {
 		// The operator approves with a TOTP code when the secret already
 		// requires 2FA or this version asks for it.
@@ -462,12 +463,13 @@ func (h *Handlers) SetSecret(w http.ResponseWriter, r *http.Request) {
 		} else if cur {
 			need2FA = true
 		}
-		if !h.gate(w, r, approval.OpSet, agent, ns, *req.Name, deref(req.Purpose, ""), need2FA, deref(req.Purpose, ""), "write") {
+		var ok bool
+		if reqCtx, ok = h.gate(w, r, approval.OpSet, agent, ns, *req.Name, deref(req.Purpose, ""), need2FA, deref(req.Purpose, ""), "write"); !ok {
 			return
 		}
 	}
 	value := []byte(*req.Value)
-	err := h.Vault.SetSecret(r.Context(), vault.SetSecretRequest{
+	err := h.Vault.SetSecret(reqCtx, vault.SetSecretRequest{
 		Name:       *req.Name,
 		Namespace:  ns,
 		Agent:      agent,
@@ -791,17 +793,19 @@ func (h *Handlers) RevokeSecret(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	reqCtx := r.Context()
 	if h.gated[approval.OpRevoke] {
 		cur, err := h.Vault.Requires2FA(r.Context(), namespace, name)
 		if err != nil {
 			h.fail(w, r, err)
 			return
 		}
-		if !h.gate(w, r, approval.OpRevoke, agent, namespace, name, "", cur, "*", "revoke") {
+		var ok bool
+		if reqCtx, ok = h.gate(w, r, approval.OpRevoke, agent, namespace, name, "", cur, "*", "revoke"); !ok {
 			return
 		}
 	}
-	if err := h.Vault.RevokeSecret(r.Context(), namespace, name, agent); err != nil {
+	if err := h.Vault.RevokeSecret(reqCtx, namespace, name, agent); err != nil {
 		h.fail(w, r, maskHoneytoken(err, vault.RevokeDenied))
 		return
 	}
@@ -839,7 +843,7 @@ func (h *Handlers) Rotate(w http.ResponseWriter, r *http.Request) {
 		// Rotation is operator-only; the approver must be a DIFFERENT
 		// operator token. 2FA applies when a TOTP verifier is configured.
 		need2FA := h.Broker != nil && h.Broker.HasTOTP()
-		if !h.gate(w, r, approval.OpRotate, agent, "_admin", *req.Target, "rotate_"+*req.Target, need2FA, "", "") {
+		if _, ok := h.gate(w, r, approval.OpRotate, agent, "_admin", *req.Target, "rotate_"+*req.Target, need2FA, "", ""); !ok {
 			return
 		}
 	}
@@ -1065,7 +1069,7 @@ func (h *Handlers) ListRequests(w http.ResponseWriter, r *http.Request) {
 	pending := h.Broker.List()
 	out := make([]map[string]any, 0, len(pending))
 	for _, p := range pending {
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"request_id":  p.RequestID,
 			"agent":       p.Agent,
 			"namespace":   p.Namespace,
@@ -1075,7 +1079,14 @@ func (h *Handlers) ListRequests(w http.ResponseWriter, r *http.Request) {
 			"require_2fa": p.Require2FA,
 			// Python: time.time() float seconds.
 			"created_at": float64(p.CreatedAt.UnixNano()) / 1e9,
-		})
+		}
+		// For the operator only (this route is operator-scoped): the entry
+		// names a honeytoken. The agent's answers and the queue shape are
+		// identical to those for any other name (RGT-548).
+		if hit, err := h.Vault.IsHoneytoken(r.Context(), p.Namespace, p.SecretName); err == nil && hit {
+			entry["decoy"] = true
+		}
+		out = append(out, entry)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"requests": out})
 }

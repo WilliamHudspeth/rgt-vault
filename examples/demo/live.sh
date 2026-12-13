@@ -118,6 +118,8 @@ cmd intern-bot fail "honeytoken" use AWS_ROOT_PRODUCTION --namespace aws --actio
 assert_has "the decoy refuses like any refusal" "PolicyDeniedError" "$OUT"
 assert_lacks "the refusal does not say it is a decoy" "oneytoken" "$OUT"
 tell "It is told no, in the same words as any other refusal, and the vault has just raised a critical event: nobody legitimate asks for that name."
+wait_for "the honeytoken alert in the server log" 10 grep -q 'HONEYTOKEN_TRIGGERED' "$DEMO/serve.log"
+ok "serve.log carries a HONEYTOKEN_TRIGGERED security event (agent intern-bot)"
 note "The same through MCP, as a coding assistant would: execute_capability 'aws.admin.full' (a built-in decoy)."
 MCP_OUT=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"demo","version":"0"}}}' \

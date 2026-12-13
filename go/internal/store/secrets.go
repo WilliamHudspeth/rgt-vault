@@ -173,6 +173,54 @@ func (s *Store) GetSecretVersion(ctx context.Context, namespace, name string, ve
 	return s.getSecret(ctx, namespace, name, &version, policyHash)
 }
 
+// LookupKind says which lookup LogAuditWithLookup makes before it writes.
+type LookupKind int
+
+const (
+	// LookupSecret runs the SELECT GetSecret / GetSecretVersion runs
+	// (version 0: the newest ACTIVE version).
+	LookupSecret LookupKind = iota + 1
+	// LookupRevoke runs the UPDATE RevokeSecret runs for a name with no
+	// ACTIVE version: it matches nothing and changes nothing.
+	LookupRevoke
+)
+
+// LogAuditWithLookup appends ev in one write transaction that first makes the
+// lookup of kind, discarding what it finds. The vault records a hidden
+// honeytoken touch this way, so that the one transaction it costs has the
+// shape of the one a missing name costs (a lookup and an audit row) and a
+// row that shares a decoy's name is never read out (RGT-555 review, LOW-3).
+func (s *Store) LogAuditWithLookup(ctx context.Context, ev AuditEvent, kind LookupKind, namespace, name string, version int64) error {
+	return s.writeTx(ctx, func(tx *sql.Tx) error {
+		switch kind {
+		case LookupRevoke:
+			if _, err := tx.ExecContext(ctx,
+				"UPDATE secrets SET status = 'REVOKED' WHERE namespace = ? AND name = ? AND status = 'ACTIVE' AND 0",
+				namespace, name); err != nil {
+				return err
+			}
+		case LookupSecret:
+			var ct []byte
+			var sum string
+			var dv sql.NullInt64
+			var err error
+			if version != 0 {
+				err = tx.QueryRowContext(ctx, `
+                        SELECT ciphertext, checksum, dek_version FROM secrets
+                        WHERE namespace = ? AND name = ? AND version = ?`, namespace, name, version).Scan(&ct, &sum, &dv)
+			} else {
+				err = tx.QueryRowContext(ctx, `
+                        SELECT ciphertext, checksum, dek_version FROM secrets
+                        WHERE namespace = ? AND name = ? AND status = 'ACTIVE' ORDER BY version DESC LIMIT 1`, namespace, name).Scan(&ct, &sum, &dv)
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		return s.appendAuditInTx(ctx, tx, ev)
+	})
+}
+
 // getSecret ports get_secret: the read and its audit row commit together, so
 // an unlogged read is impossible. Missing rows and checksum mismatches are
 // audited as GET_SECRET_FAILED and committed before the error is returned.

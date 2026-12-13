@@ -3,9 +3,11 @@ package vault
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers/providerstest"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/validation"
 )
@@ -293,5 +295,86 @@ func TestHoneytokenHiddenTakesTheCourseOfAMissingName(t *testing.T) {
 	}
 	if _, _, err := v.store.GetSecret(ctx, "open", "decoy", ""); err != nil {
 		t.Fatalf("a hidden decoy revoke changed a row: %v", err)
+	}
+}
+
+// A secret row that shares a decoy's name (an import can produce one;
+// AddHoneytoken refuses it, the raw store call does not) must never be
+// handed out, hashed, or revoked by a hidden decoy request (review LOW-5).
+func TestHoneytokenHiddenNeverServesARowUnderADecoyName(t *testing.T) {
+	ctx := WithDecoysHidden(context.Background())
+	v, _ := newVault(t, allowAllPolicy)
+	set(t, v, "prod", "shared", "real-value")
+	if err := v.store.AddHoneytoken(ctx, "prod", "shared"); err != nil { // after the secret exists
+		t.Fatal(err)
+	}
+	err := v.Lease(ctx, LeaseRequest{Name: "shared", Namespace: "prod", Agent: "bot", Purpose: "p"},
+		func(b []byte) error { t.Fatalf("a decoy leased %q", b); return nil })
+	if !errors.Is(err, ErrNotFound) || errors.Is(err, ErrHoneytoken) {
+		t.Fatalf("lease: %v, want ErrNotFound", err)
+	}
+	for _, ver := range []int64{0, 1} {
+		err = v.Lease(ctx, LeaseRequest{Name: "shared", Namespace: "prod", Agent: "bot", Purpose: "p", Version: ver},
+			func([]byte) error { t.Fatal("leased"); return nil })
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("lease version %d: %v", ver, err)
+		}
+		if fp, err := v.Fingerprint(ctx, "prod", "shared", ver); !errors.Is(err, ErrNotFound) || fp != "" {
+			t.Fatalf("fingerprint version %d: %q, %v", ver, fp, err)
+		}
+	}
+	if err := v.RevokeSecret(ctx, "prod", "shared", "bot"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := v.store.GetSecret(context.Background(), "prod", "shared", ""); err != nil {
+		t.Fatalf("the hidden revoke changed the row: %v", err)
+	}
+	// Without the mark the same requests are plain honeytoken refusals.
+	err = v.Lease(context.Background(), LeaseRequest{Name: "shared", Namespace: "prod", Agent: "bot", Purpose: "p"},
+		func([]byte) error { t.Fatal("leased"); return nil })
+	if !errors.Is(err, ErrHoneytoken) {
+		t.Fatalf("unhidden lease: %v", err)
+	}
+}
+
+// A hidden decoy writes one HONEYTOKEN_TRIGGERED row and no other audit row
+// than a missing name does (denied: one row; allowed: the lookup's none, here
+// none), and raises the alert once; WithHoneytokenRecorded skips both the
+// second row and the second alert (review LOW-2 and the double-row nit).
+func TestHoneytokenAlertAndRecordedMark(t *testing.T) {
+	var trips []HoneytokenTrip
+	prov := providerstest.NewMemory()
+	v := openT(t, Config{
+		DBPath: filepath.Join(t.TempDir(), "v", "vault.db"), Provider: prov, PolicyYAML: allowAllPolicy,
+		OnHoneytoken: func(_ context.Context, tr HoneytokenTrip) { trips = append(trips, tr) },
+	})
+	ctx := WithDecoysHidden(context.Background())
+	if err := v.AddHoneytoken(ctx, "prod", "decoy"); err != nil {
+		t.Fatal(err)
+	}
+	_ = v.RevokeSecret(ctx, "prod", "decoy", "bot")
+	_ = v.Lease(ctx, LeaseRequest{Name: "decoy", Namespace: "prod", Agent: "bot", Purpose: "p"}, func([]byte) error { return nil })
+	_, _ = v.Fingerprint(ctx, "prod", "decoy", 0)
+	if len(trips) != 3 || trips[0] != (HoneytokenTrip{"prod", "decoy", "bot", "revoke"}) ||
+		trips[1].Purpose != "p" || trips[2].Purpose != "fingerprint" {
+		t.Fatalf("alerts = %+v", trips)
+	}
+	if n := countHoney(auditRows(t, v)); n != 3 {
+		t.Fatalf("rows = %d", n)
+	}
+	// Already recorded by an earlier step: no new row, no new alert.
+	rec := WithHoneytokenRecorded(ctx)
+	_ = v.RevokeSecret(rec, "prod", "decoy", "bot")
+	err := v.SetSecret(rec, SetSecretRequest{Name: "decoy", Namespace: "prod", Agent: "bot", Value: []byte("x")})
+	if !errors.Is(err, ErrHoneytoken) {
+		t.Fatalf("set: %v", err)
+	}
+	if len(trips) != 3 || countHoney(auditRows(t, v)) != 3 {
+		t.Fatalf("a recorded request tripped again: %d alerts, %d rows", len(trips), countHoney(auditRows(t, v)))
+	}
+	// An alert-off context writes the row, leaves the alert to the caller.
+	_ = v.RevokeSecret(WithoutHoneytokenAlert(ctx), "prod", "decoy", "bot")
+	if len(trips) != 3 || countHoney(auditRows(t, v)) != 4 {
+		t.Fatalf("alert-off: %d alerts, %d rows", len(trips), countHoney(auditRows(t, v)))
 	}
 }

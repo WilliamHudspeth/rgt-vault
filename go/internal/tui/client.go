@@ -297,6 +297,8 @@ type PendingRequest struct {
 	Action     string  `json:"action"`
 	Require2FA bool    `json:"require_2fa"`
 	CreatedAt  float64 `json:"created_at"`
+	// Decoy: the secret is a honeytoken (shown to the operator only).
+	Decoy bool `json:"decoy,omitempty"`
 }
 
 // ListRequests returns the pending approval requests, oldest first, using the

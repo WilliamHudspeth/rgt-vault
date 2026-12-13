@@ -106,8 +106,15 @@ still trips it, and refuses the operation. Every vault entry point that takes a 
 
 Python tripped on lease and fingerprint only; revoke and set are Go-only additions (the Python line is frozen).
 While the vault is frozen, the freeze gate records the same row for all five named routes before it answers 503.
-With approval required for set or revoke, a decoy is never parked in the operator's queue: like a policy denial
-it is refused at once.
+With approval required (reads under `--require-approval`, or `--require-approval-for set|revoke`), a decoy is parked
+in the operator's queue like any other name, so the wait cannot tell it apart; the wire trips first, and the
+`requests list` entry (CLI, TUI, `GET /v1/requests`, operator scope only) is flagged as a decoy. After approval a
+decoy `set` is refused (it stores nothing), a decoy `revoke` is a no-op, and a decoy lease or `use` is "not found".
+Only an operation the policy would deny is refused without waiting, as for any name.
+
+A touch of a decoy writes the `HONEYTOKEN_TRIGGERED` audit row **and** raises a security event of the same name
+(the `security event HONEYTOKEN_TRIGGERED` line in the serve log, and `--security-webhook`), at most one per agent
+and decoy per 10 seconds, the rest counted in the next one. The audit row alone is written by the offline CLI.
 
 A decoy's answer is not an oracle (RGT-555). After tripping the wire the vault answers what the route would answer
 if the decoy did not exist, with the same status, class, message and headers (only the incident id differs): for an
@@ -116,8 +123,9 @@ agent the policy denies, the route's own denial; for an agent the policy allows,
 nothing). A policy decision never depends on the secret's name, so answering a 403 to an allowed agent would have
 singled the decoy out. **`set` is the exception**: a write cannot pretend, so it answers `403 PolicyDeniedError`
 (the text of a denied write) and stores nothing; an agent the policy allows to write can tell a decoy by that.
-A denied fingerprint probe of a decoy trips the wire too (before the 404). A decoy revoke under
-`--require-approval-for revoke` is parked like any revoke, but the wire trips at once. The audit row is the alarm.
+A denied fingerprint probe of a decoy trips the wire too (before the 404). The time a hit takes is
+within noise of the time a missing name or a plain denial takes: a single request tells them apart no better than
+a coin flip (51-56% over 5,000 interleaved requests per case; `RGT_TIMING=1 go test -run TestHoneytokenTimingMeasurement`).
 
 ## Blast Radius Reduction
 A stolen capability token only authorizes one specific action, bound to specific parameters, for a limited time. A stolen token cannot be used to extract the underlying secret, and an agent with arbitrary code execution cannot dump the secret because it never crosses the vault boundary.

@@ -1,3 +1,5 @@
+//go:build unix
+
 package vault
 
 // RGT-549 torture tests (from the security review of PR #88): many real
@@ -118,6 +120,21 @@ func runRound(t *testing.T, dir string, n, sets int, killFrac float64, rng *rand
 		}(c)
 		children[i] = c
 	}
+	// Freeze a fraction for 0-80 ms at a random moment around the open
+	// (SIGSTOP/SIGCONT): a process paused between its look at keychain.json
+	// and its next step is what exposed the pre-fix ordering.
+	for _, c := range children {
+		if rng.Float64() < 0.5 {
+			at := time.Until(start) + time.Duration(rng.Intn(60000))*time.Microsecond
+			pause := time.Duration(rng.Intn(80000)) * time.Microsecond
+			go func(c *tchild, at, pause time.Duration) {
+				time.Sleep(at)
+				_ = c.cmd.Process.Signal(syscall.SIGSTOP)
+				time.Sleep(pause)
+				_ = c.cmd.Process.Signal(syscall.SIGCONT)
+			}(c, at, pause)
+		}
+	}
 	// Kill a fraction at random moments around the open.
 	for _, c := range children {
 		if rng.Float64() < killFrac {
@@ -229,7 +246,7 @@ func TestConcurrentTortureKill9(t *testing.T) {
 		totalKilled += killed
 		totalFailed += len(failed)
 		for _, f := range failed {
-			t.Logf("round %d non-kill failure: %s", r, f)
+			t.Errorf("round %d: an opener that was not killed failed: %s", r, f)
 		}
 		verifyRound(t, dir, ok)
 		// A second wave on the same (possibly half-made) vault, no kills.
@@ -240,6 +257,9 @@ func TestConcurrentTortureKill9(t *testing.T) {
 		verifyRound(t, dir, append(ok, ok2...))
 	}
 	t.Logf("killed %d, non-kill failures %d", totalKilled, totalFailed)
+	if totalFailed != 0 {
+		t.Fatalf("%d openers that were not killed failed", totalFailed)
+	}
 }
 
 // Focused: openers spread over the window in which the first winner creates

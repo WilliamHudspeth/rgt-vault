@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/actions"
@@ -436,6 +438,10 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 	}
 
 	cfg := vault.Config{
+		// A touch of a decoy secret is audited by the vault and alerted here:
+		// a Critical-class security event, coalesced per agent and decoy
+		// (the alert, like the honey capability's, must not be floodable).
+		OnHoneytoken:  newHoneytokenAlerter(alerts),
 		DBPath:        dbPath,
 		Provider:      prov,
 		PolicyYAML:    policyYAML,
@@ -583,4 +589,52 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// honeytokenAlertWindow: one alert per (agent, decoy) per window; the rest
+// are counted in the next alert.
+const honeytokenAlertWindow = 10 * time.Second
+
+// newHoneytokenAlerter returns the vault.Config.OnHoneytoken callback that
+// raises a HONEYTOKEN_TRIGGERED security event (the audit row is the vault's).
+func newHoneytokenAlerter(n approval.Notifier) func(context.Context, vault.HoneytokenTrip) {
+	type entry struct {
+		last       time.Time
+		suppressed int
+	}
+	var (
+		mu sync.Mutex
+		m  = map[string]*entry{}
+	)
+	return func(ctx context.Context, t vault.HoneytokenTrip) {
+		key := t.Agent + "\x00" + t.Namespace + "/" + t.Name
+		now := time.Now()
+		mu.Lock()
+		e := m[key]
+		if e != nil && now.Sub(e.last) < honeytokenAlertWindow {
+			e.suppressed++
+			mu.Unlock()
+			return
+		}
+		if len(m) > 4096 { // bound the table: forget what is out of its window
+			for k, old := range m {
+				if now.Sub(old.last) >= honeytokenAlertWindow {
+					delete(m, k)
+				}
+			}
+		}
+		suppressed := 0
+		if e != nil {
+			suppressed = e.suppressed
+		}
+		m[key] = &entry{last: now}
+		mu.Unlock()
+		detail := "honeytoken " + t.Namespace + "/" + t.Name + " touched (purpose " + handlers.LogSafe(t.Purpose) + ")"
+		if suppressed > 0 {
+			detail += "; " + strconv.Itoa(suppressed) + " more suppressed"
+		}
+		n.Notify(context.WithoutCancel(ctx), approval.Event{
+			Kind: approval.EventKind("HONEYTOKEN_TRIGGERED"), Agent: t.Agent, Detail: detail, Time: now,
+		})
+	}
 }
