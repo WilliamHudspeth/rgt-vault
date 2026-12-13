@@ -267,7 +267,7 @@ func TestLogFileConcurrentRequestsAndReopen(t *testing.T) {
 			}
 		}()
 	}
-	reopenLogFile(t, r) // SIGHUP where available
+	reopenLogFile(t, logPath) // SIGHUP where available
 	wg.Wait()
 	r.stop()
 	raw, err := os.ReadFile(logPath)
