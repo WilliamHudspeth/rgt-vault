@@ -1,7 +1,7 @@
 # Threat Model
 
 This document states, in concrete terms, what `rgt-vault` defends against and
-what it does not. It complements [SECURITY.md](../SECURITY.md), which holds the
+what it does not. It complements [SECURITY.md](../../.github/SECURITY.md), which holds the
 formal guarantees and the disclosure process. When the two disagree, SECURITY.md
 governs.
 
@@ -10,7 +10,8 @@ governs.
 1. **Secret plaintext** (API keys, tokens, passwords) — highest value.
 2. **Data Encryption Key (DEK)** — decrypts all secrets; in memory only.
 3. **Master secret** — root of trust; held by the OS-native store.
-4. **Audit log integrity** — evidence of access.
+4. **Audit log integrity** — evidence of access. Tamper-*evident* only, not tamper-proof: see the
+   audit rows in [Attacker scenarios](#attacker-scenarios-considered).
 
 ## Trust boundaries
 
@@ -41,7 +42,8 @@ root on the host — everything to the right then becomes readable.
   which agent/purpose can read which namespace; honeytokens turn probing into a
   loud, logged `HONEYTOKEN_TRIGGERED` event; rate limits cap mass extraction.
 - **Rogue or buggy agents.** Default-deny authorization; explicit `deny` wins;
-  every access is recorded in a tamper-evident, hash-chained audit log.
+  every access is recorded in a hash-chained audit log that shows edits made without
+  rewriting the chain (it does not stop, or detect, a rewritten chain; see below).
 - **Accidental disclosure.** Secrets are leased in a buffer the vault wipes;
   the API never returns plaintext to general callers, and the DB stores only
   ciphertext.
@@ -95,8 +97,9 @@ What it does not cover:
   use. Honeytokens, rate limits, and the audit log raise the odds of detection
   but do not prevent access.
 - **Memory disclosure of *copies*.** The vault wipes its own buffer; plaintext
-  the caller copies into `str`/`bytes` is not wiped and may be recoverable from
-  a dump until GC.
+  the caller copies out of it (a Go `string`, such as the `Authorization` header an HTTP
+  action builds, or a Python `str`/`bytes`) is not wiped and may be recoverable from a dump
+  until it is collected.
 - **Full-backup rollback.** Restoring a matched old `vault.db` + `keychain.json`
   pair is not detected (the epoch lives in the rolled-back DB).
 
@@ -120,7 +123,8 @@ What it does not cover:
 | Compromised agent reads a honeytoken | Blocked + critical audit event |
 | Compromised agent mass-reads secrets | Throttled by rate limiter + logged |
 | Attacker edits a ciphertext row | GCM auth fails on read |
-| Attacker edits an audit row without rewriting the chain | `verify_audit_chain()` / `rgt-vault verify-audit` fails (`TAMPERED`). Not detected: an attacker who can write the database rewrites the chain (the hashes are unkeyed) or drops the newest rows, because the chain head is not anchored outside the database |
+| Attacker edits, inserts or removes an audit row **without** rewriting the chain | Detected: `rgt-vault verify-audit` (the Python line's `verify_audit_chain()`) reports `TAMPERED` (exit 2) |
+| Attacker who can write the database (the vault's own account, root) rewrites the chain, replaces `audit_logs` with a new valid chain, or drops the newest rows | **Not detected:** `verify-audit` still says `OK`. The hashes are not keyed or signed and the chain head is not recorded outside the database (external anchoring is only planned, [ADR-0003](../adr/ADR-0003-audit-chain-design.md)). Copy the last row's `entry_hash` somewhere that account cannot write if you need more |
 | Attacker brute-forces capability tokens | Per-agent failed-verification cap (100/hr) locks the agent out; `CAPABILITY_DENIED` audit event (RGT-277) |
 | Attacker points a provider/client at a cloud-metadata URL | SSRF guard rejects link-local/metadata IPs (169.254.0.0/16, fe80::/10); non-loopback needs explicit opt-in (RGT-109 Python, RGT-197 Go) |
 | Attacker with root on the host | Game over (out of scope) |
