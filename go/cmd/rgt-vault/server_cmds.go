@@ -30,6 +30,7 @@ func runMCP(host string, rt http.RoundTripper, token, agent string, in io.Reader
 func runTUI(host string, rt http.RoundTripper, token, namespace string) error {
 	client := tui.NewHTTPClient(host, token)
 	client.SetTransport(rt)
+	tui.DetectBackground()
 	m := tui.New(client, namespace)
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	_, err := p.Run()
