@@ -610,7 +610,7 @@ func (v *Vault) reloadKeys(ctx context.Context) error {
 	if v.broken != nil {
 		return v.usable()
 	}
-	fail := func(err error) error {
+	reloadFailed := func(err error) error {
 		return newErr([]error{ErrStaleHandle, ErrInconsistent}, err,
 			"vault: this handle is stale (another process rotated keys) and its keys could not be reloaded: %v. Retry, or re-open the vault", err)
 	}
@@ -628,13 +628,13 @@ func (v *Vault) reloadKeys(ctx context.Context) error {
 		dbEpoch, err := readEpoch(ctx, v.aux)
 		if err != nil {
 			v.keyEpoch = oldEpoch
-			return fail(err)
+			return reloadFailed(err)
 		}
 		v.keyEpoch = dbEpoch
 		keychain.Wipe(master)
 		if master, err = v.provider.GetMasterSecret(); err != nil {
 			v.keyEpoch = oldEpoch
-			return fail(err)
+			return reloadFailed(err)
 		}
 		km = keychain.New(v.keychainPath)
 		dek, err = km.Load(master, v.vaultID, dbEpoch)
@@ -652,14 +652,14 @@ func (v *Vault) reloadKeys(ctx context.Context) error {
 		if errors.Is(err, keychain.ErrRollback) {
 			err = errors.New("keychain.json and the database disagree on the key epoch; another process may be mid-rotation")
 		}
-		return fail(err)
+		return reloadFailed(err)
 	}
 	if r, ok := v.provider.(MasterRecovery); ok {
 		if err := r.ConfirmMasterSecret(v.vaultID, master); err != nil {
 			_ = km.Close()
 			keychain.Wipe(dek)
 			v.keyEpoch = oldEpoch
-			return fail(err)
+			return reloadFailed(err)
 		}
 	}
 	keychain.Wipe(v.dek)
