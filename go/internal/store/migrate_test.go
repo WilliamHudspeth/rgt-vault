@@ -21,7 +21,9 @@ var errSeamCrash = errors.New("simulated crash")
 
 func rawOpen(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	// synchronous=OFF: the helper databases are scratch files, and an fsync
+	// per statement made building them most of the suite's run time.
+	db, err := sql.Open("sqlite", path+"?_pragma=synchronous(OFF)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,6 +409,13 @@ func TestCrashSeamEveryStatementBoundary(t *testing.T) {
 			if v < 1 {
 				continue
 			}
+			// By default: the direct predecessor of each migration and the
+			// brand-new file (a crash in migration v after earlier migrations
+			// committed in the same process adds nothing new). RGT_STORE_LONG=1
+			// runs every older start version too.
+			if os.Getenv("RGT_STORE_LONG") == "" && start != v-1 && start != -1 {
+				continue
+			}
 			t.Run(fmt.Sprintf("start%d/migration%d", start, v), func(t *testing.T) {
 				// Crashing before the first statement is the "before" state.
 				atStart := crashOnce(t, start, v, 0)
@@ -507,6 +516,9 @@ func legacyApply(t *testing.T, path string, v, n int, record bool) {
 
 func TestRepairOfDatabaseLeftHalfMigratedByEarlierBuild(t *testing.T) {
 	ms, _ := migrations()
+	for s := 0; s <= 4; s++ {
+		referenceDump(t, s) // fill the cache before the parallel subtests
+	}
 	for _, m := range ms {
 		stmts, _ := splitMigration(m.sql)
 		counts := []int{}
@@ -519,6 +531,7 @@ func TestRepairOfDatabaseLeftHalfMigratedByEarlierBuild(t *testing.T) {
 		}
 		for _, n := range counts {
 			t.Run(fmt.Sprintf("migration%d/statements%d", m.version, n), func(t *testing.T) {
+				t.Parallel()
 				start := m.version - 1
 				path := filepath.Join(t.TempDir(), "vault.db")
 				buildAt(t, path, start)

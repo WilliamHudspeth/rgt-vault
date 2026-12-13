@@ -94,6 +94,9 @@ func (s *Store) applyMigrations(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := checkNotNewer(ms, applied); err != nil {
+		return err
+	}
 	if !anyPending(ms, applied) {
 		return nil
 	}
@@ -108,6 +111,9 @@ func (s *Store) applyMigrations(ctx context.Context) error {
 	}
 	defer unlock()
 	if applied, err = appliedMigrations(ctx, conn); err != nil {
+		return err
+	}
+	if err := checkNotNewer(ms, applied); err != nil {
 		return err
 	}
 	for _, m := range ms {
@@ -188,9 +194,11 @@ func (s *Store) applyOne(ctx context.Context, conn *sql.Conn, m migration) (err 
 		if err := hook(i); err != nil {
 			return migErr(err)
 		}
-		skip, note, err := alreadyEffected(ctx, tx, st)
-		if err != nil {
-			return migErr(err)
+		skip, note := false, ""
+		if m.version <= maxRepairVersion {
+			if skip, note, err = alreadyEffected(ctx, tx, st); err != nil {
+				return migErr(err)
+			}
 		}
 		if skip {
 			notes = append(notes, note)
@@ -259,6 +267,27 @@ func appliedMigrations(ctx context.Context, conn *sql.Conn) (map[int]bool, error
 	return applied, nil
 }
 
+// checkNotNewer refuses a database written by a newer build: running this
+// build's older view of the schema against it could corrupt it. Nothing has
+// been written when this fails.
+func checkNotNewer(ms []migration, applied map[int]bool) error {
+	known, newest := 0, 0
+	for _, m := range ms {
+		if m.version > known {
+			known = m.version
+		}
+	}
+	for v := range applied {
+		if v > newest {
+			newest = v
+		}
+	}
+	if newest > known {
+		return fmt.Errorf("store: database schema version %d is newer than this build (knows up to %d); upgrade rgt-vault, do not open it with this build", newest, known)
+	}
+	return nil
+}
+
 func anyPending(ms []migration, applied map[int]bool) bool {
 	for _, m := range ms {
 		if !applied[m.version] {
@@ -270,8 +299,15 @@ func anyPending(ms []migration, applied map[int]bool) bool {
 
 // --- repair of half-migrated databases -----------------------------------
 
+// maxRepairVersion is the newest migration an earlier (non-atomic) build could
+// have left half applied. Only these skip an ALTER whose column exists; for a
+// later migration a duplicate column is a real error, never silently skipped.
+const maxRepairVersion = 5
+
+const ident = `(?:"([^"]+)"|` + "`([^`]+)`" + `|\[([^\]]+)\]|(\w+))`
+
 var addColumnRE = regexp.MustCompile(
-	`(?is)^ALTER\s+TABLE\s+(?:"([^"]+)"|` + "`([^`]+)`" + `|\[([^\]]+)\]|(\w+))\s+ADD\s+(?:COLUMN\s+)?(?:"([^"]+)"|` + "`([^`]+)`" + `|\[([^\]]+)\]|(\w+))`)
+	`(?is)^ALTER\s+TABLE\s+(?:` + ident + `\s*\.\s*)?` + ident + `\s+ADD\s+(?:COLUMN\s+)?` + ident)
 
 func firstNonEmpty(ss ...string) string {
 	for _, s := range ss {
@@ -289,9 +325,17 @@ func alreadyEffected(ctx context.Context, tx *sql.Tx, st string) (bool, string, 
 	if m == nil {
 		return false, "", nil
 	}
-	table := firstNonEmpty(m[1], m[2], m[3], m[4])
-	col := firstNonEmpty(m[5], m[6], m[7], m[8])
-	cols, err := tableColumns(ctx, tx, table)
+	schema := firstNonEmpty(m[1], m[2], m[3], m[4])
+	table := firstNonEmpty(m[5], m[6], m[7], m[8])
+	col := firstNonEmpty(m[9], m[10], m[11], m[12])
+	var cols map[string]bool
+	var err error
+	if schema != "" {
+		cols, err = tableColumnsIn(ctx, tx, schema, table)
+		table = schema + "." + table
+	} else {
+		cols, err = tableColumns(ctx, tx, table)
+	}
 	if err != nil {
 		return false, "", err
 	}
@@ -304,7 +348,19 @@ func alreadyEffected(ctx context.Context, tx *sql.Tx, st string) (bool, string, 
 // tableColumns returns the lower-cased column names of table (empty when the
 // table does not exist).
 func tableColumns(ctx context.Context, tx *sql.Tx, table string) (map[string]bool, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT name FROM pragma_table_info(?)", table)
+	return tableColumnsIn(ctx, tx, "", table)
+}
+
+// tableColumnsIn is tableColumns for a table in an explicit schema ("main",
+// an attached database); schema "" is the default lookup.
+func tableColumnsIn(ctx context.Context, tx *sql.Tx, schema, table string) (map[string]bool, error) {
+	var rows *sql.Rows
+	var err error
+	if schema == "" {
+		rows, err = tx.QueryContext(ctx, "SELECT name FROM pragma_table_info(?)", table)
+	} else {
+		rows, err = tx.QueryContext(ctx, "SELECT name FROM pragma_table_info(?, ?)", table, schema)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("table_info(%s): %w", table, err)
 	}
@@ -358,26 +414,84 @@ func preflight0002(ctx context.Context, tx *sql.Tx) (bool, []string, error) {
 		}
 		return true, []string{"namespace layout already present (left by an earlier build): recorded without re-running"}, nil
 	case cols["is_current"] && !cols["secret_id"]:
+		// Pending. An interrupted rebuild may have left its new tables behind.
+		// They are dropped only when they hold nothing the live table lacks.
 		var notes []string
-		for _, l := range []struct{ table, drop string }{
-			{"secrets_new", "DROP TABLE secrets_new"},
-			{"honeytokens_new", "DROP TABLE honeytokens_new"},
+		for _, l := range []struct{ table, live, key, count, missing, drop string }{
+			{"secrets_new", "secrets", "id",
+				"SELECT COUNT(*) FROM secrets_new",
+				"SELECT COUNT(*) FROM secrets_new WHERE id IS NULL OR id NOT IN (SELECT id FROM secrets)",
+				"DROP TABLE secrets_new"},
+			{"honeytokens_new", "honeytokens", "name",
+				"SELECT COUNT(*) FROM honeytokens_new",
+				"SELECT COUNT(*) FROM honeytokens_new WHERE name IS NULL OR name NOT IN (SELECT name FROM honeytokens)",
+				"DROP TABLE honeytokens_new"},
 		} {
-			var n int
-			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", l.table).Scan(&n); err != nil {
+			exists, err := tableExists(ctx, tx, l.table)
+			if err != nil {
 				return false, nil, err
 			}
-			if n > 0 {
-				if _, err := tx.ExecContext(ctx, l.drop); err != nil {
-					return false, nil, err
-				}
-				notes = append(notes, "dropped leftover table "+l.table+" from an interrupted rebuild")
+			if !exists {
+				continue
 			}
+			orphans, err := rowsMissingFrom(ctx, tx, l.table, l.key, l.count, l.missing)
+			if err != nil {
+				return false, nil, err
+			}
+			if orphans > 0 {
+				return false, nil, fmt.Errorf("cannot repair: leftover table %s holds %d row(s) that %s does not; not dropping them, restore vault.db from a backup or copy the rows out by hand", l.table, orphans, l.live)
+			}
+			if _, err := tx.ExecContext(ctx, l.drop); err != nil {
+				return false, nil, err
+			}
+			notes = append(notes, "dropped leftover table "+l.table+" (no row the live table lacks) from an interrupted rebuild")
 		}
 		return false, notes, nil
+	case len(cols) == 0:
+		if exists, err := tableExists(ctx, tx, "secrets_new"); err != nil {
+			return false, nil, err
+		} else if exists {
+			var n int
+			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM secrets_new").Scan(&n); err != nil {
+				return false, nil, err
+			}
+			return false, nil, fmt.Errorf("cannot repair: table secrets is missing but secrets_new exists with %d row(s): a table rebuild was interrupted after the old table was dropped; the data is in secrets_new; restore vault.db from a backup", n)
+		}
+		return false, nil, errors.New("cannot repair: table secrets is missing; restore vault.db from a backup")
 	default:
 		return false, nil, fmt.Errorf("cannot repair: table secrets has columns %s, which is neither the pre-0002 layout (is_current) nor the post-0002 layout (secret_id); restore vault.db from a backup", columnList(cols))
 	}
+}
+
+func tableExists(ctx context.Context, tx *sql.Tx, name string) (bool, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", name).Scan(&n)
+	return n > 0, err
+}
+
+// rowsMissingFrom counts rows of leftover whose key is not in the live table
+// (missingQ), after countQ for the total. A leftover without the key column
+// counts every row as missing: nothing is dropped on a guess.
+func rowsMissingFrom(ctx context.Context, tx *sql.Tx, leftover, key, countQ, missingQ string) (int, error) {
+	var total int
+	if err := tx.QueryRowContext(ctx, countQ).Scan(&total); err != nil {
+		return 0, err
+	}
+	if total == 0 {
+		return 0, nil
+	}
+	cols, err := tableColumns(ctx, tx, leftover)
+	if err != nil {
+		return 0, err
+	}
+	if !cols[key] {
+		return total, nil
+	}
+	var n int
+	if err := tx.QueryRowContext(ctx, missingQ).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // --- statement splitting -------------------------------------------------
