@@ -222,7 +222,7 @@ func (b *builtins) requestHeaders(params map[string]any) (map[string]string, err
 func (b *builtins) planGet(params map[string]any) (*outReq, error) {
 	url, ok := params["url"].(string)
 	if !ok || url == "" {
-		return nil, execErr("'url' is required and must be a string.")
+		return nil, rejectErr("'url' is required and must be a string.")
 	}
 	h, err := b.requestHeaders(params)
 	if err != nil {
@@ -237,7 +237,7 @@ func (b *builtins) planGet(params map[string]any) (*outReq, error) {
 func (b *builtins) planPost(params map[string]any) (*outReq, error) {
 	url, ok := params["url"].(string)
 	if !ok || url == "" {
-		return nil, execErr("'url' is required and must be a string.")
+		return nil, rejectErr("'url' is required and must be a string.")
 	}
 	h, err := b.requestHeaders(params)
 	if err != nil {
@@ -251,11 +251,11 @@ func (b *builtins) planPost(params map[string]any) (*outReq, error) {
 	default:
 		body, err = json.Marshal(v)
 		if err != nil {
-			return nil, execErr("'body' is not JSON-serialisable.")
+			return nil, rejectErr("'body' is not JSON-serialisable.")
 		}
 	}
 	if int64(len(body)) > b.cfg.MaxRequestBytes {
-		return nil, execErr("Request body exceeds %d bytes.", b.cfg.MaxRequestBytes)
+		return nil, rejectErr("Request body exceeds %d bytes.", b.cfg.MaxRequestBytes)
 	}
 	if _, err := b.eps["http_post_with_auth"].guard.CheckURL(url); err != nil {
 		return nil, guardOrGeneric(err)
@@ -272,7 +272,7 @@ func guardOrGeneric(err error) error {
 	if m := mapGuard(err); m != nil {
 		return m
 	}
-	return execErr("'url' is not acceptable.")
+	return rejectErr("'url' is not acceptable.")
 }
 
 func (b *builtins) httpGet(ctx context.Context, secret []byte, params map[string]any) (map[string]any, error) {
@@ -301,59 +301,59 @@ type chatBody struct {
 func (b *builtins) planOpenAI(params map[string]any) (*outReq, error) {
 	model, _ := params["model"].(string)
 	if model == "" {
-		return nil, execErr("'model' is required and must be a string.")
+		return nil, rejectErr("'model' is required and must be a string.")
 	}
 	messages, ok := params["messages"].([]any)
 	if !ok {
-		return nil, execErr("'messages' is required and must be a list.")
+		return nil, rejectErr("'messages' is required and must be a list.")
 	}
 	if len(messages) == 0 {
-		return nil, execErr("'messages' must not be empty.")
+		return nil, rejectErr("'messages' must not be empty.")
 	}
 	for i, m := range messages {
 		msg, ok := m.(map[string]any)
 		if !ok {
-			return nil, execErr("'messages[%d]' must be a JSON object with 'role' and 'content' keys.", i)
+			return nil, rejectErr("'messages[%d]' must be a JSON object with 'role' and 'content' keys.", i)
 		}
 		if role, _ := msg["role"].(string); role == "" {
-			return nil, execErr("'messages[%d].role' is required and must be a non-empty string.", i)
+			return nil, rejectErr("'messages[%d].role' is required and must be a non-empty string.", i)
 		}
 		switch msg["content"].(type) {
 		case string, []any:
 		default:
-			return nil, execErr("'messages[%d].content' is required and must be a string or list.", i)
+			return nil, rejectErr("'messages[%d].content' is required and must be a string or list.", i)
 		}
 	}
 	body := chatBody{Model: model, Messages: messages}
 	if v, present := params["max_tokens"]; present && v != nil {
 		n, ok := asInt64(v)
 		if !ok {
-			return nil, execErr("'max_tokens' must be an integer if provided.")
+			return nil, rejectErr("'max_tokens' must be an integer if provided.")
 		}
 		if n <= 0 || n > 1_000_000 {
-			return nil, execErr("'max_tokens' must be an integer between 1 and 1,000,000.")
+			return nil, rejectErr("'max_tokens' must be an integer between 1 and 1,000,000.")
 		}
 		body.MaxTokens = &n
 	}
 	if v, present := params["temperature"]; present && v != nil {
 		f, ok := asFloat64(v)
 		if !ok {
-			return nil, execErr("'temperature' must be a number if provided.")
+			return nil, rejectErr("'temperature' must be a number if provided.")
 		}
 		if f < 0.0 || f > 2.0 || math.IsNaN(f) {
-			return nil, execErr("'temperature' must be between 0.0 and 2.0 inclusive.")
+			return nil, rejectErr("'temperature' must be between 0.0 and 2.0 inclusive.")
 		}
 		body.Temperature = &f
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return nil, execErr("'messages' is not JSON-serialisable.")
+		return nil, rejectErr("'messages' is not JSON-serialisable.")
 	}
 	base := DefaultOpenAIBaseURL
 	if v, present := params["base_url"]; present {
 		s, ok := v.(string)
 		if !ok {
-			return nil, execErr("'base_url' must be a string if provided.")
+			return nil, rejectErr("'base_url' must be a string if provided.")
 		}
 		base = s
 	}
@@ -363,7 +363,7 @@ func (b *builtins) planOpenAI(params map[string]any) (*outReq, error) {
 		return nil, guardOrGeneric(err)
 	}
 	if strings.ContainsAny(base, "?#") || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
-		return nil, execErr("'base_url' must not contain a query or fragment.")
+		return nil, rejectErr("'base_url' must not contain a query or fragment.")
 	}
 	full := strings.TrimRight(base, "/") + "/v1/chat/completions"
 	return &outReq{

@@ -72,9 +72,10 @@ func RegisterBuiltins(r *Registry, actions ActionRegistry) error {
 		Name: UseCapability,
 		Description: "Lease a stored secret and run a registered v0.2 action against it. " +
 			"Bridges legacy server-side actions into the capability model.",
-		Versions: []int{1},
-		Schema:   ParamList{"secret_name", "namespace", "action", "params"},
-		Handler:  useHandler(actions),
+		Versions:      []int{1},
+		Schema:        ParamList{"secret_name", "namespace", "action", "params"},
+		Handler:       useHandler(actions),
+		LeasesSecrets: true,
 	})
 }
 
@@ -142,12 +143,12 @@ func useHandler(actions ActionRegistry) Handler {
 			Name:      secretName,
 			Namespace: namespace,
 			Agent:     c.AgentID,
-			Purpose:   "capability:" + c.Capability,
+			Purpose:   CapabilityPurpose(c.Capability),
 		}, func(secret []byte) error {
 			// RGT-523: name the secret for the destination check, with
 			// exactly the values passed to Lease above.
 			actx := actionspkg.WithSecretUse(ctx, actionspkg.SecretUse{
-				Agent: c.AgentID, Namespace: namespace, Name: secretName, Purpose: "capability:" + c.Capability,
+				Agent: c.AgentID, Namespace: namespace, Name: secretName, Purpose: CapabilityPurpose(c.Capability),
 			})
 			r, rerr := act.Run(actx, secret, params)
 			if rerr != nil {

@@ -37,7 +37,7 @@ func (s Spec) ValidateParams(params map[string]any) error {
 		sort.Strings(unknown)
 		schema := append([]string(nil), s.ParamsSchema...)
 		sort.Strings(schema)
-		return execErr("Action '%s' got unknown param(s): %s. Allowed: %s", s.Name, pyList(unknown), pyList(schema))
+		return rejectErr("Action '%s' got unknown param(s): %s. Allowed: %s", s.Name, pyList(unknown), pyList(schema))
 	}
 	return nil
 }

@@ -79,7 +79,7 @@ func (e *endpoint) send(ctx context.Context, cfg *Config, log *slog.Logger, r *o
 		return nil, err
 	}
 	if int64(len(r.body)) > cfg.MaxRequestBytes {
-		return nil, execErr("Request body exceeds %d bytes.", cfg.MaxRequestBytes)
+		return nil, rejectErr("Request body exceeds %d bytes.", cfg.MaxRequestBytes)
 	}
 	var body io.Reader
 	if r.method == http.MethodPost {
@@ -199,15 +199,15 @@ func mapGuard(err error) error {
 	}
 	switch be.Reason {
 	case netguard.ReasonAddress:
-		return execErr("Refusing to call private/internal address for host %q. Start the server with --allow-private-network if this is intentional.", be.Host)
+		return rejectErr("Refusing to call private/internal address for host %q. Start the server with --allow-private-network if this is intentional.", be.Host)
 	case netguard.ReasonDNS:
 		return execErr("DNS resolution failed for host %q.", be.Host)
 	case netguard.ReasonScheme:
-		return execErr("%s", be.Detail)
+		return rejectErr("%s", be.Detail)
 	case netguard.ReasonAllowlist:
-		return execErr("Host %q is not on this action's allow-list.", be.Host)
+		return rejectErr("Host %q is not on this action's allow-list.", be.Host)
 	default:
-		return execErr("Refusing outbound request: %s (%s).", be.Detail, string(be.Reason))
+		return rejectErr("Refusing outbound request: %s (%s).", be.Detail, string(be.Reason))
 	}
 }
 

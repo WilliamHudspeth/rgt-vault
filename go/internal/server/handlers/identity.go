@@ -99,6 +99,12 @@ func (h *Handlers) AuditDenied(r *http.Request, p auth.Principal, reason string)
 
 var errAgentMismatch = newAppError(http.StatusForbidden, "AuthorizationError", "agent does not match the authenticated token")
 
+// errOperatorMismatch is errAgentMismatch for the 'operator' field of an
+// approve or deny body (RGT-537): the field there is "operator", and the
+// caller can fix it by leaving it out.
+var errOperatorMismatch = newAppError(http.StatusForbidden, "AuthorizationError",
+	"operator does not match the authenticated token; omit the 'operator' field to act as the token's own identity")
+
 // subject resolves the ABAC subject of a request.
 //
 //   - legacy shared token: the claimed value, else def (Python's behaviour);
@@ -109,6 +115,12 @@ var errAgentMismatch = newAppError(http.StatusForbidden, "AuthorizationError", "
 // A request with no principal in its context (a handler called without the
 // auth middleware) is refused: fail closed.
 func (h *Handlers) subject(w http.ResponseWriter, r *http.Request, claimed *string, def string, allowOperator bool) (string, bool) {
+	return h.subjectField(w, r, claimed, def, allowOperator, "agent")
+}
+
+// subjectField is subject for a body field named field ("agent" or
+// "operator"); the refusal names that field.
+func (h *Handlers) subjectField(w http.ResponseWriter, r *http.Request, claimed *string, def string, allowOperator bool, field string) (string, bool) {
 	p, ok := PrincipalFromContext(r.Context())
 	if !ok {
 		writeError(w, r, newAppError(http.StatusUnauthorized, "ServerAuthError", "invalid credentials"))
@@ -126,8 +138,12 @@ func (h *Handlers) subject(w http.ResponseWriter, r *http.Request, claimed *stri
 	if allowOperator && p.Has(auth.ScopeOperator) {
 		return *claimed, true
 	}
-	h.AuditDenied(r, p, "agent mismatch (claimed "+safeAgentLabel(*claimed)+")")
-	writeError(w, r, errAgentMismatch)
+	h.AuditDenied(r, p, field+" mismatch (claimed "+safeAgentLabel(*claimed)+")")
+	if field == "operator" {
+		writeError(w, r, errOperatorMismatch)
+	} else {
+		writeError(w, r, errAgentMismatch)
+	}
 	return "", false
 }
 
