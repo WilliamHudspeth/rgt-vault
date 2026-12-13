@@ -238,7 +238,7 @@ func (p *KeyringProvider) acquireLocks(timeout time.Duration) (release func(), p
 		if left < 0 {
 			left = 0
 		}
-		unlock, err := secfile.TryLock(f, left)
+		unlock, err := keyringTryLock(f, left)
 		if err != nil {
 			releaseAll()
 			return nil, f, degraded, err
@@ -247,6 +247,10 @@ func (p *KeyringProvider) acquireLocks(timeout time.Duration) (release func(), p
 	}
 	return releaseAll, "", degraded, nil
 }
+
+// keyringTryLock is secfile.TryLock; a seam for tests that check how much of the
+// wait budget each lock is given.
+var keyringTryLock = secfile.TryLock
 
 var lockNameUnsafe = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 

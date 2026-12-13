@@ -788,6 +788,7 @@ func TestInstallPendingDoesNotSpinOnOtherErrors(t *testing.T) {
 	k := realProviders()[0]
 	dir := t.TempDir()
 	v := mustOpenReal(t, dir, k)
+	defer func() { _ = v.Close() }() // closes the store too: Windows cannot remove an open vault.db
 	master, _ := v.provider.GetMasterSecret()
 	_ = v.aux.Close() // BeginTx now fails with "database is closed", not busy
 	start := time.Now()
