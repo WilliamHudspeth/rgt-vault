@@ -147,11 +147,18 @@ func checkNewDirParent(parent, target string) error {
 	if errors.Is(err, ErrInsecure) && stickyRootFolder(resolved) && checkDirChain(filepath.Dir(resolved)) == nil {
 		return nil
 	}
-	reason := strings.TrimPrefix(err.Error(), ErrInsecure.Error()+": ")
-	for _, cut := range []string{": run ", "; move"} {
-		if i := strings.Index(reason, cut); i >= 0 {
-			reason = reason[:i]
-		}
+	return parentRefusal(err, target)
+}
+
+// parentRefusal is the refusal of a folder that cannot hold a new private
+// folder: the reason the folder was refused, without its fix (the fix of a
+// folder judged as the key's own would tell you to chmod a shared parent).
+// The reason comes from the structured refusal, never from its text.
+func parentRefusal(err error, target string) error {
+	reason := err.Error()
+	var dr *dirRefusal
+	if errors.As(err, &dr) {
+		reason = dr.Reason
 	}
 	return fmt.Errorf("%w: cannot create %s: %s; choose a location inside a folder only you can write to",
 		ErrInsecure, target, reason)

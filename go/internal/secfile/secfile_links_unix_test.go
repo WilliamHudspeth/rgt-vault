@@ -4,6 +4,7 @@ package secfile
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -309,5 +310,44 @@ func TestCheckDirChecksLinkFolders(t *testing.T) {
 	}
 	if err := CheckCreatable(filepath.Join(ok, "new")); err != nil {
 		t.Errorf("CheckCreatable through a link in a safe folder: %v", err)
+	}
+}
+
+// The "cannot create ... there" refusal takes the reason from the structured
+// refusal, not from its text: changing the wording of the fix must not leak
+// the fix (advice to chmod a shared parent) into it, nor cut the reason.
+func TestParentRefusalUsesStructuredReason(t *testing.T) {
+	odd := &dirRefusal{
+		Reason: "directory /srv/shared is world-writable (mode 0777)",
+		Fix:    "frobnicate /srv/shared (this wording contains neither of the old cut markers)",
+		sep:    " -- ",
+	}
+	for name, err := range map[string]error{"direct": odd, "wrapped": fmt.Errorf("outer: %w", odd)} {
+		got := parentRefusal(err, "/srv/shared/new")
+		if !errors.Is(got, ErrInsecure) {
+			t.Errorf("%s: %v does not wrap ErrInsecure", name, got)
+		}
+		msg := got.Error()
+		if !strings.Contains(msg, "directory /srv/shared is world-writable (mode 0777)") || strings.Contains(msg, "frobnicate") ||
+			!strings.Contains(msg, "cannot create /srv/shared/new") {
+			t.Errorf("%s: %q", name, msg)
+		}
+	}
+	// The real refusals keep their exact text (reason + fix).
+	root := keyDir(t)
+	d := filepath.Join(root, "w")
+	if err := os.Mkdir(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(d, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	err := checkDirChain(d)
+	var dr *dirRefusal
+	if !errors.As(err, &dr) || dr.Fix != "run chmod 700 "+d || !strings.Contains(dr.Reason, "world-writable") {
+		t.Fatalf("checkDirChain refusal: %#v", err)
+	}
+	if want := "insecure secret file: directory " + d + " is world-writable (mode 0777): run chmod 700 " + d; err.Error() != want {
+		t.Errorf("text changed:\n got %q\nwant %q", err.Error(), want)
 	}
 }
