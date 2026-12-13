@@ -3,7 +3,8 @@ package handlers
 import (
 	"context"
 	"database/sql"
-	"log"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -93,7 +94,7 @@ func (h *Handlers) AuditDenied(r *http.Request, p auth.Principal, reason string)
 		agent = sql.NullString{String: p.Agent, Valid: true}
 	}
 	if err := h.Vault.Audit(r.Context(), EventAuthzDenied, sql.NullString{}, details, agent); err != nil {
-		log.Printf("ERROR: writing %s audit row: %s", EventAuthzDenied, LogSafe(err.Error()))
+		logging.For("audit").Error("writing audit row failed", slog.String(logging.FieldEvent, EventAuthzDenied), slog.String("error", err.Error()))
 	}
 }
 
@@ -168,6 +169,6 @@ func (h *Handlers) AuditAuthFailure(r *http.Request, event, details string) {
 		return
 	}
 	if err := h.Vault.Audit(r.Context(), event, sql.NullString{}, details, sql.NullString{}); err != nil {
-		log.Printf("ERROR: writing %s audit row: %s", event, LogSafe(err.Error()))
+		logging.For("audit").Error("writing audit row failed", slog.String(logging.FieldEvent, event), slog.String("error", err.Error()))
 	}
 }

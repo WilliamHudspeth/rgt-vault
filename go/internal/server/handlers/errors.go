@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -152,9 +152,14 @@ func WriteAppError(w http.ResponseWriter, r *http.Request, status int, typ, deta
 	id := NewIncidentID()
 	method, path := "", ""
 	if r != nil {
-		method, path = LogSafe(r.Method), LogSafe(r.URL.Path)
+		method, path = r.Method, r.URL.Path
 	}
-	log.Printf("WARNING incident=%s status=%d error=%s method=%s path=%s", id, status, typ, method, path)
+	logging.For("http").Warn("request refused",
+		slog.String(logging.FieldIncidentID, id),
+		slog.Int(logging.FieldHTTPStatus, status),
+		slog.String(logging.FieldErrorType, typ),
+		slog.String(logging.FieldHTTPMethod, method),
+		slog.String(logging.FieldHTTPPath, path))
 	WriteErrorWithID(w, id, status, typ, detail)
 	return id
 }
@@ -166,14 +171,21 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	id := NewIncidentID()
 	path := ""
 	if r != nil {
-		path = LogSafe(r.URL.Path)
+		path = r.URL.Path
 	}
 	ae, known := classify(err)
 	if !known {
-		log.Printf("ERROR incident=%s path=%s unexpected handler error: %s", id, path, LogSafe(err.Error()))
+		logging.For("http").Error("unexpected handler error",
+			slog.String(logging.FieldIncidentID, id),
+			slog.String(logging.FieldHTTPPath, path),
+			slog.String("error", err.Error()))
 		ae = newAppError(http.StatusInternalServerError, "InternalError", "internal server error")
 	} else {
-		log.Printf("WARNING incident=%s status=%d error=%s path=%s", id, ae.Code, ae.Type, path)
+		logging.For("http").Warn("request refused",
+			slog.String(logging.FieldIncidentID, id),
+			slog.Int(logging.FieldHTTPStatus, ae.Code),
+			slog.String(logging.FieldErrorType, ae.Type),
+			slog.String(logging.FieldHTTPPath, path))
 	}
 	WriteErrorWithID(w, id, ae.Code, ae.Type, ae.Message)
 }

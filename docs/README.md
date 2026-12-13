@@ -27,6 +27,7 @@ Welcome to the RGT Vault documentation. This hub points to the resources for und
   * [Policies](guides/policies.md)
   * [Providers (master-key storage)](guides/providers.md)
   * [TLS](guides/tls.md)
+  * [Logging (operations)](guides/logging.md)
   * [Python API guide (Python line, end-of-life)](guides/api.md)
   * [Capability tokens](guides/capabilities.md)
   * [MCP Server](guides/mcp.md)

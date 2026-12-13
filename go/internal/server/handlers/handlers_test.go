@@ -4,8 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/auth"
-	"io"
-	"log"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging/logtest"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -162,8 +161,7 @@ func TestLogSafe(t *testing.T) {
 // A request-derived string reaches the error log only encoded.
 func TestWriteErrorLogsEncodedValues(t *testing.T) {
 	var buf strings.Builder
-	log.SetOutput(&buf)
-	defer log.SetOutput(io.Discard)
+	logtest.Install(t, &buf)
 	req := httptest.NewRequest("GET", "/v1/x", nil)
 	req.URL.Path = "/v1/x\nWARNING forged entry"
 	writeError(httptest.NewRecorder(), req, errors.New("boom\r\nERROR forged"))
@@ -172,7 +170,9 @@ func TestWriteErrorLogsEncodedValues(t *testing.T) {
 	if strings.Count(out, "\n") != 2 || strings.Contains(out, "\nWARNING forged") || strings.Contains(out, "\nERROR forged") {
 		t.Errorf("log lines forged:\n%s", out)
 	}
-	if !strings.Contains(out, `/v1/x\nWARNING forged entry`) || !strings.Contains(out, `boom\r\nERROR forged`) {
+	// The control characters are encoded (\n) and the text format quotes the
+	// backslash, so the record shows \\n.
+	if !strings.Contains(out, `/v1/x\\nWARNING forged entry`) || !strings.Contains(out, `boom\\r\\nERROR forged`) {
 		t.Errorf("values not encoded:\n%s", out)
 	}
 }

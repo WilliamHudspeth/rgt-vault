@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"regexp"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"golang.org/x/crypto/blake2b"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks/pyfmt"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/vault"
 )
 
@@ -113,29 +115,44 @@ type LogRedactionHook struct {
 	log *slog.Logger
 }
 
-// NewLogRedactionHook logs to logger (nil means slog.Default()).
+// logScrubber scrubs every line this hook emits, whatever logger it was given:
+// credentials are removed and control characters (newlines, ANSI escapes) in
+// agent-controlled fields are encoded, so an agent id, capability id, secret
+// name or error text can neither leak a credential nor forge a log line.
+var logScrubber = logging.NewRedactor()
+
+// NewLogRedactionHook logs to logger. A nil logger means the hardened
+// internal/logging logger writing readable text to stderr (never the
+// unredacted slog default).
 func NewLogRedactionHook(logger *slog.Logger) *LogRedactionHook {
 	if logger == nil {
-		logger = slog.Default()
+		l, err := logging.New(logging.WithStderr(), logging.WithFormat(logging.FormatText), logging.WithComponent("hooks"))
+		if err != nil {
+			l = slog.New(slog.NewTextHandler(io.Discard, nil))
+		}
+		logger = l
 	}
 	return &LogRedactionHook{Base: NewBase("log_redaction"), log: logger}
 }
 
+// info logs one scrubbed line.
+func (h *LogRedactionHook) info(line string) { h.log.Info(logScrubber.ScrubString(line)) }
+
 // OnCapabilityRequest logs a capability request with redacted parameters.
 func (h *LogRedactionHook) OnCapabilityRequest(c RequestContext, parameters map[string]any) {
-	h.log.Info(fmt.Sprintf("capability_request: agent=%s cap=%s ver=%s ctx_hash=%s params=%s",
+	h.info(fmt.Sprintf("capability_request: agent=%s cap=%s ver=%s ctx_hash=%s params=%s",
 		c.AgentID, c.CapabilityID, c.Version, c.ContextHash(), pyfmt.Repr(Redact(parameters))))
 }
 
 // OnCapabilityGrant logs a granted capability lease.
 func (h *LogRedactionHook) OnCapabilityGrant(c RequestContext, leaseTTLSeconds int) {
-	h.log.Info(fmt.Sprintf("capability_grant: agent=%s cap=%s ttl=%d ctx_hash=%s",
+	h.info(fmt.Sprintf("capability_grant: agent=%s cap=%s ttl=%d ctx_hash=%s",
 		c.AgentID, c.CapabilityID, leaseTTLSeconds, c.ContextHash()))
 }
 
 // OnSecretAccess logs secret metadata only, never the value.
 func (h *LogRedactionHook) OnSecretAccess(c RequestContext, secretID, operation string) {
-	h.log.Info(fmt.Sprintf("secret_access: agent=%s secret_id=%s op=%s ctx_hash=%s",
+	h.info(fmt.Sprintf("secret_access: agent=%s secret_id=%s op=%s ctx_hash=%s",
 		c.AgentID, secretID, operation, c.ContextHash()))
 }
 
@@ -149,7 +166,7 @@ func (h *LogRedactionHook) OnCapabilityComplete(c RequestContext, success bool, 
 			safe = Redacted
 		}
 	}
-	h.log.Info(fmt.Sprintf("capability_complete: agent=%s cap=%s success=%s error=%s ctx_hash=%s",
+	h.info(fmt.Sprintf("capability_complete: agent=%s cap=%s success=%s error=%s ctx_hash=%s",
 		c.AgentID, c.CapabilityID, pyfmt.Repr(success), safe, c.ContextHash()))
 }
 

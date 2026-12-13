@@ -1,0 +1,117 @@
+# Logging (operations)
+
+`rgt-vault serve` writes one log, and every line of it goes through the hardened logger in
+`go/internal/logging` (RGT-512): credentials are scrubbed and control characters are encoded before a line is
+written, so an agent cannot plant a token in the log or forge a log line. This page is the operator's guide: where
+the log goes, how to put it in a file, how to rotate it, and what the file does **not** protect against.
+
+For the design (the two logging planes, the audit chain, the field vocabulary) see
+[Logging policy](../architecture/logging-policy.md). The audit log (`rgt-vault audit`) is a separate, tamper-evident
+record inside the vault; this page is about the operational process log.
+
+## What you get by default
+
+Nothing changes for a default install: the log goes to **stderr** (the systemd journal under the shipped units) as
+one readable `key=value` line per record:
+
+```text
+time=2026-12-12T10:00:00.123Z level=INFO msg="Starting HTTP server on 127.0.0.1:8765"
+time=2026-12-12T10:00:03.456Z level=WARN msg=http_request component=http http_method=GET http_path=/v1/secrets http_status=401 duration_ms=0.4
+```
+
+- Startup and shutdown lines keep their wording (`Starting HTTP server on …`, `Token file: …`), so scripts that
+  wait for them keep working. The leading `WARNING:` / `ERROR:` of a message also sets the record's `level`.
+- Each request writes one `http_request` record: method, path, status, duration. **Never** a query string, a header
+  (so no `Authorization`), a cookie, a request or response body, a client address or a token. A credential a client
+  puts in the *path* (`/v1/x/secret=…`, `Bearer …`, `totp_code=…`) is scrubbed to `[REDACTED]`.
+- Errors carry an `incident_id` that is also in the error response, so a client report can be matched to its line.
+- Security events (bad or replayed TOTP codes, lockouts, honey capability probes) are `WARN` records with the
+  `event` (`APPROVAL_BAD_CODE`, …), `agent`, `operator` and a server-built `detail`. They are also in the audit chain.
+
+## Flags
+
+| Flag | Env | Meaning |
+|---|---|---|
+| `--log-level LEVEL` | `RGT_VAULT_LOG_LEVEL` | `debug`, `info` (default), `warn` or `error`. Applies to stderr and the file. |
+| `--log-file PATH` | `RGT_VAULT_LOG_FILE` | **Also** write the log as JSON lines to `PATH`. Optional; stderr keeps its copy. |
+
+With `--log-file`:
+
+- The file is created with mode **0600**, opened `O_NOFOLLOW` (a symlink at the path is refused, nothing is written
+  through it), and a missing directory is created 0700. A path that is a directory, a FIFO or a device is refused. An
+  existing file with a looser mode is tightened to 0600.
+- Records are single-line JSON with `time` (UTC, RFC 3339 nano), `level`, `msg` and typed fields (`component`,
+  `http_method`, `http_path`, `http_status`, `duration_ms`, `incident_id`, `event`, `agent`, …).
+- **SIGHUP reopens the file** (`logging.FileWriter.Reopen`): rename or remove the active file, send SIGHUP, and the
+  daemon writes to a new file at the same path. If the reopen fails (the directory is gone, the path is a symlink)
+  the daemon keeps writing to the file it already has and logs the failure to stderr.
+- The same SIGHUP still reloads the TLS certificate when `--tls-cert` is set (see [TLS](tls.md)); one signal does
+  both. With neither TLS nor `--log-file`, SIGHUP is logged and ignored. SIGUSR1/SIGUSR2 (the kill switch) are not
+  touched.
+
+## systemd and rotation
+
+`deploy/rgt-vault-go.service` and `deploy/rgt-vault-go-file.service` set
+
+```ini
+LogsDirectory=rgt-vault
+LogsDirectoryMode=0750
+```
+
+so systemd creates `/var/log/rgt-vault`, owned by the service user (`rgtvault`), mode 0750, and makes it writable
+despite `ProtectSystem=strict` (so `ReadWritePaths=` stays the state directory). The directory is **user-owned on
+purpose**: the daemon creates its own log file, which a `root:adm 0750` directory would not allow. Nothing is written
+there until you add `--log-file /var/log/rgt-vault/rgt-vault.log` to `ExecStart` (an `override.conf` is the clean
+way: `systemctl edit rgt-vault-go`, then `systemctl restart rgt-vault-go`). The file is 0600, so to read it use
+`sudo -u rgtvault less /var/log/rgt-vault/rgt-vault.log`, or the journal.
+
+Install the rotation policy and nothing else:
+
+```bash
+sudo install -m 0644 deploy/logrotate.d/rgt-vault /etc/logrotate.d/rgt-vault
+sudo logrotate --debug /etc/logrotate.d/rgt-vault      # dry run
+```
+
+`deploy/logrotate.d/rgt-vault` rotates daily and keeps 90 days. The method is **rename + create + SIGHUP**:
+logrotate renames the file, creates an empty one (`create 0600 rgtvault adm`), and its `postrotate` sends SIGHUP to
+`rgt-vault serve`, which reopens the path. Two rules keep the user-owned directory safe:
+
+- logrotate runs as the service user (`su rgtvault adm`), never as root in that directory: a root-run rotation, or a
+  root `chown`/`chmod` on a glob there, follows symlinks the daemon user can plant and so changes the owner or mode
+  of an arbitrary file. The policy has no `chown`/`chmod`; the daemon makes its own file 0600.
+- There is no `copytruncate`: it loses the lines written between the copy and the truncate, and leaves the daemon
+  holding the old file. (Releases before RGT-512 had no reopen and used it; the daemon now reopens on SIGHUP.)
+
+`delaycompress` keeps the newest archive uncompressed for one cycle, so a line written between the rename and the
+reopen is still in a plain file.
+
+## What the file does not protect against
+
+**The log file is not tamper-evident.** The daemon user owns the directory, so a process running as `rgtvault` (the
+daemon itself, if it is compromised) can edit or delete the live file and **its own archives**. Redaction protects
+what is *written*; it does nothing for what can be *erased afterwards*. If you need a record the daemon cannot
+alter, use one of:
+
+- **journald** (the default): the daemon keeps writing the same records to stderr, so the journal always holds a copy
+  that root-owned `journald` stores and, with `Seal=yes` (`deploy/journald.conf.d/rgt-vault.conf`), seals. The
+  `rgtvault` user can neither read nor modify stored journal segments. This is why `--log-file` *adds* a file
+  instead of replacing stderr.
+- **off-host shipping**: `systemd-journal-upload`, or rsyslog/syslog-ng with TLS, to a collector the host cannot write.
+- **a root-owned archive directory** fed by a root-run copy job that reads the files without following symlinks
+  (and never `chown`s or `chmod`s anything in the daemon-owned directory).
+
+The audit chain (`rgt-vault audit`, `verify-audit`) is the tamper-evident record of *security decisions*; a deleted
+log file does not delete it.
+
+## Writing to the log from your own code
+
+Packages log through `logging.For("component")`, which returns the process logger tagged with the component, and
+`logging.AsLogf(logger)` adapts it to the printf-style hooks that remain (`approval.LogNotifier.Logf`,
+`server.StackOptions.Logf`). `rgt-vault serve` installs the hardened logger as the `slog` default, so these (and any
+stray `log.Printf`) all reach the same Redactor. A test installs it with `logtest.Install(t, &buf)`
+(`go/internal/logging/logtest`).
+
+The Redactor works on shape, not on meaning: it removes `key=value` pairs whose key names a credential, `Bearer …`
+and `Authorization:` values, URL passwords, PEM keys, `otpauth://` URIs and bare 43/44-character vault tokens after
+`=` or `:`. A bare token that is a path segment (`/v1/x/<token>`) is deliberately left alone, so paths stay readable:
+do not put a credential in a log message, and do not put it in a URL path.

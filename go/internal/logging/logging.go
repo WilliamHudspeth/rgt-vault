@@ -53,7 +53,20 @@ func ParseLevel(s string) (slog.Level, error) {
 	}
 }
 
+// Format selects how records are rendered. Redaction and control-character
+// encoding happen before rendering, so every format is equally safe.
+type Format int
+
+const (
+	// FormatJSON renders one JSON object per line (the default).
+	FormatJSON Format = iota
+	// FormatText renders one human-readable key=value line per record
+	// (slog.TextHandler), for an operator's terminal or a journal.
+	FormatText
+)
+
 type config struct {
+	format        Format
 	writer        io.Writer
 	filePath      string
 	level         slog.Leveler
@@ -77,6 +90,11 @@ func WithWriter(w io.Writer) Option {
 		c.writer = w
 		c.filePath = ""
 	}
+}
+
+// WithFormat selects the record format (default FormatJSON).
+func WithFormat(f Format) Option {
+	return func(c *config) { c.format = f }
 }
 
 // WithStdout directs JSON log output to os.Stdout (the default).
@@ -192,10 +210,16 @@ func NewWithCloser(opts ...Option) (*slog.Logger, io.Closer, error) {
 	// slog.JSONHandler. Leaving ReplaceAttr nil here avoids redundant double-pass
 	// scrubbing on every attribute; Redactor.ReplaceAttr remains available for
 	// callers constructing a standalone slog.HandlerOptions.
-	jsonHandler := slog.NewJSONHandler(out, &slog.HandlerOptions{
+	hopts := &slog.HandlerOptions{
 		AddSource: cfg.addSource,
 		Level:     cfg.level,
-	})
+	}
+	var jsonHandler slog.Handler
+	if cfg.format == FormatText {
+		jsonHandler = slog.NewTextHandler(out, hopts)
+	} else {
+		jsonHandler = slog.NewJSONHandler(out, hopts)
+	}
 
 	var h slog.Handler = &sanitizingHandler{
 		next:     jsonHandler,

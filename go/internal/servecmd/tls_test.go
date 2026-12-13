@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -52,7 +51,7 @@ func startTLS(t *testing.T, args ...string) *tlsRun {
 	done := make(chan error, 1)
 	go func() {
 		done <- execute(ctx, args, Env{
-			Getenv: env(e), Stdout: r.out, Logger: log.New(r.logs, "", 0),
+			Getenv: env(e), Stdout: r.out, LogOutput: r.logs,
 			NewProvider: func(string) (vault.MasterProvider, error) { return r.prov, nil },
 			Ready:       func(a string) { ready <- a },
 		})
@@ -95,7 +94,7 @@ func failTLS(t *testing.T, args ...string) error {
 	dir := t.TempDir()
 	tokenPath := filepath.Join(dir, "srv.token")
 	e := map[string]string{"RGT_VAULT_TOKEN_FILE": tokenPath, "RGT_VAULT_DB": filepath.Join(dir, "v.db")}
-	err := execute(context.Background(), args, Env{Getenv: env(e), Logger: log.New(&syncBuf{}, "", 0)})
+	err := execute(context.Background(), args, Env{Getenv: env(e), LogOutput: &syncBuf{}})
 	if err == nil {
 		t.Fatal("serve started but must have been refused")
 	}

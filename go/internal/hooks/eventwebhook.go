@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"net/http"
 	"net/url"
 	"time"
@@ -77,7 +77,7 @@ func NewEventWebhook(rawURL string, allowRemote bool, opts ...EventWebhookOption
 		return nil, errors.New("security webhook url must be an absolute http(s) URL")
 	}
 	w := &EventWebhook{url: rawURL, timeout: DefaultWebhookTimeout, sem: make(chan struct{}, maxEventsInFlight), critSem: make(chan struct{}, maxCriticalInFlight),
-		honeySem: make(chan struct{}, maxHoneyInFlight), logf: log.Printf}
+		honeySem: make(chan struct{}, maxHoneyInFlight), logf: logging.AsLogf(logging.For("webhook"))}
 	for _, o := range opts {
 		o(w)
 	}

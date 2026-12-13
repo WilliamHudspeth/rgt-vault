@@ -1,0 +1,131 @@
+//go:build unix
+
+package servecmd
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/tlstest"
+)
+
+func reopenLogFile(t *testing.T, r *tlsRun) {
+	t.Helper()
+	for i := 0; i < 10; i++ {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// logrotate's sequence: rename the active file, create a new empty one, send
+// SIGHUP. The daemon must reopen the path and write to the NEW file.
+func TestSIGHUPReopensLogFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+	logPath := filepath.Join(dir, "rgt-vault.log")
+	r := startTLS(t, "--port", "0", "--log-file", logPath)
+	do(t, "GET", "http://"+r.addr+"/healthz?marker=before", "", "")
+
+	rotated := logPath + ".1"
+	if err := os.Rename(logPath, rotated); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil { // logrotate's `create`
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the reopen record in the new file", func() bool {
+		b, _ := os.ReadFile(logPath)
+		return strings.Contains(string(b), "log file reopened")
+	})
+	do(t, "GET", "http://"+r.addr+"/healthz?marker=after", "", "")
+	waitFor(t, "a request record in the new file", func() bool {
+		b, _ := os.ReadFile(logPath)
+		return strings.Contains(string(b), "http_request")
+	})
+
+	old, _ := os.ReadFile(rotated)
+	fresh, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(old), "Starting HTTP server") {
+		t.Errorf("the rotated file lost its history:\n%s", old)
+	}
+	if strings.Contains(string(fresh), "Starting HTTP server") {
+		t.Errorf("startup record leaked into the new file (it was not reopened):\n%s", fresh)
+	}
+	if strings.Contains(string(old), "log file reopened") {
+		t.Errorf("post-rotation records went to the rotated file:\n%s", old)
+	}
+	fi, err := os.Stat(logPath)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("new log file: %v mode %v, want 0600", err, fi)
+	}
+	r.stop()
+}
+
+// One SIGHUP does both jobs: the TLS certificate is reloaded AND the log file
+// reopened.
+func TestSIGHUPReloadsTLSAndReopensLogFile(t *testing.T) {
+	ca := tlstest.NewCA(t)
+	f := ca.Localhost(t, t.TempDir())
+	logPath := filepath.Join(t.TempDir(), "both.log")
+	r := startTLS(t, tlsArgs(f, "--tls-reload-interval", "0", "--log-file", logPath)...)
+	first := serial(t, r.addr, ca)
+	want := replaceCert(t, ca, f)
+	if first == want {
+		t.Fatal("test setup: same serial")
+	}
+	if err := os.Rename(logPath, logPath+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	waitSerial(t, r.addr, ca, want)
+	waitFor(t, "the log file to be recreated by the reopen", func() bool {
+		b, _ := os.ReadFile(logPath)
+		return strings.Contains(string(b), "log file reopened")
+	})
+}
+
+// A failed reopen keeps logging to the old file and says so on stderr.
+func TestSIGHUPReopenFailureKeepsOldFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+	logPath := filepath.Join(dir, "rgt-vault.log")
+	r := startTLS(t, "--port", "0", "--log-file", logPath)
+	// Make the path a directory: Reopen must refuse it.
+	if err := os.Rename(logPath, logPath+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(logPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the reopen failure on stderr", func() bool {
+		return strings.Contains(r.logs.String(), "could not reopen the log file")
+	})
+	do(t, "GET", "http://"+r.addr+"/healthz", "", "")
+	waitFor(t, "records still reaching the old file", func() bool {
+		b, _ := os.ReadFile(logPath + ".1")
+		return strings.Contains(string(b), "http_request")
+	})
+}

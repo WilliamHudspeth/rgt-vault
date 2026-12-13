@@ -4,12 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/mcp"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/transport"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/tui"
@@ -23,7 +23,13 @@ func runMCP(host string, rt http.RoundTripper, token, agent string, in io.Reader
 	if err := s.SetAgent(agent); err != nil {
 		return fmt.Errorf("agent label (--agent / RGT_VAULT_MCP_AGENT): %w", err)
 	}
-	s.SetLogger(log.New(errOut, "rgt-vault mcp: ", log.LstdFlags))
+	// errOut, never out: stdout is the protocol channel. The hardened logger
+	// scrubs credentials and encodes control characters in every line.
+	lg, err := logging.New(logging.WithWriter(errOut), logging.WithFormat(logging.FormatText), logging.WithComponent("mcp"))
+	if err != nil {
+		return err
+	}
+	s.SetLogger(lg)
 	return s.Serve(in, out)
 }
 

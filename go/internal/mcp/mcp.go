@@ -17,8 +17,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -72,8 +74,11 @@ type Server struct {
 	// it set.
 	agent string
 	// logger receives backend error details; stdout is the protocol channel,
-	// so it must never point there. Defaults to the standard logger (stderr).
-	logger *log.Logger
+	// so it must never point there. Unset means the process logger
+	// (logging.For, stderr unless the embedding program replaced it); nil
+	// passed to SetLogger disables logging.
+	logger    *slog.Logger
+	loggerSet bool
 	// capToken is the default v2 capability token for execute_capability
 	// (a tool argument overrides it). It is a credential: never logged,
 	// never put in a tool result.
@@ -101,7 +106,6 @@ func NewServer(backendURL, token string) *Server {
 		},
 		serverName:    "rgt-vault-mcp",
 		serverVersion: buildinfo.Version(),
-		logger:        log.Default(),
 	}
 }
 
@@ -233,7 +237,7 @@ func (ss *session) startCall(req rpcRequest) {
 			// the slot: the caller gets an internal error.
 			defer func() {
 				if r := recover(); r != nil {
-					ss.s.logf("%s: panic in tools/call: %v", key, r)
+					ss.s.logError("panic in tools/call", key, errors.New(sprintPanic(r)))
 					resp = &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32603, Message: "internal error"}}
 				}
 			}()
@@ -784,7 +788,9 @@ func (s *Server) backendError(tool string, resp *http.Response, body []byte, ext
 	if len(logged) > maxLoggedErrorBody {
 		logged = logged[:maxLoggedErrorBody]
 	}
-	s.logf("%s backend error: %s - %q", tool, resp.Status, logged)
+	if l := s.log(); l != nil {
+		l.Error("backend error", slog.String("tool", tool), slog.String("status", resp.Status), slog.String("body", logged))
+	}
 	return s.errorText(resp, body, extra...), true
 }
 
@@ -883,7 +889,11 @@ func (s *Server) SetAgent(agent string) error {
 
 // SetLogger redirects backend error logging (nil disables it). Never pass a
 // logger that writes to the protocol stream (stdout).
-func (s *Server) SetLogger(l *log.Logger) { s.logger = l }
+//
+// Records go through internal/logging, which scrubs credentials and encodes
+// control characters; build the logger with logging.New (a plain slog handler
+// bypasses that).
+func (s *Server) SetLogger(l *slog.Logger) { s.logger, s.loggerSet = l, true }
 
 func isTimeout(err error) bool {
 	var ne net.Error
@@ -894,16 +904,27 @@ func isTimeout(err error) bool {
 // the client a fixed message.
 func (s *Server) unreachable(tool string, err error) (string, bool) {
 	if errors.Is(err, context.DeadlineExceeded) || isTimeout(err) {
-		s.logf("%s timed out: %v", tool, err)
+		s.logError("backend call timed out", tool, err)
 		return "timed out waiting for the vault (the request may still be pending approval)", true
 	}
-	s.logf("%s backend unreachable: %v", tool, err)
+	s.logError("backend unreachable", tool, err)
 	return "backend unreachable", true
 }
 
-func (s *Server) logf(format string, args ...any) {
-	if s.logger != nil {
-		s.logger.Printf(format, args...)
+// log returns the logger to use, or nil when logging is disabled.
+func (s *Server) log() *slog.Logger {
+	if s.loggerSet {
+		return s.logger
+	}
+	return logging.For("mcp")
+}
+
+// logError records a backend failure. The error text can name the backend URL
+// and echo request data, so it travels as an attribute and is scrubbed by the
+// logger.
+func (s *Server) logError(msg, tool string, err error) {
+	if l := s.log(); l != nil {
+		l.Error(msg, slog.String("tool", tool), slog.String("error", err.Error()))
 	}
 }
 
@@ -966,4 +987,12 @@ func (s *Server) do(parent context.Context, tool, method, reqURL string, body []
 	}
 
 	return resp, respBody, nil
+}
+
+// sprintPanic renders a recovered panic value for the log.
+func sprintPanic(r any) string {
+	if e, ok := r.(error); ok {
+		return e.Error()
+	}
+	return fmt.Sprint(r)
 }

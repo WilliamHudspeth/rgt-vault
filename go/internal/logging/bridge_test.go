@@ -1,0 +1,145 @@
+package logging
+
+import (
+	"bytes"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func newTextLogger(t *testing.T, buf *bytes.Buffer, opts ...Option) *slog.Logger {
+	t.Helper()
+	l, err := New(append([]Option{WithWriter(buf), WithFormat(FormatText)}, opts...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+// FormatText is one readable line per record, scrubbed and encoded like JSON.
+func TestFormatTextIsOneScrubbedLine(t *testing.T) {
+	var buf bytes.Buffer
+	l := newTextLogger(t, &buf)
+	l.Warn("login failed\n\x1b[31mFORGED", "agent", "a\r\nlevel=ERROR msg=pwned", "detail", "totp_code=135790 Authorization: Bearer tok_abc123")
+	out := buf.String()
+	if strings.Count(out, "\n") != 1 || strings.ContainsAny(strings.TrimSuffix(out, "\n"), "\r\x1b\n") {
+		t.Errorf("not one clean line: %q", out)
+	}
+	if strings.Contains(out, "135790") || strings.Contains(out, "tok_abc123") {
+		t.Errorf("credential leaked: %q", out)
+	}
+	if !strings.HasPrefix(out, "time=") || !strings.Contains(out, "level=WARN") {
+		t.Errorf("not the text format: %q", out)
+	}
+}
+
+// AsLogf maps the leading word to a level, honours the logger's level, and its
+// formatted line is scrubbed and encoded.
+func TestAsLogfLevelsAndScrubbing(t *testing.T) {
+	var buf bytes.Buffer
+	l := newTextLogger(t, &buf, WithLevel(slog.LevelInfo))
+	logf := AsLogf(l)
+	logf("ERROR: boom %s", "x")
+	logf("WARNING: careful %s", "y")
+	logf("plain %s", "z")
+	logf("NOTE: secret=%s and %s", "hunter2-planted", "line\nFORGED")
+	out := buf.String()
+	for want, lvl := range map[string]string{"boom x": "ERROR", "careful y": "WARN", "plain z": "INFO"} {
+		found := false
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, want) && strings.Contains(line, "level="+lvl) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%q not logged at %s:\n%s", want, lvl, out)
+		}
+	}
+	if strings.Contains(out, "hunter2-planted") || strings.Count(out, "\n") != 4 {
+		t.Errorf("secret leaked or line forged:\n%s", out)
+	}
+
+	buf.Reset()
+	hi := newTextLogger(t, &buf, WithLevel(slog.LevelWarn))
+	AsLogf(hi)("plain below the level")
+	AsLogf(hi)("WARNING: at the level")
+	if strings.Contains(buf.String(), "below the level") || !strings.Contains(buf.String(), "at the level") {
+		t.Errorf("level filter ignored:\n%s", buf.String())
+	}
+}
+
+// AsLogf(nil) follows the process default at call time.
+func TestAsLogfNilUsesCurrentDefault(t *testing.T) {
+	prev := slog.Default()
+	defer slog.SetDefault(prev)
+	var buf bytes.Buffer
+	logf := AsLogf(nil)
+	slog.SetDefault(newTextLogger(t, &buf))
+	logf("WARNING: via default password=hunter2-planted")
+	if !strings.Contains(buf.String(), "via default") || strings.Contains(buf.String(), "hunter2-planted") {
+		t.Errorf("default not used or not scrubbed: %q", buf.String())
+	}
+}
+
+// Multi writes each record to every sink, each with its own format and level.
+func TestMultiFansOutToSinks(t *testing.T) {
+	var text, js bytes.Buffer
+	tl := newTextLogger(t, &text)
+	jl, err := New(WithWriter(&js), WithLevel(slog.LevelError))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := Multi(tl, jl, nil)
+	m.Info("hello token=planted-0001")
+	m.Error("bad")
+	if !strings.Contains(text.String(), "hello") || strings.Contains(text.String(), "planted-0001") {
+		t.Errorf("text sink: %q", text.String())
+	}
+	if strings.Contains(js.String(), "hello") || !strings.Contains(js.String(), `"msg":"bad"`) {
+		t.Errorf("json sink must hold only the error: %q", js.String())
+	}
+}
+
+// For tags records with the component and uses the CURRENT default.
+func TestForTagsComponent(t *testing.T) {
+	prev := slog.Default()
+	defer slog.SetDefault(prev)
+	var buf bytes.Buffer
+	slog.SetDefault(newTextLogger(t, &buf))
+	For("approval").Info("x")
+	if !strings.Contains(buf.String(), "component=approval") {
+		t.Errorf("no component: %q", buf.String())
+	}
+}
+
+// Race: loggers built by For/AsLogf used from many goroutines while the default
+// is swapped.
+func TestBridgeConcurrentUse(t *testing.T) {
+	prev := slog.Default()
+	defer slog.SetDefault(prev)
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	w := writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) })
+	l, _ := New(WithWriter(w), WithFormat(FormatText))
+	slog.SetDefault(l)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				AsLogf(nil)("WARNING: n=%d", j)
+				For("c").Info("m", "k", j)
+				if j%25 == 0 {
+					slog.SetDefault(l)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

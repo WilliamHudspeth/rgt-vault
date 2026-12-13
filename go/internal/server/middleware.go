@@ -22,7 +22,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"runtime/debug"
@@ -194,8 +195,12 @@ func (mw *Middleware) RecoverMiddleware(next http.Handler) http.Handler {
 			}
 			// Log the panic's type, not its value: the value may embed request
 			// data. The stack is enough to locate the fault.
-			log.Printf("PANIC incident=%s method=%s path=%s panic_type=%T\n%s",
-				id, handlers.LogSafe(r.Method), handlers.LogSafe(r.URL.Path), rec, debug.Stack())
+			logging.For("http").LogAttrs(r.Context(), slog.LevelError, "panic in handler",
+				slog.String(logging.FieldIncidentID, id),
+				slog.String(logging.FieldHTTPMethod, r.Method),
+				slog.String(logging.FieldHTTPPath, r.URL.Path),
+				slog.String("panic_type", fmt.Sprintf("%T", rec)),
+				slog.String("stack", string(debug.Stack())))
 			if committed {
 				// Headers already sent: appending a JSON body would corrupt
 				// the response. Abort the connection instead.
@@ -288,9 +293,19 @@ func (mw *Middleware) LoggingMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(wrapped, r)
 
-		duration := time.Since(start)
-		log.Printf("HTTP %s %s -> %d (%s)",
-			handlers.LogSafe(r.Method), handlers.LogSafe(r.URL.Path), wrapped.statusCode, duration.Round(time.Microsecond))
+		lvl := slog.LevelInfo
+		switch {
+		case wrapped.statusCode >= http.StatusInternalServerError:
+			lvl = slog.LevelError
+		case wrapped.statusCode >= http.StatusBadRequest:
+			lvl = slog.LevelWarn
+		}
+		// Path only: no query string, header, cookie, client address or body.
+		logging.For("http").LogAttrs(r.Context(), lvl, "http_request",
+			slog.String(logging.FieldHTTPMethod, r.Method),
+			slog.String(logging.FieldHTTPPath, r.URL.Path),
+			slog.Int(logging.FieldHTTPStatus, wrapped.statusCode),
+			slog.Float64(logging.FieldDurationMS, float64(time.Since(start).Microseconds())/1000.0))
 	})
 }
 
@@ -431,8 +446,10 @@ func (mw *Middleware) serveHealthz(next http.Handler, w http.ResponseWriter, r *
 		return
 	}
 	if status, _, _ := authFailure(err); status != http.StatusUnauthorized {
-		log.Printf("ERROR incident=%s status=%d token verification unavailable on /healthz: %s",
-			handlers.NewIncidentID(), status, handlers.LogSafe(err.Error()))
+		logging.For("http").LogAttrs(r.Context(), slog.LevelError, "token verification unavailable on /healthz",
+			slog.String(logging.FieldIncidentID, handlers.NewIncidentID()),
+			slog.Int(logging.FieldHTTPStatus, status),
+			slog.String("error", err.Error()))
 	}
 	next.ServeHTTP(w, r)
 }
@@ -466,7 +483,10 @@ func (mw *Middleware) AuthMiddleware(next http.Handler) http.Handler {
 				// The cause (a token-store path or parse error) is logged
 				// under the incident id and never sent to the client.
 				id := handlers.NewIncidentID()
-				log.Printf("ERROR incident=%s status=%d token verification unavailable: %s", id, status, handlers.LogSafe(err.Error()))
+				logging.For("http").LogAttrs(r.Context(), slog.LevelError, "token verification unavailable",
+					slog.String(logging.FieldIncidentID, id),
+					slog.Int(logging.FieldHTTPStatus, status),
+					slog.String("error", err.Error()))
 				handlers.WriteErrorWithID(w, id, status, "ServerAuthError", msg)
 				return
 			}

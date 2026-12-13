@@ -26,9 +26,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
 	"hash"
 	"io/fs"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -429,7 +430,7 @@ func (v *ReplayGuardedVerifier) VerifyResultAt(code string, t time.Time) Result 
 	// Persist BEFORE accepting: if the step cannot be recorded, the code is
 	// refused rather than risk a replay after a restart.
 	if err := v.persist(matched); err != nil {
-		log.Printf("ERROR: %v: refusing the TOTP code (fail closed)", err)
+		logging.For("totp").Error("refusing the TOTP code (fail closed)", slog.String("error", err.Error()))
 		return ResultInvalid
 	}
 	v.lastCounter = matched
