@@ -217,7 +217,11 @@ jobs:
           pip install -e ".[server,dev]"
       - name: Install a Secret Service (gnome-keyring on D-Bus)
         run: |
-          sudo apt-get update -qq
+          # The runner image ships third-party apt sources (packages.microsoft.com) that
+          # intermittently answer 403 / 'no longer signed' and make `apt-get update` exit 100
+          # although the Ubuntu archive is fine. The install below fails loudly if a needed
+          # package is really unavailable, so an update error from an unrelated source is tolerated.
+          sudo apt-get update -qq || echo "::warning::apt-get update reported errors (third-party source?); continuing"
           sudo apt-get install -y --no-install-recommends dbus dbus-user-session gnome-keyring libsecret-1-0
       - name: Build the Go binary and test binaries
         working-directory: go
@@ -269,7 +273,11 @@ jobs:
           pip install -e ".[server,dev]"
       - name: Install swtpm, tpm2-tools and the TPM resource manager
         run: |
-          sudo apt-get update -qq
+          # The runner image ships third-party apt sources (packages.microsoft.com) that
+          # intermittently answer 403 / 'no longer signed' and make `apt-get update` exit 100
+          # although the Ubuntu archive is fine. The install below fails loudly if a needed
+          # package is really unavailable, so an update error from an unrelated source is tolerated.
+          sudo apt-get update -qq || echo "::warning::apt-get update reported errors (third-party source?); continuing"
           sudo apt-get install -y --no-install-recommends dbus dbus-user-session swtpm swtpm-tools tpm2-tools tpm2-abrmd libtss2-tcti-swtpm0 libtss2-tcti-tabrmd0
       - name: Start a software TPM behind a resource manager
         run: |
