@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -475,7 +476,16 @@ func (p *TPMProvider) recoverInstallLocked() error {
 				// A zero-length "backup" is never a backup: an earlier build
 				// created the name empty before it linked the blob to it, and a
 				// kill in between left it. Restoring it would destroy the blob.
-				if fi, err := os.Lstat(b); err == nil && fi.Mode().IsRegular() && fi.Size() == 0 {
+				fi, err := os.Lstat(b)
+				if err != nil {
+					continue
+				}
+				if !fi.Mode().IsRegular() || !ownedByUs(fi) || (runtime.GOOS != "windows" && fi.Mode().Perm()&0o022 != 0) {
+					// A symlink, a directory, someone else's file or a world-writable
+					// one named like a backup is not ours: never renamed over a blob.
+					continue
+				}
+				if fi.Size() == 0 {
 					_ = os.Remove(b)
 					continue
 				}

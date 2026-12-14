@@ -85,6 +85,8 @@ func TestTPMUnsealInReadOnlyDirectoryWarns(t *testing.T) {
 	}
 	useScratchBase(t)
 	var warnings []string
+	oldWarn := tpmWarn
+	t.Cleanup(func() { tpmWarn = oldWarn })
 	tpmWarn = func(s string) { warnings = append(warnings, s) }
 	warnedUnlockedLoad.Store(false)
 	t.Cleanup(func() { warnedUnlockedLoad.Store(false) })

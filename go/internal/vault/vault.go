@@ -496,8 +496,8 @@ func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Dur
 		if testAfterRecoverWait != nil {
 			testAfterRecoverWait()
 		}
-		if e, eerr := v.store.KeyEpoch(ctx); eerr == nil {
-			v.keyEpoch = e
+		if e, eerr := v.store.KeyEpoch(ctx); eerr == nil && e > v.keyEpoch {
+			v.keyEpoch = e // only forward: an older database than the one read is a rollback, never "refreshed" into acceptance
 		}
 		if fresh, gerr := v.provider.GetMasterSecret(); gerr == nil {
 			memwipe.Wipe(master)
@@ -544,7 +544,7 @@ var testAfterRecoverWait func()
 // "does not match this vault" for a vault that had been completed under it would
 // be a lie, and a transient failure for concurrent opens).
 func (v *Vault) completedMeanwhile(ctx context.Context, master []byte, orig error) (*keychain.Manager, []byte, error) {
-	if e, eerr := v.store.KeyEpoch(ctx); eerr == nil && e != v.keyEpoch {
+	if e, eerr := v.store.KeyEpoch(ctx); eerr == nil && e > v.keyEpoch { // forward only, as above
 		return nil, nil, fmt.Errorf("%w: another process completed the rotation", errInstallEpochMoved)
 	}
 	km := keychain.New(v.keychainPath)

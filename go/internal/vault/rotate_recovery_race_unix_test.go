@@ -141,6 +141,34 @@ func TestGenuineRollbackStillDetected(t *testing.T) {
 	}
 }
 
+// An older vault.db restored next to a newer keychain.json is a rollback, however
+// the open retries: the database epoch only ever counts forward.
+func TestRestoredOldDatabaseIsStillARollback(t *testing.T) {
+	for _, k := range raceKinds() {
+		dir := t.TempDir()
+		seedVault(t, dir, k, 3)
+		db := filepath.Join(dir, "vault.db")
+		old, err := os.ReadFile(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := mustOpenReal(t, dir, k)
+		if err := v.RotateDEK(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		_ = v.Close()
+		_ = os.Remove(db + "-wal")
+		_ = os.Remove(db + "-shm")
+		if err := os.WriteFile(db, old, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err = openReal(t, dir, k)
+		if err == nil || !strings.Contains(err.Error(), "Rollback attack detected") {
+			t.Errorf("%s: old vault.db with a newer keychain.json: open = %v, want Rollback attack detected", k.name, err)
+		}
+	}
+}
+
 // A master rotation and a DEK rotation from two handles (two processes) overlap
 // while the first one is unsealing. The database lock is always taken before
 // <priv>.lock, so neither fails nor stalls (an earlier version held <priv>.lock
@@ -179,15 +207,46 @@ func TestRotateMasterVsRotateDEKDoNotInvertLocks(t *testing.T) {
 	aErr := make(chan error, 1)
 	start := time.Now()
 	go func() { aErr <- a.RotateMaster(context.Background()) }()
-	<-entered // A is inside tpm2_load
+	select {
+	case <-entered: // A is inside tpm2_load
+	case <-time.After(10 * time.Second):
+		t.Fatal("the master rotation never reached tpm2_load")
+	}
 
 	bErr := make(chan error, 1)
 	var bDone time.Duration
 	go func() { err := b.RotateDEK(context.Background()); bDone = time.Since(start); bErr <- err }()
-	time.Sleep(300 * time.Millisecond)
+	// B holds the database write lock for its whole transaction: wait until a write
+	// from A's handle cannot get it (no sleep, a bounded poll of that fact).
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		pctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		_, werr := a.aux.ExecContext(pctx, "UPDATE metadata SET value = value WHERE key = 'key_epoch'")
+		cancel()
+		if werr != nil {
+			break // blocked by B's transaction
+		}
+		select {
+		case eb := <-bErr: // B finished before we saw it hold the lock: nothing to invert
+			bErr <- eb
+		default:
+		}
+		if len(bErr) > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	close(release)
 
-	ea, eb := <-aErr, <-bErr
+	var ea, eb error
+	for i := 0; i < 2; i++ {
+		select {
+		case ea = <-aErr:
+		case eb = <-bErr:
+		case <-time.After(30 * time.Second):
+			t.Fatal("a rotation never returned: the locks were taken in opposite orders")
+		}
+	}
 	t.Logf("RotateMaster after %v: %v; RotateDEK after %v: %v", time.Since(start), ea, bDone, eb)
 	// One of them may be refused as a stale handle (that is the vault's contract);
 	// neither may time out on a lock, and neither may take seconds to be refused.
