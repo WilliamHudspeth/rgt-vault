@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
@@ -37,6 +38,12 @@ type TPMProvider struct {
 	PCRBank     string
 	PCRList     []int
 	run         Runner
+
+	// rotMu guards rotHeld: this provider holds <priv>.lock for a whole master
+	// rotation (LockForRotation), so its own GetMasterSecret and
+	// CommitMasterSecret must not wait for it.
+	rotMu   sync.Mutex
+	rotHeld bool
 
 	// AfterInstallStep, when set, runs in CommitMasterSecret with n = 0 after
 	// the install was recorded and before any blob is renamed, after the n-th
@@ -252,6 +259,48 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 	return secret, nil
 }
 
+func (p *TPMProvider) holdsRotationLock() bool {
+	p.rotMu.Lock()
+	defer p.rotMu.Unlock()
+	return p.rotHeld
+}
+
+// LockForRotation takes <priv>.lock for a whole master rotation
+// (vault.RotationLocker): from before the vault's transaction until the vault
+// has committed the new key epoch and replaced keychain.json. The sealed blobs
+// carry no previous secret, so a process that unsealed in between (after the new
+// blobs were installed, before the epoch commit) would get a master secret that
+// does not open the still-uncommitted keychain; holding the lock makes such an
+// open wait for the rotation to finish (its unseal takes the same lock) and then
+// see the committed state. Until the returned function is called this provider
+// does not wait for the lock itself. A killed process drops the lock; the next
+// unseal completes or rolls back its half-done install (recoverInstallLocked).
+func (p *TPMProvider) LockForRotation() (func(), error) {
+	if p.holdsRotationLock() {
+		return func() {}, nil
+	}
+	unlock, err := secfile.TryLock(p.lockPath(), tpmLockWait)
+	if err != nil {
+		return nil, fmt.Errorf("%w: another process is installing the sealed blobs or rotating this vault: %w", ErrTPM, err)
+	}
+	if err := p.recoverInstallLocked(); err != nil {
+		unlock()
+		return nil, err
+	}
+	p.rotMu.Lock()
+	p.rotHeld = true
+	p.rotMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.rotMu.Lock()
+			p.rotHeld = false
+			p.rotMu.Unlock()
+			unlock()
+		})
+	}, nil
+}
+
 // tpmReadLockWait bounds how long an unseal waits for an install of the blobs
 // (a rotation seals first, which a real TPM does in seconds).
 var tpmReadLockWait = 30 * time.Second
@@ -261,6 +310,9 @@ var tpmReadLockWait = 30 * time.Second
 // If the lock file cannot be used at all (a read-only blob directory, where no
 // install by this user can happen either) it loads without it, as before.
 func (p *TPMProvider) loadLocked(ctx context.Context, args []string) error {
+	if p.holdsRotationLock() { // our own rotation holds it, and recovered already
+		return tpmRun(ctx, p.run, args...)
+	}
 	unlock, err := secfile.TryLock(p.lockPath(), tpmReadLockWait)
 	switch {
 	case err == nil:
@@ -327,13 +379,15 @@ func (p *TPMProvider) NewMasterSecret() ([]byte, error) { return newMasterSecret
 func (p *TPMProvider) CommitMasterSecret(secret []byte) error {
 	// <key>.lock: serialises installs and the recovery of an interrupted one (a
 	// live installer's marker must not be rolled back by a reader).
-	unlock, err := secfile.TryLock(p.lockPath(), tpmLockWait)
-	if err != nil {
-		return fmt.Errorf("%w: another process is installing the sealed blobs: %w", ErrTPM, err)
-	}
-	defer unlock()
-	if err := p.recoverInstallLocked(); err != nil {
-		return err
+	if !p.holdsRotationLock() {
+		unlock, err := secfile.TryLock(p.lockPath(), tpmLockWait)
+		if err != nil {
+			return fmt.Errorf("%w: another process is installing the sealed blobs: %w", ErrTPM, err)
+		}
+		defer unlock()
+		if err := p.recoverInstallLocked(); err != nil {
+			return err
+		}
 	}
 	tmpDir, err := os.MkdirTemp(filepath.Dir(p.PrivatePath), ".rgt-rotate-")
 	if err != nil {

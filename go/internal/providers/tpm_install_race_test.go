@@ -259,3 +259,63 @@ func TestTPMInstallDuringUnsealWaitsForTheLoad(t *testing.T) {
 		t.Fatalf("after the install: %x %v", got, err)
 	}
 }
+
+// A whole rotation holds <priv>.lock (vault.RotationLocker): another process's
+// unseal waits for it, so it never gets the NEW master while the keychain of the
+// still-uncommitted rotation is not yet in place (the TPM keeps no previous
+// secret to fall back on). The rotating provider itself does not wait for its own lock.
+func TestTPMRotationLockCoversTheWholeRotation(t *testing.T) {
+	useScratchBase(t)
+	oldSecret := bytes.Repeat([]byte{0x11}, 32)
+	newSecret := bytes.Repeat([]byte{0x22}, 32)
+	priv, pub := pairFixture(t, oldSecret)
+	run := &pairRunner{}
+	rot, _ := NewTPMProvider(priv, pub, WithRunner(run.Run))
+	other, _ := NewTPMProvider(priv, pub, WithRunner(run.Run))
+
+	unlock, err := rot.LockForRotation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := rot.LockForRotation(); err != nil { // nested: no second lock, no deadlock
+		t.Fatal(err)
+	} else {
+		again()
+	}
+	// The rotation reads the old secret and installs the new one, without waiting for itself.
+	if got, err := rot.GetMasterSecret(); err != nil || !bytes.Equal(got, oldSecret) {
+		t.Fatalf("own unseal under the rotation lock: %x %v", got, err)
+	}
+	if err := rot.CommitMasterSecret(newSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		secret []byte
+		err    error
+	}
+	got := make(chan result, 1)
+	go func() { s, err := other.GetMasterSecret(); got <- result{s, err} }()
+	select {
+	case r := <-got:
+		t.Fatalf("another process's unseal did not wait for the rotation: %x %v", r.secret, r.err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	unlock()
+	unlock() // idempotent
+	select {
+	case r := <-got:
+		if r.err != nil || !bytes.Equal(r.secret, newSecret) {
+			t.Fatalf("unseal after the rotation: %x %v", r.secret, r.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the unseal never returned after the rotation ended")
+	}
+	// The lock is free again: the rotating provider waits for it like anyone.
+	if rot.holdsRotationLock() {
+		t.Error("the rotation lock is still marked as held")
+	}
+	if got, err := rot.GetMasterSecret(); err != nil || !bytes.Equal(got, newSecret) {
+		t.Fatalf("%x %v", got, err)
+	}
+}

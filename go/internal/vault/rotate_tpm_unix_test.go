@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 )
@@ -90,4 +91,57 @@ func tpmKind(hook func(n int)) provKind {
 		p.AfterInstallStep = hook
 		return p
 	}}
+}
+
+// An open while another process is rotating (the new blobs are installed, the
+// epoch is not committed yet) must wait for the rotation instead of unsealing
+// the NEW master secret and failing to unwrap the not yet replaced keychain: the
+// TPM provider keeps no previous secret to fall back on, and the unseal waits
+// for the rotation lock (RGT-518 torture follow-up).
+func TestTPMOpenDuringRotationWaitsForTheCommit(t *testing.T) {
+	dir := t.TempDir()
+	k := tpmKind(nil)
+	want := seedVault(t, dir, k, 3)
+	rot := mustOpenReal(t, dir, k)
+	defer func() { _ = rot.Close() }()
+
+	type opened struct {
+		v   *Vault
+		err error
+	}
+	got := make(chan opened, 1)
+	rot.testMasterPreCommit = func() error {
+		go func() { v, err := openReal(t, dir, k); got <- opened{v, err} }()
+		time.Sleep(500 * time.Millisecond)
+		select {
+		case o := <-got:
+			if o.v != nil {
+				_ = o.v.Close()
+			}
+			t.Errorf("an open finished in the middle of a rotation (installed, uncommitted): %v", o.err)
+			got <- opened{nil, nil}
+		default:
+		}
+		return nil
+	}
+	if err := rot.RotateMaster(context.Background()); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	select {
+	case o := <-got:
+		if o.err != nil {
+			t.Fatalf("an open that began during the rotation failed afterwards: %v", o.err)
+		}
+		if o.v == nil {
+			return // already reported
+		}
+		defer func() { _ = o.v.Close() }()
+		for _, name := range want {
+			if g, err := get(t, o.v, "ns", name, 0); err != nil || g != "val-"+name {
+				t.Errorf("secret %s: %q %v", name, g, err)
+			}
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the open never returned")
+	}
 }

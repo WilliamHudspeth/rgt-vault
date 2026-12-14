@@ -435,6 +435,22 @@ func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Dur
 	for pause := 50 * time.Millisecond; ; {
 		km := keychain.New(v.keychainPath)
 		dek, err := km.Load(master, v.vaultID, v.keyEpoch)
+		if err != nil && errors.Is(err, keychain.ErrRollback) && !time.Now().After(deadline) {
+			// The epoch this open read before it asked the provider is behind the
+			// keychain: a rotation completed in between. That is no rollback when the
+			// database has moved on too (a provider that makes an open wait for a
+			// rotation, as the TPM's does, makes this window as long as the rotation):
+			// take the new epoch and the new master secret and load again.
+			if e, eerr := v.store.KeyEpoch(ctx); eerr == nil && e != v.keyEpoch {
+				_ = km.Close()
+				v.keyEpoch = e
+				if fresh, gerr := v.provider.GetMasterSecret(); gerr == nil {
+					keychain.Wipe(master)
+					master = fresh
+				}
+				continue
+			}
+		}
 		if err != nil && (errors.Is(err, keychain.ErrRollback) || errors.Is(err, keychain.ErrUnwrapFailed) ||
 			errors.Is(err, fs.ErrNotExist)) {
 			km, dek, err = v.recoverRotation(ctx, master, err, budget)
