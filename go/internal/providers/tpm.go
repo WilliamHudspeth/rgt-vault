@@ -2,6 +2,8 @@ package providers
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
@@ -157,7 +161,13 @@ func tpmRun(ctx context.Context, run Runner, args ...string) error {
 // tpm2_startauthsession, tpm2_policypcr, tpm2_unseal.
 func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 	ctx := context.Background()
-	p.recoverInstall() // an install a killed process left half done (RGT-562)
+	// Say the real reason first: an install is recorded and this account cannot
+	// take the lock that would recover it (checked before a scratch directory is
+	// made, which can fail for unrelated reasons, e.g. a read-only blob directory
+	// on a system without a tmpfs).
+	if err := p.refuseUnrecoverableInstall(); err != nil {
+		return nil, err
+	}
 
 	// P0-1 / RGT-518: everything the tools write (contexts and the plaintext
 	// unseal target) lives in a private 0700 scratch directory on a tmpfs
@@ -219,6 +229,19 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 		{"tpm2_unseal", "-c", ctxPath, "-o", outPath, "-p", "session:" + sessionPath},
 	}
 	for _, args := range steps {
+		if args[0] == "tpm2_load" {
+			// tpm2_load reads the private and the public blob, one after the
+			// other. An install renames them one after the other too, so without
+			// the install lock a load can see the new private blob with the old
+			// public one, which a TPM refuses ("tpm2_load failed"): a vault that
+			// would not open for as long as the install takes, or for good if the
+			// installer was killed. Hold the lock, finish or undo an install a
+			// killed process left half done (RGT-562), then load (RGT-518 review).
+			if err := p.loadLocked(ctx, args); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err := tpmRun(ctx, p.run, args...); err != nil {
 			return nil, err
 		}
@@ -239,6 +262,116 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 		return nil, fmt.Errorf("%w: unsealed secret is all zero bytes; refusing it", ErrTPM)
 	}
 	return secret, nil
+}
+
+// tpmReadLockWait bounds how long an unseal waits for an install of the blobs
+// (a rotation seals first, which a real TPM does in seconds).
+var tpmReadLockWait = 30 * time.Second
+
+// loadLocked runs the tpm2_load step (args) while holding <priv>.lock, the lock
+// every install holds, after completing or rolling back an interrupted install.
+//
+// LOCK ORDER (the vault's, which this must not invert): the database write lock
+// first (a rotation's transaction), and <priv>.lock only inside this function and
+// inside CommitMasterSecret, never held across a call into the vault. A master
+// rotation therefore does not hold <priv>.lock for its whole length (an earlier
+// attempt to, through vault.RotationLocker, inverted the order against RotateDEK,
+// which reads the master inside its own transaction: the master rotation then
+// waited for the database lock held by a DEK rotation that waited for this lock).
+// An open that meets an uncommitted rotation is completed by Open's recovery
+// instead (vault.recoverRotation).
+//
+// If the lock file cannot be created because the blob directory is read-only
+// nothing can be installed there by this user either, and the load runs without
+// the lock, with a warning on stderr (once). Any other failure to lock, a lock
+// file that is a symlink or not a regular file included, fails the unseal.
+func (p *TPMProvider) loadLocked(ctx context.Context, args []string) error {
+	unlock, err := secfile.TryLock(p.lockPath(), tpmReadLockWait)
+	switch {
+	case err == nil:
+		defer unlock()
+		alignLockOwner(p.lockPath(), p.PrivatePath) // root never leaves the service account a lock it cannot use
+		if err := p.recoverInstallLocked(); err != nil {
+			return err
+		}
+	case errors.Is(err, secfile.ErrLockTimeout):
+		return fmt.Errorf("%w: another process is installing the sealed blobs: %w", ErrTPM, err)
+	case lockUnusable(err):
+		// The lock cannot be taken here (a read-only blob directory or mount, or a
+		// lock file this account may not open). Nothing can complete or roll back an
+		// install without it, and reading while one is recorded could return the
+		// secret of an install that the locked path (another account's unseal) rolls
+		// back later: refuse then, and also when the record cannot be examined.
+		if recorded, why := p.installRecorded(); recorded {
+			return p.unrecoverableInstallError(why, err)
+		}
+		if warnedUnlockedLoad.CompareAndSwap(false, true) {
+			tpmWarn("WARNING: " + p.lockPath() + " cannot be used by this account (" + err.Error() + "): the sealed blobs " +
+				"are loaded without the install lock; do not rotate them from another account while this runs.")
+		}
+		if err := tpmRun(ctx, p.run, args...); err != nil {
+			return err
+		}
+		// An installer of the owning account may have recorded an install while the
+		// load ran: what was loaded may then be half of a pair. Discard it.
+		if recorded, why := p.installRecorded(); recorded {
+			return fmt.Errorf("%w: an install of the sealed blobs began while they were being loaded (%s); try again", ErrTPM, why)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: cannot take the install lock %s: %w", ErrTPM, p.lockPath(), err)
+	}
+	return tpmRun(ctx, p.run, args...)
+}
+
+// warnedUnlockedLoad limits the read-only-directory warning to once per process.
+var warnedUnlockedLoad atomic.Bool
+
+func (p *TPMProvider) unrecoverableInstallError(why string, lockErr error) error {
+	return fmt.Errorf("%w: an interrupted install of the sealed blobs is recorded or cannot be ruled out (%s) and %s "+
+		"cannot be locked from this account (%v): run the command as the account that owns the blobs, or fix the "+
+		"permissions of %s and its directory, so that the install can be recovered under the lock",
+		ErrTPM, why, filepath.Base(p.lockPath()), lockErr, filepath.Base(p.lockPath()))
+}
+
+// refuseUnrecoverableInstall is the early form of loadLocked's refusal: when an
+// install is recorded (or the record cannot be examined) and the lock is unusable
+// from this account, fail now. A usable lock, or one held by an installer, is left
+// to loadLocked.
+func (p *TPMProvider) refuseUnrecoverableInstall() error {
+	recorded, why := p.installRecorded()
+	if !recorded {
+		return nil
+	}
+	unlock, err := secfile.TryLock(p.lockPath(), 0)
+	if err == nil {
+		unlock()
+		return nil
+	}
+	if lockUnusable(err) {
+		return p.unrecoverableInstallError(why, err)
+	}
+	return nil
+}
+
+// installRecorded reports whether an install record exists, treating a record that
+// cannot be examined (any stat error but "does not exist") as recorded.
+func (p *TPMProvider) installRecorded() (bool, string) {
+	_, err := os.Lstat(p.installingPath())
+	switch {
+	case err == nil:
+		return true, filepath.Base(p.installingPath())
+	case errors.Is(err, fs.ErrNotExist):
+		return false, ""
+	}
+	return true, "cannot examine " + filepath.Base(p.installingPath()) + ": " + err.Error()
+}
+
+// lockUnusable: the lock file cannot be opened or created by this account
+// (permission, read-only file system), as opposed to being insecure (a symlink,
+// a FIFO), which fails the unseal.
+func lockUnusable(err error) bool {
+	return errors.Is(err, syscall.EROFS) || errors.Is(err, fs.ErrPermission)
 }
 
 func allZero(b []byte) bool {
@@ -299,6 +432,7 @@ func (p *TPMProvider) CommitMasterSecret(secret []byte) error {
 		return fmt.Errorf("%w: another process is installing the sealed blobs: %w", ErrTPM, err)
 	}
 	defer unlock()
+	alignLockOwner(p.lockPath(), p.PrivatePath)
 	if err := p.recoverInstallLocked(); err != nil {
 		return err
 	}
@@ -323,35 +457,21 @@ func (p *TPMProvider) CommitMasterSecret(secret []byte) error {
 	return nil
 }
 
-// tpmLockWait bounds the wait for <priv>.lock in a rotation.
-var tpmLockWait = 5 * time.Second
+// tpmLockWait bounds the wait for <priv>.lock in a rotation: as long as an unseal
+// may wait for an install (tpmReadLockWait), and longer than the load an unseal
+// holds it for.
+var tpmLockWait = 30 * time.Second
 
 func (p *TPMProvider) lockPath() string       { return p.PrivatePath + ".lock" }
 func (p *TPMProvider) installingPath() string { return p.PrivatePath + ".rgt-installing" }
 func (p *TPMProvider) installedPath() string  { return p.PrivatePath + ".rgt-installed" }
 
-// recoverInstall finishes or undoes an install of the blob set that a process
-// died in the middle of (RGT-562). The blobs are three files and a TPM refuses
-// a private blob that does not belong to its public blob, so a kill between
-// two of the renames leaves a vault no unseal can open. It is called before
-// every unseal and every install; when nothing was interrupted it costs two
-// stat calls, and when another process is installing right now (it holds
-// <priv>.lock) it does nothing.
-func (p *TPMProvider) recoverInstall() {
-	if _, err := os.Lstat(p.installingPath()); err != nil {
-		if _, err := os.Lstat(p.installedPath()); err != nil {
-			return
-		}
-	}
-	unlock, err := secfile.TryLock(p.lockPath(), 0)
-	if err != nil {
-		return // a live install owns the marker
-	}
-	defer unlock()
-	_ = p.recoverInstallLocked()
-}
-
-// recoverInstallLocked is recoverInstall with <priv>.lock held:
+// recoverInstallLocked finishes or undoes an install of the blob set that a
+// process died in the middle of (RGT-562), with <priv>.lock held. The blobs are
+// three files and a TPM refuses a private blob that does not belong to its
+// public blob, so a kill between two of the renames leaves a vault no unseal can
+// open. Every unseal calls it (under the lock, just before tpm2_load) and every
+// install does:
 //   - a ".rgt-installed" marker means every blob had been renamed: only the
 //     backups were left to delete, so they are deleted (roll forward);
 //   - a ".rgt-installing" marker means some blobs may be new and some old:
@@ -408,20 +528,63 @@ func (p *TPMProvider) recoverInstallLocked() error {
 		}
 		return fmt.Errorf("%w: read the interrupted install record: %w", ErrTPM, err)
 	}
+	owners := backupOwners{}
+	owners.dir, owners.dirOK = fileOwnerOfPath(filepath.Dir(p.PrivatePath))
+	owners.rec, owners.recOK = fileOwnerOfPath(p.installingPath())
 	for _, line := range strings.Split(strings.TrimSpace(string(plan)), "\n") {
 		kind, dst, ok := strings.Cut(line, " ")
 		if !ok {
 			continue
 		}
 		switch kind {
-		case "keep": // existed before: put the oldest backup back
-			bs := backups(dst)
-			if len(bs) > 0 {
-				if err := os.Rename(bs[0], dst); err != nil {
+		case "keep": // existed before: put a backup back
+			var good []string
+			rejected := 0
+			for _, b := range backups(dst) {
+				fi, err := os.Lstat(b)
+				if err != nil {
+					continue
+				}
+				// A zero-length "backup" is never a backup: an earlier build
+				// created the name empty before it linked the blob to it, and a
+				// kill in between left it. Restoring it would destroy the blob.
+				if fi.Mode().IsRegular() && fi.Size() == 0 {
+					_ = os.Remove(b)
+					continue
+				}
+				// Only a regular file owned by this user, by the owner of the blob
+				// directory or by the owner of the install record (root recovering the
+				// install of the service account, or the reverse) is restored. The
+				// backup IS the blob's own inode (a hard link), so its mode is the
+				// blob's: whoever can write the directory could replace the blob anyway.
+				if !fi.Mode().IsRegular() || !trustedBackupOwner(fi, owners) {
+					rejected++
+					continue
+				}
+				good = append(good, b)
+			}
+			switch {
+			case len(good) > 0:
+				if err := os.Rename(good[0], dst); err != nil {
 					return fmt.Errorf("%w: restore %s: %w", ErrTPM, filepath.Base(dst), err)
 				}
-				for _, extra := range bs[1:] {
+				for _, extra := range good { // a rename onto a hard link of itself leaves the source
 					_ = os.Remove(extra)
+				}
+			case rejected > 0:
+				// Backups exist and none may be trusted: the blob in place is the NEW
+				// one. Declaring success would drop the record and strand the vault.
+				return fmt.Errorf("%w: the interrupted install replaced %s, and its backup (%d candidate(s)) is not a regular "+
+					"file owned by this user, the blob directory's owner or the install record's owner; nothing was changed and "+
+					"the record %s is kept: run the command as the account that started the install, or restore the sealed "+
+					"blobs from your backup", ErrTPM, filepath.Base(dst), rejected, filepath.Base(p.installingPath()))
+			default:
+				if fi, err := os.Stat(dst); err != nil || fi.Size() == 0 {
+					// Nothing to restore from and nothing in place: say so, and keep
+					// the install record (the evidence) instead of declaring success.
+					return fmt.Errorf("%w: the interrupted install replaced %s and left no usable backup of it; "+
+						"restore the sealed blobs from your backup (the record %s is kept)",
+						ErrTPM, filepath.Base(dst), filepath.Base(p.installingPath()))
 				}
 			}
 		case "new": // did not exist before
@@ -505,10 +668,17 @@ func installAllMarked(marker, done string, files []installFile, hook func(int)) 
 		hook(0)
 	}
 	for n, f := range active {
-		bak, err := backupFile(f.dst)
+		var mid func()
+		if hook != nil {
+			mid = func() { hook(100 + n) } // inside backupFile, before the blob is linked to its backup
+		}
+		bak, err := backupFile(f.dst, mid)
 		if err != nil {
 			rollback()
 			return err
+		}
+		if hook != nil {
+			hook(200 + n) // backed up, not yet renamed
 		}
 		if err := os.Rename(f.src, f.dst); err != nil {
 			cleanup(bak) // dst was not touched
@@ -539,24 +709,43 @@ func installAllMarked(marker, done string, files []installFile, hook func(int)) 
 }
 
 // backupFile preserves path under a unique ".rgt-old-*" name and returns that
-// name, or "" when path does not exist.
-func backupFile(path string) (string, error) {
+// name, or "" when path does not exist. The name is never created as a file of
+// its own: a hard link is made straight to a fresh random name (a copy, through
+// ".part", where links are unsupported), so a process killed at any point leaves
+// either no backup or a complete one. (It used to create the name empty with
+// os.CreateTemp, remove it and link: a kill in between left an EMPTY backup
+// that the next recovery renamed over the real blob.) mid, when not nil, is
+// called once, just before the blob is linked (a kill point for the tests).
+func backupFile(path string, mid func()) (string, error) {
 	if _, err := os.Lstat(path); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", nil
 		}
 		return "", err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".rgt-old-*")
-	if err != nil {
-		return "", err
+	if mid != nil {
+		mid()
 	}
-	bak := tmp.Name()
-	_ = tmp.Close()
-	_ = os.Remove(bak)
-	if err := os.Link(path, bak); err == nil {
-		return bak, nil
+	for attempt := 0; attempt < 50; attempt++ {
+		var tok [6]byte
+		if _, err := rand.Read(tok[:]); err != nil {
+			return "", err
+		}
+		bak := path + ".rgt-old-" + hex.EncodeToString(tok[:])
+		err := os.Link(path, bak)
+		if err == nil {
+			return bak, nil
+		}
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return copyBackup(path, bak)
 	}
+	return "", fmt.Errorf("cannot find a free backup name for %s", filepath.Base(path))
+}
+
+// copyBackup is backupFile where hard links are unsupported.
+func copyBackup(path, bak string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err

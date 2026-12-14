@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -226,6 +227,9 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 		return err
 	}
 	defer memwipe.Wipe(oldMaster)
+	if v.testBeforeRotationTx != nil {
+		v.testBeforeRotationTx()
+	}
 
 	// RGT-562: everything that touches keychain.json.new happens inside the
 	// transaction, so the key lock (taken above) and the database write lock
@@ -256,6 +260,22 @@ func (v *Vault) RotateMaster(ctx context.Context) error {
 		memwipe.Wipe(staged)
 		if err != nil {
 			return v.explainStagingFailure(newPath, err)
+		}
+		// oldMaster was read BEFORE this transaction took the write lock. A rotation in
+		// another process may have switched the provider since and then died before
+		// its commit (its transaction rolled back, keychain.json still wraps under
+		// the old master and its .new is the only wrap under the new one). Discarding
+		// that .new below would then destroy the only way back in. Read the master
+		// again, now that no other rotation can be in flight, and go on only if the
+		// provider still holds the one this rotation unwrapped keychain.json with.
+		if again, err := v.provider.GetMasterSecret(); err != nil {
+			return err
+		} else {
+			same := bytes.Equal(again, oldMaster)
+			memwipe.Wipe(again)
+			if !same {
+				return v.staleHandleErr(errors.New("the provider's master secret changed after this rotation read it"))
+			}
 		}
 		if err := v.discardLeftoverNew(newPath); err != nil {
 			return err

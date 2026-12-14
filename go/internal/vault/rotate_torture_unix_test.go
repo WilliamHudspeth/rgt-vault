@@ -547,6 +547,26 @@ func runChaosRound(t *testing.T, dir string, k provKind, mode string, n int, kil
 	return
 }
 
+// RGT_TORTURE_KIND, when set, limits TestRotateTortureRandom to that provider
+// kind (file, keyring, dpapi, tpm...): a way to loop one kind quickly.
+func tortureKindsFiltered() []provKind {
+	all := tortureKinds()
+	want := os.Getenv("RGT_TORTURE_KIND")
+	if want == "" {
+		return all
+	}
+	var out []provKind
+	for _, k := range all {
+		if k.name == want {
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 { // a typo must not make the test pass without testing anything
+		panic("RGT_TORTURE_KIND=" + want + " matches no provider kind")
+	}
+	return out
+}
+
 func TestRotateTortureRandom(t *testing.T) {
 	if os.Getenv(envRTDir) != "" {
 		t.Skip()
@@ -558,7 +578,7 @@ func TestRotateTortureRandom(t *testing.T) {
 	totalKilled := 0
 	totals := map[string]int{}
 	for r := 0; r < rounds; r++ {
-		for _, k := range tortureKinds() {
+		for _, k := range tortureKindsFiltered() {
 			for _, mode := range []string{"master", "mixed"} {
 				label := fmt.Sprintf("round %d %s/%s", r, k.name, mode)
 				dir := t.TempDir()

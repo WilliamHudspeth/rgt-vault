@@ -316,6 +316,29 @@ file, so for the length of the call the plaintext exists in a scratch directory 
   The shipped `deploy/rgt-vault-go.service` sets it (`PrivateDevices=true` gives that unit its own `/dev/shm`
   tmpfs). The command-line default stays fail-open with the warning; flipping it to fail-closed on Linux is a
   candidate for the next minor release.
+* **An unseal cannot see a half-installed blob pair.** `tpm2_load` reads the private and the public blob one after
+  the other, and an install (`rotate`) renames them one after the other, so a load in between sees the new private
+  blob with the old public one, which the TPM refuses (`tpm2_load failed`). The unseal therefore takes `<priv>.lock`,
+  the lock every install holds, around `tpm2_load`, and finishes or rolls back an install a killed process left
+  half done before loading. It waits up to 30 s for an install in progress, then fails with "another process is
+  installing the sealed blobs". `<priv>.lock` is created next to the blobs on the first unseal and stays; if it
+  cannot be created (a read-only blob directory, where nobody can install either) the load runs without it.
+  Recovery restores a backup (a hard link of the blob, so it has the blob's mode: 0664 blobs are fine) only if it
+  is a regular, non-empty file that is not world-writable (group-writable is fine) and is owned by the running account,
+  by the blob directory's owner or by the owner of the install record (an owner that cannot be determined is not
+  trusted), so root can recover a service account's install and the reverse. If backups exist and none
+  qualifies, nothing is changed and the record is kept, with an error saying so (the blob in place is the new one).
+  When root takes the lock it gives the lock file the owner and group of the private blob, so the service account
+  can still use it. An account that cannot use the lock (read-only blob directory or mount, a lock file it may not
+  open) loads without it with a warning, but refuses while an install is recorded (`<priv>.rgt-installing`), or when that record cannot be examined, and
+  discards the load if a record appeared while it ran: the owner's locked unseal would roll that install back later.
+  Lock order: the vault's database write lock first, `<priv>.lock` only inside the unseal's `tpm2_load` step and
+  inside an install, never held across a call into the vault (a master rotation does not hold it for its whole
+  length: that inverted the order against a DEK rotation, which reads the master inside its own transaction). An
+  open that meets a rotation that installed the new blobs and has not committed yet is completed by Open's recovery.
+  A lock file that is a symlink or not a regular file fails the unseal; one this user cannot write (another account
+  created it) is locked read-only; with a read-only blob directory the load runs without the lock and a warning is
+  printed once.
 * The sealed blobs are encrypted and stay where they are. `rotate` still writes the new blobs into a
   `.rgt-rotate-*` directory next to the old ones (they must be on the same file system for the atomic rename) and
   uses the `<priv>.rgt-installing` / `<priv>.rgt-installed` roll-back/roll-forward protocol of RGT-562 unchanged.

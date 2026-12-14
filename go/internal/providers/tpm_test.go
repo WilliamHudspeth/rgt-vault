@@ -83,6 +83,20 @@ func sealedFixture(t *testing.T) (dir, priv, pub string) {
 	return
 }
 
+// dirNamesNoLock is dirNames without "master_secret.priv.lock", which an unseal
+// leaves (like the file provider's lock): its tpm2_load runs under the install
+// lock. No other lock file is filtered.
+func dirNamesNoLock(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	for _, n := range dirNames(t, dir) {
+		if n != "master_secret.priv.lock" {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 func dirNames(t *testing.T, dir string) []string {
 	t.Helper()
 	es, err := os.ReadDir(dir)
@@ -192,7 +206,7 @@ func TestTPMUnsealSequence(t *testing.T) {
 	if flushed != 3 {
 		t.Errorf("flushed %d contexts, want 3", flushed)
 	}
-	if left := dirNames(t, dir); !reflect.DeepEqual(left, []string{"master_secret.priv", "master_secret.pub"}) {
+	if left := dirNamesNoLock(t, dir); !reflect.DeepEqual(left, []string{"master_secret.priv", "master_secret.pub"}) {
 		t.Fatalf("leftover files: %v", left)
 	}
 }
@@ -279,7 +293,7 @@ func TestTPMErrorsDoNotEchoToolOutput(t *testing.T) {
 			t.Errorf("%s: message %q", tool, msg)
 		}
 		// No scratch leftovers even on failure.
-		if left := dirNames(t, filepath.Dir(priv)); len(left) != 2 {
+		if left := dirNamesNoLock(t, filepath.Dir(priv)); len(left) != 2 {
 			t.Errorf("%s: leftovers %v", tool, left)
 		}
 	}
@@ -550,12 +564,12 @@ func TestZeroAndRemove(t *testing.T) {
 func TestBackupFileUniqueAndRestorable(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "blob")
-	if bak, err := backupFile(path); err != nil || bak != "" {
+	if bak, err := backupFile(path, nil); err != nil || bak != "" {
 		t.Fatalf("missing file: %q %v", bak, err)
 	}
 	_ = os.WriteFile(path, []byte("v1"), 0o600)
-	b1, err1 := backupFile(path)
-	b2, err2 := backupFile(path)
+	b1, err1 := backupFile(path, nil)
+	b2, err2 := backupFile(path, nil)
 	if err1 != nil || err2 != nil || b1 == b2 || b1 == "" {
 		t.Fatalf("backups must be unique: %q %q %v %v", b1, b2, err1, err2)
 	}
@@ -575,7 +589,7 @@ func TestBackupFileCopyFallback(t *testing.T) {
 	// A directory cannot be hard-linked or read: backup must fail cleanly.
 	sub := filepath.Join(dir, "sub")
 	_ = os.Mkdir(sub, 0o700)
-	if _, err := backupFile(sub); err == nil {
+	if _, err := backupFile(sub, nil); err == nil {
 		t.Fatal("backing up a directory must fail")
 	}
 }

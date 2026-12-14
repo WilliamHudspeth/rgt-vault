@@ -96,7 +96,7 @@ func TestTPMScratchDiskFallbackWarns(t *testing.T) {
 			}
 		}
 	}
-	if left := dirNames(t, dir); len(left) != 2 {
+	if left := dirNamesNoLock(t, dir); len(left) != 2 {
 		t.Errorf("leftovers beside the blobs: %v", left)
 	}
 }

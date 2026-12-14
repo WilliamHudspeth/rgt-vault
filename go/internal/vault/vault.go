@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -171,6 +172,7 @@ type Vault struct {
 	testBeforeSwap          func() error      // called after commit, before the rename
 	testAfterCommit         func()
 	testMasterPreCommit     func() error // RotateMaster: after the provider switched, before the commit
+	testBeforeRotationTx    func()       // RotateMaster: the old master was read, the transaction not yet begun
 	testAfterNewWritten     func() error // RotateMaster: keychain.json.new written, provider not yet switched
 	testAfterRename         func()       // after installPending renamed .new over keychain.json
 	testAfterDiscard        func()       // after a rotation removed a leftover .new
@@ -359,6 +361,9 @@ func (v *Vault) load(ctx context.Context) error {
 			}
 		}
 	}
+	if testBeforeOpenMasterGet != nil {
+		testBeforeOpenMasterGet()
+	}
 	master, err := v.provider.GetMasterSecret()
 	if err != nil {
 		return err
@@ -458,6 +463,8 @@ var (
 // it; the master passed in is wiped here when it is replaced).
 func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Duration) (*keychain.Manager, []byte, []byte, error) {
 	deadline := time.Now().Add(budget)
+	lastFailure := ""
+	unknownRetries := 0
 	for pause := 50 * time.Millisecond; ; {
 		km := keychain.New(v.keychainPath)
 		dek, err := km.Load(master, v.vaultID, v.keyEpoch)
@@ -465,9 +472,28 @@ func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Dur
 			errors.Is(err, fs.ErrNotExist)) {
 			km, dek, err = v.recoverRotation(ctx, master, err, budget)
 		}
-		if err == nil || !(errors.Is(err, ErrRotationInProgress) || errors.Is(err, errInstallEpochMoved)) ||
-			time.Now().After(deadline) {
+		retry := err != nil && (errors.Is(err, ErrRotationInProgress) || errors.Is(err, errInstallEpochMoved))
+		if err != nil && !retry && (errors.Is(err, keychain.ErrRollback) || errors.Is(err, keychain.ErrUnwrapFailed)) {
+			// Any rollback or unwrap failure that survived recoverRotation may be an
+			// open racing another one's recovery: the epoch it read, the keychain it
+			// loaded and the .new it looked for were not read at one instant. Look
+			// again, as long as something moved (the epoch, the master secret, or the
+			// files) since the last failure; a genuine rollback or wrong key is the
+			// same twice and is reported at once.
+			fp, known := v.stateFingerprint(ctx, master)
+			switch {
+			case !known && unknownRetries < 3: // cannot tell whether anything moved: look a few more times, then report
+				unknownRetries++
+				retry = true
+			case known && fp != lastFailure:
+				lastFailure, retry = fp, true
+			}
+		}
+		if !retry || time.Now().After(deadline) {
 			return km, dek, master, err
+		}
+		if km != nil {
+			_ = km.Close()
 		}
 		time.Sleep(pause)
 		if pause < 500*time.Millisecond {
@@ -476,19 +502,92 @@ func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Dur
 		if testAfterRecoverWait != nil {
 			testAfterRecoverWait()
 		}
-		if e, eerr := v.store.KeyEpoch(ctx); eerr == nil {
-			v.keyEpoch = e
+		if e, eerr := v.store.KeyEpoch(ctx); eerr == nil && e > v.keyEpoch {
+			v.keyEpoch = e // only forward: an older database than the one read is a rollback, never "refreshed" into acceptance
 		}
-		if fresh, gerr := v.provider.GetMasterSecret(); gerr == nil {
-			memwipe.Wipe(master)
-			master = fresh
+		fresh, gerr := v.provider.GetMasterSecret()
+		if gerr != nil {
+			// Not "retry with the stale master": that would end in a misleading
+			// "does not match this vault". Say what the provider said.
+			return nil, nil, master, gerr
 		}
+		memwipe.Wipe(master)
+		master = fresh
 	}
 }
+
+// stateFingerprint summarises what a failed open looked at: the key epoch it
+// holds, the master secret it holds (a short hash), keychain.json and
+// keychain.json.new (size, time, inode, or absent). Two failures with the same
+// fingerprint, the second taken after epoch and master were read again, mean
+// nothing moved in between.
+func (v *Vault) stateFingerprint(ctx context.Context, master []byte) (fp string, known bool) {
+	sum := sha256.Sum256(master)
+	e, eerr := v.store.KeyEpoch(ctx)
+	files, filesKnown := v.fingerprintFiles()
+	return fmt.Sprintf("%d|%d|%x|%s", v.keyEpoch, e, sum[:8], files), eerr == nil && filesKnown
+}
+
+// fingerprintFiles describes keychain.json and keychain.json.new. A stat error
+// that is not "does not exist" (permission, I/O) says nothing about whether the
+// files moved: it is not a stable state, however often it repeats, so known is
+// false then.
+func (v *Vault) fingerprintFiles() (sig string, known bool) {
+	kc, nw := fileSignature(v.keychainPath), fileSignature(v.keychainPath+".new")
+	return kc + "|" + nw, !strings.HasPrefix(kc, "err:") && !strings.HasPrefix(nw, "err:")
+}
+
+// fileSignature is a stable description of a file for stateFingerprint: "-" when
+// it does not exist, "err:<reason>" when it cannot be examined (permission, I/O:
+// not the same thing as missing), otherwise its size, modification time and mode
+// plus the identity of the file (device and inode on Unix, volume and file index
+// on Windows), which a rename over it changes. Only explicit scalar fields: never fi.Sys() formatted
+// (a pointer's address differs on every Stat).
+func fileSignature(path string) string {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "-"
+		}
+		var pe *fs.PathError
+		if errors.As(err, &pe) {
+			err = pe.Err
+		}
+		return "err:" + err.Error()
+	}
+	return fmt.Sprintf("%d/%d/%o/%s", fi.Size(), fi.ModTime().UnixNano(), uint32(fi.Mode()), fileIdentity(path, fi))
+}
+
+// testRecoverRotationEntry runs at the top of recoverRotation (tests only).
+var testRecoverRotationEntry func()
+
+// testBeforeOpenMasterGet runs in Open after the key epoch was read and before
+// the provider is asked for the master secret (tests only).
+var testBeforeOpenMasterGet func()
 
 // testAfterRecoverWait runs in openKeychain after it waited out a rotation in
 // flight, before it reads the epoch and the master again (tests only).
 var testAfterRecoverWait func()
+
+// completedMeanwhile is recoverRotation when there is no keychain.json.new (any
+// more): either nothing was pending, or another process completed the recovery
+// (committed the epoch, renamed the .new) after this open read the epoch and
+// loaded keychain.json, so what it loaded is stale. If the key epoch moved, ask
+// the retry loop to read epoch and master again; if keychain.json now loads
+// under this open's master and epoch, use it. Otherwise orig stands (a
+// "does not match this vault" for a vault that had been completed under it would
+// be a lie, and a transient failure for concurrent opens).
+func (v *Vault) completedMeanwhile(ctx context.Context, master []byte, orig error) (*keychain.Manager, []byte, error) {
+	if e, eerr := v.store.KeyEpoch(ctx); eerr == nil && e > v.keyEpoch { // forward only, as above
+		return nil, nil, fmt.Errorf("%w: another process completed the rotation", errInstallEpochMoved)
+	}
+	km := keychain.New(v.keychainPath)
+	if dek, err := km.Load(master, v.vaultID, v.keyEpoch); err == nil {
+		return km, dek, nil
+	}
+	_ = km.Close()
+	return nil, nil, orig
+}
 
 // recoverRotation completes a rotation that was interrupted around the
 // replacement of keychain.json by keychain.json.new:
@@ -504,8 +603,11 @@ var testAfterRecoverWait func()
 // only the holder of that master can produce.
 func (v *Vault) recoverRotation(ctx context.Context, master []byte, orig error, wait time.Duration) (*keychain.Manager, []byte, error) {
 	newPath := v.keychainPath + ".new"
+	if testRecoverRotationEntry != nil {
+		testRecoverRotationEntry()
+	}
 	if _, err := os.Stat(newPath); err != nil {
-		return nil, nil, orig
+		return v.completedMeanwhile(ctx, master, orig)
 	}
 	pending := keychain.New(newPath)
 	defer func() { _ = pending.Close() }()
@@ -517,6 +619,9 @@ func (v *Vault) recoverRotation(ctx context.Context, master []byte, orig error, 
 		bump = true
 	}
 	if err != nil {
+		if _, serr := os.Stat(newPath); serr != nil { // renamed away while we were reading it
+			return v.completedMeanwhile(ctx, master, orig)
+		}
 		return nil, nil, orig
 	}
 	// The .new key must actually decrypt the stored rows: a stale .new from
@@ -611,6 +716,11 @@ func (v *Vault) casEpoch(ctx context.Context, old, new int64) error {
 		}
 		return busyErr(tx.Commit())
 	default:
+		if cur > new {
+			// Another open completed this recovery and a rotation has moved on since:
+			// this open's epoch and master are stale, the retry loop reads them again.
+			return fmt.Errorf("%w: key_epoch is %d during recovery (expected %d)", errInstallEpochMoved, cur, old)
+		}
 		return fmt.Errorf("vault: key_epoch is %d during recovery (expected %d)", cur, old)
 	}
 }
