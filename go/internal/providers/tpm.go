@@ -161,6 +161,13 @@ func tpmRun(ctx context.Context, run Runner, args ...string) error {
 // tpm2_startauthsession, tpm2_policypcr, tpm2_unseal.
 func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 	ctx := context.Background()
+	// Say the real reason first: an install is recorded and this account cannot
+	// take the lock that would recover it (checked before a scratch directory is
+	// made, which can fail for unrelated reasons, e.g. a read-only blob directory
+	// on a system without a tmpfs).
+	if err := p.refuseUnrecoverableInstall(); err != nil {
+		return nil, err
+	}
 
 	// P0-1 / RGT-518: everything the tools write (contexts and the plaintext
 	// unseal target) lives in a private 0700 scratch directory on a tmpfs
@@ -296,10 +303,7 @@ func (p *TPMProvider) loadLocked(ctx context.Context, args []string) error {
 		// secret of an install that the locked path (another account's unseal) rolls
 		// back later: refuse then, and also when the record cannot be examined.
 		if recorded, why := p.installRecorded(); recorded {
-			return fmt.Errorf("%w: an interrupted install of the sealed blobs is recorded or cannot be ruled out (%s) and %s "+
-				"cannot be locked from this account (%v): run the command as the account that owns the blobs, or fix the "+
-				"permissions of %s and its directory, so that the install can be recovered under the lock",
-				ErrTPM, why, filepath.Base(p.lockPath()), err, filepath.Base(p.lockPath()))
+			return p.unrecoverableInstallError(why, err)
 		}
 		if warnedUnlockedLoad.CompareAndSwap(false, true) {
 			tpmWarn("WARNING: " + p.lockPath() + " cannot be used by this account (" + err.Error() + "): the sealed blobs " +
@@ -322,6 +326,33 @@ func (p *TPMProvider) loadLocked(ctx context.Context, args []string) error {
 
 // warnedUnlockedLoad limits the read-only-directory warning to once per process.
 var warnedUnlockedLoad atomic.Bool
+
+func (p *TPMProvider) unrecoverableInstallError(why string, lockErr error) error {
+	return fmt.Errorf("%w: an interrupted install of the sealed blobs is recorded or cannot be ruled out (%s) and %s "+
+		"cannot be locked from this account (%v): run the command as the account that owns the blobs, or fix the "+
+		"permissions of %s and its directory, so that the install can be recovered under the lock",
+		ErrTPM, why, filepath.Base(p.lockPath()), lockErr, filepath.Base(p.lockPath()))
+}
+
+// refuseUnrecoverableInstall is the early form of loadLocked's refusal: when an
+// install is recorded (or the record cannot be examined) and the lock is unusable
+// from this account, fail now. A usable lock, or one held by an installer, is left
+// to loadLocked.
+func (p *TPMProvider) refuseUnrecoverableInstall() error {
+	recorded, why := p.installRecorded()
+	if !recorded {
+		return nil
+	}
+	unlock, err := secfile.TryLock(p.lockPath(), 0)
+	if err == nil {
+		unlock()
+		return nil
+	}
+	if lockUnusable(err) {
+		return p.unrecoverableInstallError(why, err)
+	}
+	return nil
+}
 
 // installRecorded reports whether an install record exists, treating a record that
 // cannot be examined (any stat error but "does not exist") as recorded.

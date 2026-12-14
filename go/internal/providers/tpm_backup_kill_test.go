@@ -386,3 +386,28 @@ func TestTPMUnlockedLoadFailsClosedOnRecordUncertainty(t *testing.T) {
 		t.Fatalf("an install that began during the unlocked load: %x %v", got, err)
 	}
 }
+
+// Without a tmpfs (macOS) the scratch directory goes beside the blobs, which may be
+// read-only: with an install recorded the refusal that explains the lock comes
+// first, not "cannot create unseal scratch directory".
+func TestTPMRecordedInstallRefusalComesBeforeScratchCreation(t *testing.T) {
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("needs a non-root Unix user")
+	}
+	useNoTmpfs(t)
+	priv, pub := pairFixture(t, bytes.Repeat([]byte{0x11}, 32))
+	run := &pairRunner{}
+	p, _ := NewTPMProvider(priv, pub, WithRunner(run.Run))
+	if err := os.WriteFile(p.installingPath(), []byte("keep "+priv+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(priv)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+	_, err := p.GetMasterSecret()
+	if err == nil || !strings.Contains(err.Error(), "interrupted install") || strings.Contains(err.Error(), "scratch") {
+		t.Fatalf("got %v", err)
+	}
+}
