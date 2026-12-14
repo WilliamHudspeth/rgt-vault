@@ -8,6 +8,9 @@ import (
 	"syscall"
 )
 
+// ownersKnowable: file ownership exists on this OS.
+const ownersKnowable = true
+
 // tpmEUID and tpmFileOwner are the identity helpers of the backup trust check;
 // variables so tests can simulate other accounts without root.
 var (
@@ -41,7 +44,7 @@ func alignLockOwner(lockPath, privPath string) {
 	if tpmEUID() != 0 {
 		return
 	}
-	pi, err := os.Lstat(privPath) // a blob that is a symlink: leave the lock alone
+	pi, err := os.Stat(privPath) // the operator's configured blob path, followed as before; only the lock needs O_NOFOLLOW
 	if err != nil || !pi.Mode().IsRegular() {
 		return
 	}

@@ -520,8 +520,13 @@ func (p *TPMProvider) recoverInstallLocked() error {
 	// the line spells, which may be another spelling of the same directory, another
 	// directory entirely, or an attack).
 	recPath := p.installingPath()
-	if _, err := os.Lstat(p.installedPath()); err == nil {
+	switch _, err := os.Lstat(p.installedPath()); {
+	case err == nil:
 		recPath = p.installedPath()
+	case !errors.Is(err, fs.ErrNotExist):
+		// The marker rolls the install forward by existing: one that cannot be
+		// examined may exist, so nothing is done.
+		return fmt.Errorf("%w: cannot examine %s: %w", ErrTPM, filepath.Base(p.installedPath()), err)
 	}
 	if err := p.checkRecordOwner(recPath); err != nil {
 		return err
@@ -614,13 +619,19 @@ func (p *TPMProvider) recoverInstallLocked() error {
 
 type recEntry struct{ kind, dst string }
 
-// ownDestinations maps a file name to the provider's own blob destination.
-func (p *TPMProvider) ownDestinations() map[string]string {
-	return map[string]string{
-		filepath.Base(p.PrivatePath):           p.PrivatePath,
-		filepath.Base(p.PublicPath):            p.PublicPath,
-		filepath.Base(pcrsPath(p.PrivatePath)): pcrsPath(p.PrivatePath),
+// ownDestinations maps a file name to the provider's own blob destination. Two
+// destinations with the same file name (a private and a public blob of one name in
+// different directories) cannot be told apart by name: an error then.
+func (p *TPMProvider) ownDestinations() (map[string]string, error) {
+	m := map[string]string{}
+	for _, d := range []string{p.PrivatePath, p.PublicPath, pcrsPath(p.PrivatePath)} {
+		if prev, dup := m[filepath.Base(d)]; dup && prev != d {
+			return nil, fmt.Errorf("%w: %s and %s have the same file name, so an install record cannot say which is meant; "+
+				"it was not acted on and is kept (give the blobs different names)", ErrTPM, prev, d)
+		}
+		m[filepath.Base(d)] = d
 	}
+	return m, nil
 }
 
 // parseRecord turns the install record into entries on the provider's OWN
@@ -628,8 +639,12 @@ func (p *TPMProvider) ownDestinations() map[string]string {
 // outside the three blobs, another kind) refuses the whole record: nothing is
 // changed and the record is kept.
 func (p *TPMProvider) parseRecord(plan []byte) ([]recEntry, error) {
-	own := p.ownDestinations()
+	own, err := p.ownDestinations()
+	if err != nil {
+		return nil, err
+	}
 	var out []recEntry
+	seen := map[string]bool{}
 	for _, line := range strings.Split(strings.TrimSpace(string(plan)), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -642,26 +657,43 @@ func (p *TPMProvider) parseRecord(plan []byte) ([]recEntry, error) {
 				"(docs/guides/providers.md, \"TPM: recovering an interrupted install by hand\")",
 				ErrTPM, filepath.Base(p.installingPath()), line)
 		}
+		if seen[dst] {
+			// "keep priv" then "new priv" would restore the blob and then delete it.
+			return nil, fmt.Errorf("%w: the install record %s names %s more than once; it was not acted on and is kept "+
+				"(docs/guides/providers.md, \"TPM: recovering an interrupted install by hand\")",
+				ErrTPM, filepath.Base(p.installingPath()), filepath.Base(dst))
+		}
+		seen[dst] = true
 		out = append(out, recEntry{kind, dst})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: the install record %s is empty; it was not acted on and is kept as evidence "+
+			"(delete it if it is not an interrupted install of yours)", ErrTPM, filepath.Base(p.installingPath()))
 	}
 	return out, nil
 }
 
-// checkRecordOwner refuses a record (or marker) that is not a regular file owned by
+// checkRecordOwner refuses (fails closed on every doubt: only "does not exist" passes) a record (or marker) that is not a regular file owned by
 // this account, root, the blob directory's owner or the owner of the private blob in
 // place: anyone who can create files in a shared blob directory can plant one, so its
 // own owner is never what makes it trustworthy. Where ownership is unknown it passes.
 func (p *TPMProvider) checkRecordOwner(path string) error {
 	fi, err := os.Lstat(path)
-	if err != nil {
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil // gone: nothing to act on
+	}
+	if err != nil {
+		return fmt.Errorf("%w: cannot examine %s: %w; it was not acted on", ErrTPM, filepath.Base(path), err)
 	}
 	if !fi.Mode().IsRegular() {
 		return fmt.Errorf("%w: %s is not a regular file; it was not acted on", ErrTPM, filepath.Base(path))
 	}
+	if !ownersKnowable {
+		return nil // no file ownership on this OS
+	}
 	uid, ok := tpmFileOwner(fi)
 	if !ok {
-		return nil
+		return fmt.Errorf("%w: the owner of %s cannot be determined; it was not acted on and is kept", ErrTPM, filepath.Base(path))
 	}
 	o := p.backupOwnerSet().with(p.PrivatePath)
 	if !o.allowed(uid) {

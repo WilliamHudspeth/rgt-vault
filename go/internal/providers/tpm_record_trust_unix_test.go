@@ -306,3 +306,151 @@ func TestTPMImmutableLockFileIsLockedReadOnly(t *testing.T) {
 		t.Fatalf("loads=%d", run.loads)
 	}
 }
+
+// A record naming one destination twice ("keep priv" then "new priv" would restore the
+// blob and then delete it) is refused whole and kept.
+func TestTPMRecordNamingADestinationTwiceIsRefused(t *testing.T) {
+	useScratchBase(t)
+	priv, pub := pairFixture(t, bytes.Repeat([]byte{0x22}, 32))
+	p, _ := NewTPMProvider(priv, pub, WithRunner((&pairRunner{}).Run))
+	if err := os.WriteFile(p.installingPath(), []byte("keep "+priv+"\nnew "+priv+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.GetMasterSecret(); err == nil || !strings.Contains(err.Error(), "more than once") {
+		t.Fatalf("got %v", err)
+	}
+	for _, f := range []string{priv, pub, p.installingPath()} {
+		if _, err := os.Lstat(f); err != nil {
+			t.Errorf("%s is gone", filepath.Base(f))
+		}
+	}
+}
+
+// An empty (or blank) record is refused and kept as evidence, not "recovered".
+func TestTPMEmptyRecordIsRefusedAndKept(t *testing.T) {
+	useScratchBase(t)
+	for _, content := range []string{"", "\n\n  \n"} {
+		priv, pub := pairFixture(t, bytes.Repeat([]byte{0x22}, 32))
+		p, _ := NewTPMProvider(priv, pub, WithRunner((&pairRunner{}).Run))
+		if err := os.WriteFile(p.installingPath(), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.GetMasterSecret(); err == nil || !strings.Contains(err.Error(), "is empty") {
+			t.Fatalf("content %q: got %v", content, err)
+		}
+		if _, err := os.Lstat(p.installingPath()); err != nil {
+			t.Errorf("content %q: the record was removed", content)
+		}
+	}
+}
+
+// Recovery fails closed: a record or marker that cannot be examined, or whose owner
+// cannot be determined, is refused and kept (the marker rolls forward by existing).
+func TestTPMRecordFailsClosedOnDoubt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	useScratchBase(t)
+
+	// owner unknown
+	priv, pub := pairFixture(t, bytes.Repeat([]byte{0x22}, 32))
+	p, _ := NewTPMProvider(priv, pub, WithRunner((&pairRunner{}).Run))
+	if err := os.WriteFile(p.installingPath(), []byte("new "+pub+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldOwner := tpmFileOwner
+	t.Cleanup(func() { tpmFileOwner = oldOwner })
+	tpmFileOwner = func(fi os.FileInfo) (uint32, bool) {
+		if strings.Contains(fi.Name(), ".rgt-install") {
+			return 0, false
+		}
+		return oldOwner(fi)
+	}
+	if err := p.recoverInstallLocked(); err == nil || !strings.Contains(err.Error(), "cannot be determined") {
+		t.Fatalf("unknown owner: %v", err)
+	}
+	if _, err := os.Lstat(pub); err != nil {
+		t.Errorf("the blob was deleted on an unowned record: %v", err)
+	}
+	tpmFileOwner = oldOwner
+
+	// the marker cannot be examined (unsearchable directory)
+	priv, pub = pairFixture(t, bytes.Repeat([]byte{0x22}, 32))
+	p, _ = NewTPMProvider(priv, pub, WithRunner((&pairRunner{}).Run))
+	if err := os.WriteFile(p.installedPath(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(priv, priv+".rgt-old-abc"); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(priv)
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	err := p.recoverInstallLocked()
+	_ = os.Chmod(dir, 0o700)
+	if err == nil || !strings.Contains(err.Error(), "cannot examine master_secret.priv.rgt-installed") {
+		t.Fatalf("unexaminable marker: %v", err)
+	}
+	// and the record's own check refuses an entry it cannot examine
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	err = p.checkRecordOwner(p.installingPath())
+	_ = os.Chmod(dir, 0o700)
+	if err == nil || !strings.Contains(err.Error(), "cannot examine") {
+		t.Fatalf("checkRecordOwner on an unexaminable record: %v", err)
+	}
+	if _, err := os.Lstat(p.installedPath()); err != nil {
+		t.Errorf("the marker was acted on: %v", err)
+	}
+}
+
+// Two destinations with the same file name (priv and pub of one name in different
+// directories) cannot be told apart in a record: refused, kept.
+func TestTPMRecordWithCollidingBlobNamesIsRefused(t *testing.T) {
+	useScratchBase(t)
+	a, b := t.TempDir(), t.TempDir()
+	priv, pub := filepath.Join(a, "blob"), filepath.Join(b, "blob")
+	if err := pairWrite(priv, pub, bytes.Repeat([]byte{0x22}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := NewTPMProvider(priv, pub, WithRunner((&pairRunner{}).Run))
+	if err := os.WriteFile(p.installingPath(), []byte("new "+pub+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.recoverInstallLocked(); err == nil || !strings.Contains(err.Error(), "same file name") {
+		t.Fatalf("got %v", err)
+	}
+	for _, f := range []string{priv, pub, p.installingPath()} {
+		if _, err := os.Lstat(f); err != nil {
+			t.Errorf("%s is gone", f)
+		}
+	}
+}
+
+// A private blob that is a symlink (the operator's own configuration) is followed as
+// before when root aligns the lock; only the lock path is not followed.
+func TestAlignLockOwnerFollowsAConfiguredBlobSymlink(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.priv")
+	if err := os.WriteFile(real, []byte("blob"), 0o660); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(real, 0o660)
+	priv := filepath.Join(dir, "master_secret.priv")
+	if err := os.Symlink(real, priv); err != nil {
+		t.Fatal(err)
+	}
+	lock := priv + ".lock"
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldEUID := tpmEUID
+	t.Cleanup(func() { tpmEUID = oldEUID })
+	tpmEUID = func() int { return 0 }
+	alignLockOwner(lock, priv)
+	if fi, _ := os.Stat(lock); fi.Mode().Perm() != 0o660 {
+		t.Fatalf("lock mode %o, want 660 (aligned to the blob behind the symlink)", fi.Mode().Perm())
+	}
+}

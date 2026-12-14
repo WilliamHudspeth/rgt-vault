@@ -13,6 +13,8 @@ func fileOwnerOfPath(string) (uint32, bool) { return 0, false }
 
 func alignLockOwner(string, string) {}
 
+const ownersKnowable = false
+
 type backupOwners struct{}
 
 func (backupOwners) with(string) backupOwners           { return backupOwners{} }
