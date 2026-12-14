@@ -307,10 +307,7 @@ jobs:
 
   # Windows: Credential Manager keyring + DPAPI against real Python, on the
   # hosted runner. Not in the required aggregate until it has a track record.
-  # macOS is deliberately absent: `security add-generic-password` (called by
-  # the Go provider's live tests) hangs on the hosted macos-latest runner even
-  # with an unlocked temporary default keychain, so the macOS Keychain stays a
-  # human checklist item (docs/guides/migration-python-to-go.md, appendix).
+  # macOS has its own job below (macos-keychain, RGT-507).
   providers:
     name: providers (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -348,6 +345,73 @@ jobs:
           export RGT_VAULT_PYTHON="$(python -c 'import sys; print(sys.executable)')"
           go test -count=1 -v -timeout 15m ./internal/compat \
             -run 'TestPythonDPAPIInterop|TestKeyringInPlaceMigration'
+
+  # RGT-507: the macOS Keychain live tests, against a THROW-AWAY keychain file
+  # that the tests create, unlock and delete themselves (never the runner's login
+  # keychain, whose default and search list are checked unchanged). Every
+  # security(1) call fails after 15 s instead of hanging. Not in the required
+  # aggregate until it has a track record, like the Windows providers job.
+  #
+  # Why this job used to hang: the Go seal path passed `-T /usr/bin/security`,
+  # and `-U -T` on an EXISTING item rewrites its ACL, which makes macOS raise a
+  # SecurityAgent confirmation dialog. A hosted runner has nobody to click it, and
+  # securityd then blocks every other keychain request (plain adds, other
+  # keychains) until the dialog is gone. Measured on macos-latest (macOS 26),
+  # run 49169834709: add, `-U` update and find without -T all return at once;
+  # `-U -T` on an existing item never does. The flag was redundant (the creating
+  # tool is trusted already) and is gone.
+  macos-keychain:
+    name: macos keychain (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Go provider live tests against a throw-away keychain
+        working-directory: go
+        env:
+          RGT_TEST_MACOS_KEYCHAIN: "1"
+          RGT_TEST_REAL_KEYRING: "1"
+          # A keychain that cannot be created or written is a failure here, not a skip.
+          RGT_TEST_MACOS_KEYCHAIN_REQUIRED: "1"
+        run: |
+          out=$(go test -count=1 -v -timeout 6m \
+            -run 'TestLiveKeyring|TestLiveMacOSKeychain|TestLiveKeychainRequiresThrowaway|TestCheckThrowawayKeychain' \
+            ./internal/providers 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          # A renamed or filtered test prints "no tests to run" and exits 0, and a
+          # skipped one hides: each live test must be seen to PASS, none to SKIP.
+          for t in TestLiveKeyring TestLiveKeyringTwoVaults TestLiveMacOSKeychain TestLiveKeychainRequiresThrowaway TestCheckThrowawayKeychain; do
+            if ! echo "$out" | grep -q -- "--- PASS: $t "; then
+              echo "::error::$t did not run and pass (renamed, moved, filtered out or skipped?)"
+              exit 1
+            fi
+          done
+          if echo "$out" | grep -q -- "--- SKIP"; then
+            echo "::error::a live keychain test was skipped"
+            exit 1
+          fi
+      - name: Nothing leaked into the login keychain
+        if: always()
+        run: |
+          # The dump must itself succeed: a failing `security dump-keychain` piped
+          # into `grep -q` would otherwise read as "clean".
+          dump="$(security dump-keychain "$HOME/Library/Keychains/login.keychain-db" 2>&1)" || {
+            echo "::error::could not dump the login keychain to check it"; echo "$dump" | head -5; exit 1; }
+          if [ -z "$dump" ]; then
+            echo "::error::the login keychain dump is empty, so it proves nothing"; exit 1
+          fi
+          if echo "$dump" | grep -Eq 'rgt[-_](vault|canary)'; then
+            echo "::error::the live tests left items in the login keychain"
+            exit 1
+          fi
+          echo "login keychain is clean ($(echo "$dump" | grep -c '^keychain:') dump header(s) read)"
 
   required-status:
     name: required-status-checks

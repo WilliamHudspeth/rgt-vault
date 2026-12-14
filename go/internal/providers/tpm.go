@@ -158,24 +158,32 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 	ctx := context.Background()
 	p.recoverInstall() // an install a killed process left half done (RGT-562)
 
-	// P0-1: everything the tools write (contexts and the plaintext unseal
-	// target) lives in a private 0700 scratch directory created next to the
-	// sealed blobs, so other users can neither read the plaintext nor plant
-	// symlinks at the predictable names. The unseal target is also created
-	// 0600 up front and refused otherwise. Unique names let concurrent
+	// P0-1 / RGT-518: everything the tools write (contexts and the plaintext
+	// unseal target) lives in a private 0700 scratch directory on a tmpfs
+	// ($XDG_RUNTIME_DIR or /dev/shm), so the plaintext never reaches a disk and
+	// other users can neither read it nor plant symlinks at the predictable
+	// names; only without a tmpfs does it fall back, loudly, to a directory
+	// beside the sealed blobs (see newTPMScratch). The unseal target is also
+	// created 0600 up front and refused otherwise. Unique names let concurrent
 	// unseals (even in one process) coexist.
-	scratch, err := os.MkdirTemp(filepath.Dir(p.PrivatePath), ".rgt-tpm-")
+	scratch, err := newTPMScratch(filepath.Dir(p.PrivatePath))
 	if err != nil {
+		if errors.Is(err, ErrTPM) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: cannot create unseal scratch directory: %w", ErrTPM, err)
 	}
-	outPath := filepath.Join(scratch, "unseal.out")
-	ctxPath := filepath.Join(scratch, "child.ctx")
-	primaryCtx := filepath.Join(scratch, "primary.ctx")
-	sessionPath := filepath.Join(scratch, "session.ctx")
+	outPath := filepath.Join(scratch.Dir, "unseal.out")
+	ctxPath := filepath.Join(scratch.Dir, "child.ctx")
+	primaryCtx := filepath.Join(scratch.Dir, "primary.ctx")
+	sessionPath := filepath.Join(scratch.Dir, "session.ctx")
 
+	// Deferred, so that an error, a panic in a Runner or a caller that recovers
+	// all wipe and remove the directory; a SIGKILL cannot run it, and the sweep
+	// in newTPMScratch removes what that leaves.
 	defer func() {
 		// Drop the plaintext first: nothing below needs it, and a stalled
-		// flush must not extend its lifetime on disk.
+		// flush must not extend its lifetime.
 		zeroAndRemove(outPath)
 		// Flush before removing the context files (the tools read them).
 		// Python removed the files first, which made its flush calls fail.
@@ -185,7 +193,7 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 				_ = tpmRun(ctx, p.run, "tpm2_flushcontext", h)
 			}
 		}
-		_ = os.RemoveAll(scratch)
+		scratch.Remove()
 	}()
 
 	out, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -222,13 +230,29 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 	if len(secret) == 0 {
 		return nil, fmt.Errorf("%w: unsealed empty secret \u2013 PCR policy may have rejected release", ErrTPM)
 	}
+	// Defence in depth (RGT-518 review): a file that was wiped under us reads as
+	// zeros, and a vault must never be wrapped under an all-zero master secret.
+	// A real sealed secret is random bytes or ASCII, never all zeros.
+	if allZero(secret) {
+		Wipe(secret)
+		return nil, fmt.Errorf("%w: unsealed secret is all zero bytes; refusing it", ErrTPM)
+	}
 	return secret, nil
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return len(b) > 0
 }
 
 // zeroAndRemove overwrites a (plaintext) file with zeros before unlinking it,
 // best effort, so the secret does not linger in the file's blocks.
 func zeroAndRemove(path string) {
-	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
+	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
 		if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
 			_, _ = f.Write(make([]byte, fi.Size()))
 			_ = f.Sync()
@@ -594,19 +618,23 @@ func sealTPM(ctx context.Context, run Runner, masterSecret []byte, outDir string
 	privatePath := filepath.Join(outDir, "master_secret.priv")
 	publicPath := filepath.Join(outDir, "master_secret.pub")
 
-	// P0-1 (seal side): the plaintext secret, the primary context and the
-	// policy digest live in a private 0700 scratch directory; the secret
-	// file itself is 0600 and zeroed before removal.
-	scratch, err := os.MkdirTemp(outDir, ".rgt-seal-")
+	// P0-1 / RGT-518 (seal side): the plaintext secret, the primary context and
+	// the policy digest live in a private 0700 scratch directory on a tmpfs
+	// (see newTPMScratch); the secret file itself is 0600 and zeroed before
+	// removal. Only the encrypted blobs are written to outDir.
+	scratch, err := newTPMScratch(outDir)
 	if err != nil {
+		if errors.Is(err, ErrTPM) {
+			return "", "", err
+		}
 		return "", "", fmt.Errorf("%w: cannot create seal scratch directory: %w", ErrTPM, err)
 	}
-	secretFile := filepath.Join(scratch, "secret.in")
-	primaryCtx := filepath.Join(scratch, "primary.ctx")
-	policyDigest := filepath.Join(scratch, "policy.digest")
+	secretFile := filepath.Join(scratch.Dir, "secret.in")
+	primaryCtx := filepath.Join(scratch.Dir, "primary.ctx")
+	policyDigest := filepath.Join(scratch.Dir, "policy.digest")
 	defer func() {
 		zeroAndRemove(secretFile)
-		_ = os.RemoveAll(scratch)
+		scratch.Remove()
 		// Flush the transient primary from TPM memory; failures are ignored.
 		_, _ = run(ctx, "tpm2_flushcontext", []string{"-t"}, nil)
 	}()

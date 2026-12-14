@@ -1,7 +1,9 @@
 package providers
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -60,7 +62,7 @@ func TestSealMacOS(t *testing.T) {
 	if c.Name != "/usr/bin/security" || !reflect.DeepEqual(c.Args, []string{"-i"}) {
 		t.Fatalf("argv must be just -i (secret never in argv): %v", c)
 	}
-	want := "add-generic-password -U -s svc -a acct -w c2VjcmV0/+== -T /usr/bin/security\n"
+	want := "add-generic-password -U -s svc -a acct -w c2VjcmV0/+==\n"
 	if c.Stdin != want {
 		t.Fatalf("stdin:\n got %q\nwant %q", c.Stdin, want)
 	}
@@ -70,7 +72,7 @@ func TestSealMacOS(t *testing.T) {
 	if err := sealMacOS(t.Context(), r2.Run, []byte("a b c"), "my svc", "my acct", false, true); err != nil {
 		t.Fatal(err)
 	}
-	want = "add-generic-password -s 'my svc' -a 'my acct' -w 'a b c' -T /usr/bin/security\n"
+	want = "add-generic-password -s 'my svc' -a 'my acct' -w 'a b c'\n"
 	if r2.calls[0].Stdin != want {
 		t.Fatalf("quoting:\n got %q\nwant %q", r2.calls[0].Stdin, want)
 	}
@@ -132,7 +134,7 @@ func TestSealMacOSRejectsInjection(t *testing.T) {
 func TestSealMacOSLengthLimit(t *testing.T) {
 	r := &fakeRunner{}
 	// Build a line of exactly 4096 bytes (incl. the newline): must be refused.
-	base := len("add-generic-password -s s -a a -w  -T /usr/bin/security\n")
+	base := len("add-generic-password -s s -a a -w \n")
 	if err := sealMacOS(t.Context(), r.Run, []byte(strings.Repeat("x", 4096-base)), "s", "a", false, true); err == nil {
 		t.Fatal("4096-byte line accepted")
 	}
@@ -159,5 +161,78 @@ func TestShellQuote(t *testing.T) {
 		if got := shellQuote(in); got != want {
 			t.Errorf("shellQuote(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// RGT-507: `-U -T <app>` on an existing item rewrites its ACL and makes macOS
+// show a SecurityAgent dialog; on a machine nobody can click in, the call never
+// returns and securityd blocks every later keychain request. The command must
+// therefore never carry -T (nor any other ACL flag).
+func TestSealMacOSNeverChangesTheACL(t *testing.T) {
+	for _, updatable := range []bool{false, true} {
+		r := &fakeRunner{}
+		if err := sealMacOS(t.Context(), r.Run, []byte("c2VjcmV0"), "svc", "acct", updatable, true); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range strings.Fields(r.calls[0].Stdin) {
+			if f == "-T" || f == "-A" || f == "-I" {
+				t.Errorf("updatable=%v: ACL flag %s in %q", updatable, f, r.calls[0].Stdin)
+			}
+		}
+	}
+}
+
+// With a keychain file set (the live tests), find, add and delete all name it
+// as their trailing argument; without one, none does.
+func TestMacOSKeychainFileIsTrailingArgument(t *testing.T) {
+	old := macOSKeychainFile
+	t.Cleanup(func() { macOSKeychainFile = old })
+
+	macOSKeychainFile = "/tmp/a dir/test.keychain-db"
+	r := &fakeRunner{}
+	if _, err := securityFind(t.Context(), r.Run, "svc", "acct"); err != nil {
+		t.Fatal(err)
+	}
+	if err := securityDelete(t.Context(), r.Run, "svc", "acct"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sealMacOS(t.Context(), r.Run, []byte("c2VjcmV0"), "svc", "acct", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.calls[0].Args; got[len(got)-1] != macOSKeychainFile || got[len(got)-2] != "-w" {
+		t.Errorf("find argv %v", got)
+	}
+	if got := r.calls[1].Args; got[len(got)-1] != macOSKeychainFile {
+		t.Errorf("delete argv %v", got)
+	}
+	if want := "add-generic-password -U -s svc -a acct -w c2VjcmV0 '/tmp/a dir/test.keychain-db'\n"; r.calls[2].Stdin != want {
+		t.Errorf("add stdin %q, want %q", r.calls[2].Stdin, want)
+	}
+
+	macOSKeychainFile = ""
+	r2 := &fakeRunner{}
+	_, _ = securityFind(t.Context(), r2.Run, "svc", "acct")
+	_ = securityDelete(t.Context(), r2.Run, "svc", "acct")
+	for _, c := range r2.calls {
+		if strings.Contains(strings.Join(c.Args, " "), "keychain") {
+			t.Errorf("no keychain file expected: %v", c.Args)
+		}
+	}
+}
+
+// A timeout is explained: it almost always is a dialog nobody can answer.
+func TestMacOSTimeoutHint(t *testing.T) {
+	r := &fakeRunner{handle: func(call) ([]byte, error) { return nil, fmt.Errorf("security: %w", context.DeadlineExceeded) }}
+	err := sealMacOS(t.Context(), r.Run, []byte("c2VjcmV0"), "svc", "acct", true, true)
+	if err == nil || !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "dialog") {
+		t.Fatalf("seal: %v", err)
+	}
+	p := NewMacOSKeychainProvider("svc", "acct")
+	p.run = r.Run
+	if _, err := p.GetMasterSecret(); err == nil || !strings.Contains(err.Error(), "dialog") {
+		t.Fatalf("get: %v", err)
+	}
+	if err := securityDelete(t.Context(), r.Run, "svc", "acct"); err == nil || !strings.Contains(err.Error(), "dialog") {
+		t.Fatalf("delete: %v", err)
 	}
 }
