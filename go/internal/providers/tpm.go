@@ -395,8 +395,10 @@ func (p *TPMProvider) CommitMasterSecret(secret []byte) error {
 	return nil
 }
 
-// tpmLockWait bounds the wait for <priv>.lock in a rotation.
-var tpmLockWait = 5 * time.Second
+// tpmLockWait bounds the wait for <priv>.lock in a rotation: as long as an unseal
+// may wait for an install (tpmReadLockWait), and longer than the load an unseal
+// holds it for.
+var tpmLockWait = 30 * time.Second
 
 func (p *TPMProvider) lockPath() string       { return p.PrivatePath + ".lock" }
 func (p *TPMProvider) installingPath() string { return p.PrivatePath + ".rgt-installing" }

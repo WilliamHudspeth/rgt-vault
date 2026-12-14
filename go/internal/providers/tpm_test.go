@@ -83,13 +83,14 @@ func sealedFixture(t *testing.T) (dir, priv, pub string) {
 	return
 }
 
-// dirNamesNoLock is dirNames without "<priv>.lock", which an unseal leaves
-// (like the file provider's lock): its tpm2_load runs under the install lock.
+// dirNamesNoLock is dirNames without "master_secret.priv.lock", which an unseal
+// leaves (like the file provider's lock): its tpm2_load runs under the install
+// lock. No other lock file is filtered.
 func dirNamesNoLock(t *testing.T, dir string) []string {
 	t.Helper()
 	var out []string
 	for _, n := range dirNames(t, dir) {
-		if !strings.HasSuffix(n, ".lock") {
+		if n != "master_secret.priv.lock" {
 			out = append(out, n)
 		}
 	}

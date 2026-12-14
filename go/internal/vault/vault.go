@@ -499,10 +499,14 @@ func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Dur
 		if e, eerr := v.store.KeyEpoch(ctx); eerr == nil && e > v.keyEpoch {
 			v.keyEpoch = e // only forward: an older database than the one read is a rollback, never "refreshed" into acceptance
 		}
-		if fresh, gerr := v.provider.GetMasterSecret(); gerr == nil {
-			memwipe.Wipe(master)
-			master = fresh
+		fresh, gerr := v.provider.GetMasterSecret()
+		if gerr != nil {
+			// Not "retry with the stale master": that would end in a misleading
+			// "does not match this vault". Say what the provider said.
+			return nil, nil, master, gerr
 		}
+		memwipe.Wipe(master)
+		master = fresh
 	}
 }
 
