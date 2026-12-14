@@ -47,11 +47,3 @@ func TestCapabilityHelpers(t *testing.T) {
 		t.Fatalf("Bootstrap on provider without the capability must be a no-op: %v", err)
 	}
 }
-
-func TestWipe(t *testing.T) {
-	b := []byte{1, 2, 3}
-	Wipe(b)
-	if b[0]|b[1]|b[2] != 0 {
-		t.Fatalf("not wiped: %v", b)
-	}
-}

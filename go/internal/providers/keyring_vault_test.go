@@ -640,6 +640,7 @@ func TestLiveKeyringTwoVaults(t *testing.T) {
 	if os.Getenv("RGT_TEST_REAL_KEYRING") != "1" {
 		t.Skip("set RGT_TEST_REAL_KEYRING=1 to test against the real OS keyring")
 	}
+	providers.PrepareLiveKeychainForTest(t) // macOS: a throw-away keychain (RGT-507)
 	service := fmt.Sprintf("rgt_vault_live535_%d", os.Getpid())
 	root := t.TempDir()
 	if err := os.Chmod(root, 0o700); err != nil {

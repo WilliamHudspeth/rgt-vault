@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"strings"
 )
 
@@ -12,6 +13,23 @@ const (
 	DefaultMacOSService = "com.agentvault.master"
 	DefaultMacOSAccount = "master-key"
 )
+
+// macOSKeychainFile, when not empty, is the keychain file every `security`
+// command of this package is aimed at, as its trailing keychain argument,
+// instead of the user's default keychain search list. Production never sets it.
+// The live tests set it to a throw-away keychain they created, so that they
+// can never read or write the developer's login keychain, and need no changed
+// default keychain (they only undo the search-list entry that
+// `security create-keychain` adds; RGT-507).
+var macOSKeychainFile string
+
+// keychainArg is the trailing keychain argument of a security command.
+func keychainArg() []string {
+	if macOSKeychainFile == "" {
+		return nil
+	}
+	return []string{macOSKeychainFile}
+}
 
 const (
 	macOSSecurityTool = "/usr/bin/security" // absolute: never resolved through $PATH
@@ -47,7 +65,7 @@ func NewMacOSKeychainProvider(service, account string) *MacOSKeychainProvider {
 func (p *MacOSKeychainProvider) GetMasterSecret() ([]byte, error) {
 	secret, err := securityFind(context.Background(), p.run, p.Service, p.Account)
 	if err != nil {
-		reason := describeRunError(err)
+		reason := describeSecurityError(err)
 		if errors.Is(err, errKeyNotFound) {
 			reason = "item not found in keychain"
 		}
@@ -59,20 +77,32 @@ func (p *MacOSKeychainProvider) GetMasterSecret() ([]byte, error) {
 	return []byte(secret), nil
 }
 
+// describeSecurityError is [describeRunError] plus, for a timeout, the usual
+// cause: macOS is showing a Keychain dialog (unlock, or allow access) that no
+// one can answer in this session.
+func describeSecurityError(err error) string {
+	reason := describeRunError(err)
+	if errors.Is(err, context.DeadlineExceeded) {
+		reason += " (macOS may be waiting for a Keychain dialog nobody can answer: " +
+			"run it from a logged-in desktop session, or use --provider file)"
+	}
+	return reason
+}
+
 // securityFind runs `security find-generic-password -s S -a A -w` and returns
 // the stripped password. errKeyNotFound means errSecItemNotFound (exit 44).
 func securityFind(ctx context.Context, run Runner, service, account string) (string, error) {
 	out, err := run(ctx, macOSSecurityTool,
-		[]string{"find-generic-password", "-s", service, "-a", account, "-w"}, nil)
+		append([]string{"find-generic-password", "-s", service, "-a", account, "-w"}, keychainArg()...), nil)
 	if err != nil {
 		var ee *ExitError
 		if errors.As(err, &ee) && ee.Code == securityItemNotFound {
 			return "", errKeyNotFound
 		}
-		Wipe(out)
+		memwipe.Wipe(out)
 		return "", err
 	}
-	defer Wipe(out)
+	defer memwipe.Wipe(out)
 	secret := strings.TrimSpace(string(out))
 	return secret, nil
 }
@@ -115,16 +145,27 @@ func sealMacOS(ctx context.Context, run Runner, secret []byte, service, account 
 	if updatable {
 		cmd += " -U"
 	}
-	line := fmt.Sprintf("%s -s %s -a %s -w %s -T /usr/bin/security\n", cmd,
+	// No "-T /usr/bin/security": the creating application (security itself) is
+	// already trusted by the item's ACL, so the flag changed nothing for new
+	// items, but on `-U` of an EXISTING item it rewrites the ACL, and macOS asks
+	// for confirmation in a SecurityAgent dialog. Without a user to click it
+	// (a hosted CI runner, an ssh session, a launch daemon) the call never
+	// returns and securityd stops answering every other keychain request until
+	// the dialog is gone (RGT-507, reproduced on a hosted macos-latest runner).
+	line := fmt.Sprintf("%s -s %s -a %s -w %s", cmd,
 		shellQuote(service), shellQuote(account), shellQuote(string(secret)))
+	if k := macOSKeychainFile; k != "" {
+		line += " " + shellQuote(k)
+	}
+	line += "\n"
 	if len(line) > securityMaxCommand {
 		return errors.New("keychain item values are too large for security(1)")
 	}
 	stdin := []byte(line)
-	defer Wipe(stdin)
+	defer memwipe.Wipe(stdin)
 	_, err := run(ctx, macOSSecurityTool, []string{"-i"}, stdin)
 	if err != nil {
-		return fmt.Errorf("security add-generic-password failed: %s", describeRunError(err))
+		return fmt.Errorf("security add-generic-password failed: %s", describeSecurityError(err))
 	}
 	return nil
 }
@@ -184,14 +225,15 @@ func SealMacOSKeychainWith(run Runner, masterSecret []byte, service, account str
 // securityDelete runs `security delete-generic-password -s S -a A`; a
 // missing item is not an error.
 func securityDelete(ctx context.Context, run Runner, service, account string) error {
-	out, err := run(ctx, macOSSecurityTool, []string{"delete-generic-password", "-s", service, "-a", account}, nil)
-	Wipe(out)
+	out, err := run(ctx, macOSSecurityTool,
+		append([]string{"delete-generic-password", "-s", service, "-a", account}, keychainArg()...), nil)
+	memwipe.Wipe(out)
 	if err != nil {
 		var ee *ExitError
 		if errors.As(err, &ee) && ee.Code == securityItemNotFound {
 			return nil
 		}
-		return fmt.Errorf("security delete-generic-password failed: %s", describeRunError(err))
+		return fmt.Errorf("security delete-generic-password failed: %s", describeSecurityError(err))
 	}
 	return nil
 }

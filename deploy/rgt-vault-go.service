@@ -64,6 +64,11 @@ LogsDirectoryMode=0750
 # has a TPM, so CI never runs it. deploy/setup-daemon.sh --variant tpm installs it.
 Environment=VAULT_TPM_PRIV=/var/lib/rgt-vault/sealed/master_secret.priv
 Environment=VAULT_TPM_PUB=/var/lib/rgt-vault/sealed/master_secret.pub
+# RGT-518: the unsealed master secret goes through a scratch file; refuse to
+# write it anywhere but a tmpfs (/dev/shm, which PrivateDevices=true gives this
+# unit as its own tmpfs). Without it the provider falls back, with a warning, to
+# a directory beside the sealed blobs on the state file system.
+Environment=VAULT_TPM_REQUIRE_TMPFS=1
 SupplementaryGroups=tss
 BindPaths=-/dev/tpmrm0
 DeviceAllow=/dev/tpmrm0 rw
