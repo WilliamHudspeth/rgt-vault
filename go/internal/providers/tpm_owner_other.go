@@ -13,9 +13,9 @@ func fileOwnerOfPath(string) (uint32, bool) { return 0, false }
 
 func alignLockOwner(string, string) {}
 
-type backupOwners struct {
-	dir, rec     uint32
-	dirOK, recOK bool
-}
+type backupOwners struct{}
 
+func (backupOwners) with(string) backupOwners           { return backupOwners{} }
+func (backupOwners) allowed(uint32) bool                { return true }
+func (p *TPMProvider) backupOwnerSet() backupOwners     { return backupOwners{} }
 func trustedBackupOwner(os.FileInfo, backupOwners) bool { return true }

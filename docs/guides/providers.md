@@ -369,6 +369,35 @@ Both providers drive `/usr/bin/security` (absolute path, never `$PATH`): `find-g
 * Still not covered: Python-keyring-created items read by the Go provider (an item whose creator is another program
   can make macOS ask the user once), and a hand run of `provider seal macos` on a real Mac.
 
+### TPM: recovering an interrupted install by hand
+
+The install of rotated blobs (`rgt-vault rotate` on the TPM provider) is recorded in `<priv>.rgt-installing`
+(`<priv>` is `master_secret.priv`; the examples below use `/var/lib/rgt-vault/sealed`) and the next unseal
+completes or rolls it back by itself, under `<priv>.lock`. It refuses and keeps everything when it cannot be
+sure (the refusal messages point here): the record or a backup is owned by an account that is neither this one,
+root, the blob directory's owner nor the owner of the private blob (it may have been planted), a backup is world-
+writable or not a regular file, the record names anything but the three blobs, or the lock cannot be used from
+this account while a record exists. Roll the install back **by hand** like this, as the account that owns the
+blobs (or root), with the vault stopped:
+
+1. Read the record: `cat /var/lib/rgt-vault/sealed/master_secret.priv.rgt-installing`. Each line is `keep <path>` (the
+   blob existed before the install) or `new <path>` (it did not). Only the three blobs `master_secret.priv`,
+   `master_secret.pub` and `master_secret.pcrs` are meant to appear; if anything else does, or you did not start
+   an install, the file is not yours: delete it and stop here.
+2. For each `keep` line, put the backup back over the blob: `mv -f <blob>.rgt-old-<suffix> <blob>`. If `mv` says
+   the two names are *the same file*, the install never replaced that blob (the backup is still a hard link of it):
+   just `rm <blob>.rgt-old-<suffix>`. If there are several backups of one blob they are links to the same content;
+   use the one owned by the account that sealed the blobs and delete the others. An **empty** `*.rgt-old-*` file is
+   junk from an older build: never move it over a blob.
+3. For each `new` line, delete the named blob (it did not exist before the install): `rm <blob>`.
+4. Remove the record: `rm /var/lib/rgt-vault/sealed/master_secret.priv.rgt-installing`, and any
+   `.rgt-rotate-*` directory next to the blobs.
+5. Start the vault: its open completes a rotation that was staged in `keychain.json.new` if the install had
+   finished, and otherwise uses the old master secret unchanged.
+
+If `<priv>.lock` cannot be locked ("operation not permitted" on an immutable file), `chattr -i` it, or remove it
+when no process is running: it is only a lock and is recreated.
+
 ## Platform support
 
 What has actually been run, and where. "Verified" names the date and host of a real run, with the commit's own

@@ -255,9 +255,9 @@ func tryLockOnce(path string) (func(), error) { return lockFile(path, true) }
 func lockFile(path string, nonBlocking bool) (func(), error) {
 	// O_NONBLOCK: a FIFO planted at the path must not hang the open.
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
-	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EROFS) {
+	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EPERM) {
 		// A lock file this user may not write (another account created it 0600 or
-		// 0400, or it sits on a read-only mount): flock needs no write access, so
+		// 0400, it sits on a read-only mount, or it is immutable: chattr +i): flock needs no write access, so
 		// lock it read-only. If it does not exist (a directory that refuses the
 		// create) the first error stands.
 		if ro, rerr := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0); rerr == nil {
