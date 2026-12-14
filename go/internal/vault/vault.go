@@ -464,6 +464,7 @@ var (
 func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Duration) (*keychain.Manager, []byte, []byte, error) {
 	deadline := time.Now().Add(budget)
 	lastFailure := ""
+	unknownRetries := 0
 	for pause := 50 * time.Millisecond; ; {
 		km := keychain.New(v.keychainPath)
 		dek, err := km.Load(master, v.vaultID, v.keyEpoch)
@@ -479,8 +480,12 @@ func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Dur
 			// again, as long as something moved (the epoch, the master secret, or the
 			// files) since the last failure; a genuine rollback or wrong key is the
 			// same twice and is reported at once.
-			fp := v.stateFingerprint(ctx, master)
-			if fp != lastFailure {
+			fp, known := v.stateFingerprint(ctx, master)
+			switch {
+			case !known && unknownRetries < 3: // cannot tell whether anything moved: look a few more times, then report
+				unknownRetries++
+				retry = true
+			case known && fp != lastFailure:
 				lastFailure, retry = fp, true
 			}
 		}
@@ -516,23 +521,41 @@ func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Dur
 // keychain.json.new (size, time, inode, or absent). Two failures with the same
 // fingerprint, the second taken after epoch and master were read again, mean
 // nothing moved in between.
-func (v *Vault) stateFingerprint(ctx context.Context, master []byte) string {
+func (v *Vault) stateFingerprint(ctx context.Context, master []byte) (fp string, known bool) {
 	sum := sha256.Sum256(master)
-	e, _ := v.store.KeyEpoch(ctx)
-	return fmt.Sprintf("%d|%d|%x|%s|%s", v.keyEpoch, e, sum[:8], fileSignature(v.keychainPath), fileSignature(v.keychainPath+".new"))
+	e, eerr := v.store.KeyEpoch(ctx)
+	files, filesKnown := v.fingerprintFiles()
+	return fmt.Sprintf("%d|%d|%x|%s", v.keyEpoch, e, sum[:8], files), eerr == nil && filesKnown
+}
+
+// fingerprintFiles describes keychain.json and keychain.json.new. A stat error
+// that is not "does not exist" (permission, I/O) says nothing about whether the
+// files moved: it is not a stable state, however often it repeats, so known is
+// false then.
+func (v *Vault) fingerprintFiles() (sig string, known bool) {
+	kc, nw := fileSignature(v.keychainPath), fileSignature(v.keychainPath+".new")
+	return kc + "|" + nw, !strings.HasPrefix(kc, "err:") && !strings.HasPrefix(nw, "err:")
 }
 
 // fileSignature is a stable description of a file for stateFingerprint: "-" when
-// it does not exist, otherwise its size, modification time and mode plus, where
-// the OS has them, the identity of the file (device and inode on Unix), which a
-// rename over it changes. Only explicit scalar fields: never fi.Sys() formatted
+// it does not exist, "err:<reason>" when it cannot be examined (permission, I/O:
+// not the same thing as missing), otherwise its size, modification time and mode
+// plus the identity of the file (device and inode on Unix, volume and file index
+// on Windows), which a rename over it changes. Only explicit scalar fields: never fi.Sys() formatted
 // (a pointer's address differs on every Stat).
 func fileSignature(path string) string {
 	fi, err := os.Lstat(path)
 	if err != nil {
-		return "-"
+		if errors.Is(err, fs.ErrNotExist) {
+			return "-"
+		}
+		var pe *fs.PathError
+		if errors.As(err, &pe) {
+			err = pe.Err
+		}
+		return "err:" + err.Error()
 	}
-	return fmt.Sprintf("%d/%d/%o/%s", fi.Size(), fi.ModTime().UnixNano(), uint32(fi.Mode()), fileIdentity(fi))
+	return fmt.Sprintf("%d/%d/%o/%s", fi.Size(), fi.ModTime().UnixNano(), uint32(fi.Mode()), fileIdentity(path, fi))
 }
 
 // testRecoverRotationEntry runs at the top of recoverRotation (tests only).
