@@ -256,6 +256,11 @@ const containerKeyAdvice = " (in a container the key must be owned by the user t
 	"0600: run the server as root with the secret mounted with defaultMode 0400, or copy it into a 0700 " +
 	"emptyDir with an init container; a systemd LoadCredential= key is accepted as it is; see docs/guides/providers.md)"
 
+// observeTOTPFileBuf is a test seam: readTOTPSecret calls it with its read
+// buffer after wiping it on a refusal (too large, empty, unreadable). Nil in
+// production.
+var observeTOTPFileBuf func(buf []byte)
+
 // observeHarnessKey is a test seam: capabilityVerifier calls it last, after
 // the wipe, with the harness key buffer it read. Nil in production.
 var observeHarnessKey func(key []byte)
@@ -672,19 +677,23 @@ func readTOTPSecret(path string) ([]byte, string, error) {
 	// One fixed buffer (io.ReadAll would grow by copying and leave the
 	// smaller buffers behind, unwiped).
 	buf := make([]byte, maxTOTPSecretFile+1)
+	refuse := func(err error) ([]byte, string, error) {
+		memwipe.Wipe(buf)
+		if observeTOTPFileBuf != nil {
+			observeTOTPFileBuf(buf)
+		}
+		return nil, "", err
+	}
 	n, err := io.ReadFull(f, buf)
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		memwipe.Wipe(buf)
-		return nil, "", fmt.Errorf("read TOTP secret file: %w", err)
+		return refuse(fmt.Errorf("read TOTP secret file: %w", err))
 	}
 	if n > maxTOTPSecretFile {
-		memwipe.Wipe(buf)
-		return nil, "", fmt.Errorf("TOTP secret file %s is too large", p)
+		return refuse(fmt.Errorf("TOTP secret file %s is too large", p))
 	}
 	b := bytes.TrimSpace(buf[:n])
 	if len(b) == 0 {
-		memwipe.Wipe(buf)
-		return nil, "", fmt.Errorf("TOTP secret file %s is empty", p)
+		return refuse(fmt.Errorf("TOTP secret file %s is empty", p))
 	}
 	return b, p, nil
 }

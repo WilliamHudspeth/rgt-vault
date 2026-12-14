@@ -139,10 +139,10 @@ func TestServeHardeningEndToEnd(t *testing.T) {
 	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/limits", pid)); err != nil {
 		t.Errorf("limits: %v", err)
 	} else {
-		// "Max core file size  <soft>  <hard>  bytes": the hard limit is 1.
+		// "Max core file size  <soft>  <hard>  bytes": both are 1.
 		for _, l := range strings.Split(string(b), "\n") {
 			if strings.HasPrefix(l, "Max core file size") {
-				if f := strings.Fields(l); len(f) < 7 || f[5] != "1" {
+				if f := strings.Fields(l); len(f) < 7 || f[4] != "1" || f[5] != "1" {
 					t.Errorf("core limit not lowered: %q", l)
 				}
 			}

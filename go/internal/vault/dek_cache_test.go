@@ -211,3 +211,32 @@ func TestCachedCipherConcurrentUse(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// RGT-517 review L2: the freshly loaded DEK copy is wiped once the cipher
+// exists (the Manager holds the only copy the vault relies on), also when the
+// cipher cannot be built.
+func TestNewDEKCipherWipesItsInput(t *testing.T) {
+	dek := bytes.Repeat([]byte{0x42}, 32)
+	c, err := newDEKCipher(dek)
+	if err != nil || c == nil {
+		t.Fatalf("newDEKCipher: %v", err)
+	}
+	if !bytes.Equal(dek, make([]byte, 32)) {
+		t.Fatalf("the DEK copy was not wiped: %x", dek)
+	}
+	tok, err := c.Seal([]byte("x"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Open(tok, nil); err != nil {
+		t.Fatalf("the cipher depends on the wiped bytes: %v", err)
+	}
+
+	bad := bytes.Repeat([]byte{0x42}, 31) // wrong length: no cipher, still wiped
+	if c, err := newDEKCipher(bad); err == nil || c != nil {
+		t.Fatalf("a 31-byte DEK produced a cipher: %v", err)
+	}
+	if !bytes.Equal(bad, make([]byte, 31)) {
+		t.Fatalf("the rejected DEK copy was not wiped: %x", bad)
+	}
+}

@@ -19,15 +19,19 @@ At start-up, before the vault is opened, `serve` calls:
   runs as the same user (for example an agent that escaped its sandbox on your
   account) can no longer read the keys out of the daemon, even where Yama's
   `ptrace_scope` is 0 or the reader is the daemon's own parent.
-- `setrlimit(RLIMIT_CORE, 1)`: a second line. **0 is not enough:** with a
-  `core_pattern` that pipes to a handler (Ubuntu's apport, systemd-coredump) a
-  limit of 0 is ignored by the kernel, a limit of 1 is not. RGT-32 measured a
-  dump with `RLIMIT_CORE=0` on such a host (apport) and none with 1. A limit that is already 0 or 1 (the unit's
-  `LimitCORE=0`) is left as it is.
+- `setrlimit(RLIMIT_CORE, 1)`, **soft and hard**: a second line. **0 is not
+  enough:** with a `core_pattern` that pipes to a handler (Ubuntu's apport,
+  systemd-coredump) a limit of 0 is ignored by the kernel, a limit of 1 is not.
+  RGT-32 measured a dump with `RLIMIT_CORE=0` on such a host (apport) and none
+  with 1. The soft limit is the one the kernel checks and the one children
+  inherit, so it is set too (a shell's default of soft 0 / hard unlimited would
+  otherwise stay soft 0). If a parent already fixed the hard limit at 0 it
+  cannot be raised without privilege: that is logged as a `WARNING` (dumpable=0
+  still stops a dump) and the units therefore say `LimitCORE=1`, not 0.
 
 The log says so on every start: `memory hardening on: PR_SET_DUMPABLE=0,
-RLIMIT_CORE=1`. A step that fails (a seccomp profile that forbids `prctl`) is a
-`WARNING` and the daemon keeps running.
+RLIMIT_CORE=1/1 (soft/hard)`. A step that fails (a seccomp profile that forbids
+`prctl`) is a `WARNING` and the daemon keeps running.
 
 **What still works.** `TestServeHardeningEndToEnd` runs the real binary with the
 hardening on and checks that it reads its key file (through the same `secfile`
@@ -52,6 +56,20 @@ RGT_VAULT_NO_MEMORY_HARDENING=1 rgt-vault serve ...
 The opt-out is logged as a `WARNING` on every start that uses it. Do not leave
 it on in production.
 
+**When it matters.** The same-user protection is worth something only where that
+user cannot also read the master secret directly: with `--provider file` under
+your own account, or a Secret Service keyring that any process of the session
+can ask, a same-uid attacker can get the key without touching the daemon's
+memory. Run the daemon as its own account (the units do) and keep the master
+key out of reach of the accounts you are defending against.
+
+**When it matters.** The same-user protection is worth something only where that
+user cannot also read the master secret directly: with `--provider file` under
+your own account, or a Secret Service keyring that any process of the session
+can ask, a same-uid attacker can get the key without touching the daemon's
+memory. Run the daemon as its own account (the units do) and keep the master
+key out of reach of the accounts you are defending against.
+
 **What it is not.** Root, or a debugger started as root, still reads the
 process. A kernel exploit still does. Code that read the process before the
 call (it is the first thing `Run` does, before the vault is opened) is not
@@ -63,12 +81,12 @@ stopped. It does nothing about swap: see the unit.
 
 | Directive | Why |
 |---|---|
-| `LimitCORE=0` | No core file when `core_pattern` is a file. The in-process limit and `dumpable=0` cover the piped case. |
-| `MemorySwapMax=0` | The service's cgroup may not swap (cgroup v2, systemd 231 or newer). On a cgroup v1 host systemd logs that it is ignored; then disable swap for the host or encrypt it. |
+| `LimitCORE=1` | No core file, for both a file and a piped `core_pattern` (apport, systemd-coredump ignore 0 but honour 1). **Not 0:** with a hard limit of 0 the daemon cannot raise its own soft limit to 1, and a transient unit with `LimitCORE=0` was seen to core-dump through apport while `LimitCORE=1` was not. It matters when the in-process hardening is opted out or cannot run. |
+| `MemorySwapMax=0` | The service's cgroup may not swap (cgroup v2, systemd 232 or newer). On a cgroup v1 host systemd logs that it is ignored; then disable swap for the host or encrypt it. |
 
 `ProtectProc=invisible` and `ProcSubset=pid` were already there: processes of
 other users are hidden from the daemon's `/proc`. `scripts/lint_systemd_units.sh` fails a unit that
-runs `rgt-vault serve` without `LimitCORE=0` and `MemorySwapMax=0`.
+runs `rgt-vault serve` without `LimitCORE=1` and `MemorySwapMax=0`.
 
 ### Other platforms: not implemented
 
@@ -88,8 +106,11 @@ All secret buffers are cleared with one helper, `internal/memwipe.Wipe`
 (`clear` plus `runtime.KeepAlive`). New in this change: `kdf.Derive` wipes the
 Argon2id output, the 64-byte HKDF-SHA512 binding material and the expanded
 nonce before it returns (on every path); the TOTP secret file and the harness
-HMAC key are read into one fixed buffer, decoded into the verifier's own key
-and wiped; `totp.NewReplayGuardedVerifierBytes` takes `[]byte` so the secret is
+HMAC key are read into one buffer sized from the file (`secfile.OpenSecret`
+no longer goes through `io.ReadAll`, which leaves chunk copies; this also covers
+the master key file), decoded into the verifier's own key and wiped; the
+`two_factor` hook's configured secret has its conversion buffer wiped (the hook
+keeps one copy for its lifetime, as it needs it); `totp.NewReplayGuardedVerifierBytes` takes `[]byte` so the secret is
 never turned into a string on the way.
 
 **What this does not and cannot do.** Be careful with the word "wipe":
@@ -110,17 +131,23 @@ The honest summary is "fewer copies, shorter lifetime", not "no copies". The
 experimental `runtime/secret` package (RGT-516, a separate decision) is the only
 route we know that reaches the library-internal copies.
 
-## 3. One DEK copy and one key schedule (RGT-517)
+## 3. One DEK copy and a cached cipher (RGT-517)
 
 The vault used to hold its own `[]byte` copy of the DEK next to the
-keychain manager's, and every encrypt or decrypt expanded the AES key schedule
-again and left the old one on the heap. Now `keychain.Manager` holds the only DEK
+keychain manager's, and every encrypt or decrypt built a new AES-GCM cipher and
+left its key schedule on the heap. Now `keychain.Manager` holds the only DEK
 byte copy; the vault keeps one `crypto.Cipher` (the AES-GCM AEAD) per DEK, built
 when the DEK is installed (open, reload after another process rotated, DEK
 rotation) and shared by all requests. It is safe for concurrent use: Seal and
 Open of a GCM value take their own nonce and output buffer. A rotation, or the
-stale-handle reload, replaces the cipher and wipes the old key; `Close` drops it.
+stale-handle reload, replaces the cipher and wipes the old key bytes; `Close`
+drops the cipher and wipes the Manager's copy.
 
-The expanded schedule inside the stdlib cipher cannot be zeroed from outside;
-dropping the reference only hands it to the garbage collector. That is one
-schedule per DEK rather than one per operation, not erasure.
+What this does **not** give you, measured: an AES-256 key schedule contains the
+raw key, and the stdlib builds two per cipher (`aes.NewCipher`, then
+`cipher.NewGCM` copies it by value into the GCM). Neither can be zeroed from
+outside. A live process therefore holds the Manager's copy plus one live
+schedule, and every build (open, DEK rotation, stale reload) leaves one garbage
+schedule until the allocator reuses it: the DEK was found 3 times in memory. The
+change replaces "two schedules per operation" with "a bounded number per DEK",
+not erasure.

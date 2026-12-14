@@ -52,9 +52,8 @@ const tagSize = 16
 const dekSize = 32
 
 // Cipher is an AES-256-GCM cipher bound to one DEK. Building it runs the AES
-// key expansion once; Encrypt and Decrypt then reuse it (RGT-517), where the
-// package-level Encrypt and Decrypt below build a fresh cipher, and so leave a
-// fresh key schedule on the heap, on every call.
+// key expansion; Seal and Open then reuse it (RGT-517), where the package-level
+// Encrypt and Decrypt below build a fresh cipher on every call.
 //
 // A Cipher is safe for concurrent use: it holds only the cipher.AEAD that
 // cipher.NewGCM returned, whose Seal and Open are documented as usable from
@@ -62,17 +61,20 @@ const dekSize = 32
 // call takes its own nonce and output buffer). It does not keep the DEK
 // bytes, so the caller may wipe its copy as soon as NewCipher returns.
 //
-// What it cannot do: the expanded key schedule lives inside the stdlib AES
-// value and cannot be reached to be zeroed. Dropping the last reference to the
-// Cipher releases it to the garbage collector, and the bytes stay in memory
-// until the allocator reuses them. That is one schedule per DEK instead of
-// one per operation, not a guarantee of erasure.
+// What it cannot do: an AES-256 key schedule contains the raw key, it lives
+// inside stdlib values and cannot be zeroed from here. NewCipher leaves TWO of
+// them: aes.NewCipher builds one and cipher.NewGCM copies it by value into the
+// GCM, so the first becomes garbage that is not wiped until the allocator reuses
+// it. A live process therefore holds the keychain Manager's DEK copy plus one
+// live schedule, and every build (open, DEK rotation, stale reload) adds one
+// garbage schedule (measured: the DEK appears 3 times). That is a bounded
+// number per DEK instead of two per Encrypt/Decrypt call, not erasure.
 type Cipher struct {
 	aead cipher.AEAD
 }
 
-// NewCipher builds a Cipher for dek, which must be exactly 32 bytes. It copies
-// nothing: the key is consumed into the AES key schedule.
+// NewCipher builds a Cipher for dek, which must be exactly 32 bytes. It does not
+// keep dek (the key is expanded into the stdlib cipher's schedule).
 func NewCipher(dek []byte) (*Cipher, error) {
 	if len(dek) != dekSize {
 		return nil, ErrInvalidDEKLength

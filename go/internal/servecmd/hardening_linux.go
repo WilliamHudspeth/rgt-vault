@@ -20,37 +20,38 @@ func applyMemoryHardening(optOut bool) hardeningReport {
 	} else {
 		r.Applied = append(r.Applied, "PR_SET_DUMPABLE=0")
 	}
-	switch applied, err := limitCoreDumps(); {
+	switch lim, err := limitCoreDumps(); {
 	case err != nil:
 		r.Problems = append(r.Problems, fmt.Sprintf("RLIMIT_CORE: %v", err))
-	case applied:
-		r.Applied = append(r.Applied, "RLIMIT_CORE=1")
+	case lim.Max == 0:
+		// The unit (or a parent) set a hard limit of 0: it cannot be raised
+		// back to 1, so the soft limit stays 0. A core_pattern that pipes to a
+		// handler ignores 0, which is why the units use LimitCORE=1.
+		r.Problems = append(r.Problems, "RLIMIT_CORE hard limit is 0 and cannot be raised to 1: a core_pattern that pipes to a handler (apport, systemd-coredump) ignores 0 (dumpable=0 still stops a dump); use LimitCORE=1")
 	default:
-		r.Applied = append(r.Applied, "RLIMIT_CORE already <=1")
+		r.Applied = append(r.Applied, fmt.Sprintf("RLIMIT_CORE=%d/%d (soft/hard)", lim.Cur, lim.Max))
 	}
 	return r
 }
 
-// limitCoreDumps lowers the soft and hard RLIMIT_CORE to 1 byte. Lowering is
-// always allowed; a limit that is already 0 or 1 (systemd LimitCORE=0) is left
-// alone, because raising a hard limit would need privilege and 0 is as good
-// once the process is not dumpable. It reports whether it changed the limit.
-func limitCoreDumps() (bool, error) {
+// limitCoreDumps sets the soft and the hard RLIMIT_CORE to 1 byte and returns
+// the limit that is in force afterwards. 1, not 0: a core_pattern that pipes to
+// a handler honours a limit of 1 but ignores 0, and a file dump needs at least
+// a page. Both limits are set (the soft one is what the kernel checks, and a
+// child started later inherits it; a soft 0 with a hard 1 would still dump on
+// a piped pattern). When the hard limit is already 0 nothing can be raised
+// without privilege and the limit stays as it is (the caller reports it).
+func limitCoreDumps() (unix.Rlimit, error) {
 	var lim unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_CORE, &lim); err != nil {
-		return false, err
+		return lim, err
 	}
-	if lim.Cur <= 1 && lim.Max <= 1 {
-		return false, nil
+	if lim.Max == 0 {
+		return lim, nil
 	}
-	if lim.Cur > 1 {
-		lim.Cur = 1
-	}
-	if lim.Max > 1 {
-		lim.Max = 1
-	}
+	lim = unix.Rlimit{Cur: 1, Max: 1}
 	if err := unix.Setrlimit(unix.RLIMIT_CORE, &lim); err != nil {
-		return false, err
+		return lim, err
 	}
-	return true, nil
+	return lim, nil
 }

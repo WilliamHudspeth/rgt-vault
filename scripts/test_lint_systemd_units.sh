@@ -124,10 +124,10 @@ for gu in rgt-vault-go.service rgt-vault-go-file.service; do
         fi
     done
 done
-# Memory hygiene (RGT-514): both Go units must say LimitCORE=0 and MemorySwapMax=0.
+# Memory hygiene (RGT-514): both Go units must say LimitCORE=1 and MemorySwapMax=0.
 for gu in rgt-vault-go.service rgt-vault-go-file.service; do
     for spec in \
-        'LimitCORE|/^LimitCORE=/d' 'LimitCORE|s/^LimitCORE=.*/LimitCORE=infinity/' 'LimitCORE|s/^LimitCORE=.*/LimitCORE=0\nLimitCORE=infinity/' \
+        'LimitCORE|/^LimitCORE=/d' 'LimitCORE|s/^LimitCORE=.*/LimitCORE=infinity/' 'LimitCORE|s/^LimitCORE=.*/LimitCORE=0/' 'LimitCORE|s/^LimitCORE=.*/LimitCORE=1\nLimitCORE=infinity/' \
         'MemorySwapMax|/^MemorySwapMax=/d' 'MemorySwapMax|s/^MemorySwapMax=.*/MemorySwapMax=infinity/' 'MemorySwapMax|s/^MemorySwapMax=.*/MemorySwapMax=64M/'; do
         key="${spec%%|*}"; expr="${spec#*|}"
         sed -E "$expr" "$here/../deploy/$gu" > "$tmp/m.service"

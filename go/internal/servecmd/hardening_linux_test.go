@@ -219,44 +219,80 @@ func TestHardenedProcessCannotBeReadBySameUID(t *testing.T) {
 	if err := tryPtrace(pid); !errors.Is(err, unix.EPERM) {
 		t.Errorf("ptrace attach by the same uid: want EPERM, got %v", err)
 	}
-	// Soft limit 0 or 1, hard limit 1: nothing above a byte can be dumped, and
-	// the child cannot raise it again.
-	if got := coreLimit(t, pid); got != "0 1 bytes" && got != "1 1 bytes" {
-		t.Errorf("RLIMIT_CORE of the hardened process = %q, want a hard limit of 1 byte (control had %q)", got, ctlLimit)
+	// BOTH limits are 1. A soft limit of 0 (the shell default on Ubuntu: the
+	// control child had "0 unlimited") would still dump on a piped core_pattern,
+	// and children inherit the soft limit.
+	if got := coreLimit(t, pid); got != "1 1 bytes" {
+		t.Errorf("RLIMIT_CORE of the hardened process = %q, want \"1 1 bytes\" (control had %q)", got, ctlLimit)
 	}
 }
 
-// The unit file's LimitCORE=0 leaves nothing to lower: the limit stays and no
-// error is reported.
-func TestLimitCoreDumpsLeavesZeroAlone(t *testing.T) {
-	if os.Getenv(helperEnv) != "" {
-		return
+// Limits seen by a child that starts with a given RLIMIT_CORE: soft 0 + hard
+// unlimited (shell default) and soft 0 + hard 0 (a unit with LimitCORE=0).
+func TestLimitCoreDumps(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		cur, max         string
+		wantCur, wantMax string
+		wantProblem      bool
+	}{
+		{"soft 0, hard unlimited", "0", "unlimited", "1", "1", false},
+		{"soft unlimited, hard unlimited", "unlimited", "unlimited", "1", "1", false},
+		{"soft 0, hard 4096", "0", "4096", "1", "1", false},
+		{"already 1/1", "1", "1", "1", "1", false},
+		{"hard 0 cannot be raised", "0", "0", "0", "0", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestLimitCoreHelper$", "-test.v")
+			cmd.Env = append(os.Environ(), "RGT_TEST_CORE_HELPER=1", "CORE_CUR="+c.cur, "CORE_MAX="+c.max)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("helper: %v\n%s", err, out)
+			}
+			want := fmt.Sprintf("CORE-RESULT %s %s problem=%v", c.wantCur, c.wantMax, c.wantProblem)
+			if !strings.Contains(string(out), want) {
+				t.Fatalf("want %q in:\n%s", want, out)
+			}
+		})
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestLimitCoreHelper$")
-	cmd.Env = append(os.Environ(), "RGT_TEST_CORE_HELPER=1")
-	out, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "CORE-OK") {
-		t.Fatalf("helper: %v\n%s", err, out)
+}
+
+func parseLimit(s string) uint64 {
+	if s == "unlimited" {
+		return unix.RLIM_INFINITY
 	}
+	var n uint64
+	_, _ = fmt.Sscan(s, &n)
+	return n
 }
 
 func TestLimitCoreHelper(t *testing.T) {
 	if os.Getenv("RGT_TEST_CORE_HELPER") == "" {
 		t.Skip("helper process")
 	}
-	zero := unix.Rlimit{Cur: 0, Max: 0}
-	if err := unix.Setrlimit(unix.RLIMIT_CORE, &zero); err != nil {
+	start := unix.Rlimit{Cur: parseLimit(os.Getenv("CORE_CUR")), Max: parseLimit(os.Getenv("CORE_MAX"))}
+	if err := unix.Setrlimit(unix.RLIMIT_CORE, &start); err != nil {
 		t.Fatal(err)
 	}
-	changed, err := limitCoreDumps()
-	if err != nil || changed {
-		t.Fatalf("limitCoreDumps with a limit of 0: changed=%v err=%v", changed, err)
-	}
+	rep := applyMemoryHardening(false)
 	var got unix.Rlimit
-	if err := unix.Getrlimit(unix.RLIMIT_CORE, &got); err != nil || got.Cur != 0 || got.Max != 0 {
-		t.Fatalf("limit after: %+v %v", got, err)
+	if err := unix.Getrlimit(unix.RLIMIT_CORE, &got); err != nil {
+		t.Fatal(err)
 	}
-	fmt.Println("CORE-OK")
+	show := func(v uint64) string {
+		if v == unix.RLIM_INFINITY {
+			return "unlimited"
+		}
+		return fmt.Sprint(v)
+	}
+	fmt.Printf("CORE-RESULT %s %s problem=%v\n", show(got.Cur), show(got.Max), len(rep.Problems) > 0)
+	if len(rep.Problems) == 0 {
+		// The logged value is the one in force.
+		want := fmt.Sprintf("RLIMIT_CORE=%d/%d (soft/hard)", got.Cur, got.Max)
+		if !strings.Contains(strings.Join(rep.Applied, ","), want) {
+			t.Fatalf("report %v does not say %q", rep.Applied, want)
+		}
+	}
 }
 
 func TestApplyMemoryHardeningOptOutDoesNothing(t *testing.T) {

@@ -846,13 +846,13 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// RGT-514: before anything secret is read, stop core dumps and same-user
+	// memory reads of this process (Linux). Logged once the logger exists.
+	hardening := applyMemoryHardening(cfg.noMemoryHardening)
 	// RGT-540 (review M-2): capture SIGUSR1/SIGUSR2 from the very start. The
 	// vault takes a while to open (key derivation); a freeze signal sent
 	// meanwhile is buffered and applied as soon as the kill switch exists,
 	// instead of being swallowed.
-	// RGT-514: before anything secret is read, stop core dumps and same-user
-	// memory reads of this process (Linux). Logged once the logger exists.
-	hardening := applyMemoryHardening(cfg.noMemoryHardening)
 	hup := takeHUP() // SIGHUP is caught from here on; a HUP during start-up is replayed
 	defer signal.Stop(hup)
 	freezeSigs := takeFreezeSignals() // started in main when possible (CaptureFreezeSignalsEarly)

@@ -147,9 +147,10 @@ type Vault struct {
 	km *keychain.Manager
 	// dekCipher is the AES-256-GCM cipher of the current DEK, built once when
 	// the DEK is installed (Open, reload after another process rotated, a DEK
-	// rotation) and shared by every Encrypt/Decrypt: one key schedule per DEK
-	// instead of one per operation. The vault keeps no copy of the DEK bytes;
-	// the keychain.Manager (km) holds the only one. Replaced under mu
+	// rotation) and shared by every Seal/Open: a bounded number of key
+	// schedules per DEK instead of two per operation (the schedule holds the raw
+	// key, see crypto.Cipher). The vault keeps no copy of the DEK bytes; the
+	// keychain.Manager (km) holds the only one. Replaced under mu
 	// exclusively, read under mu shared; crypto.Cipher is safe for concurrent
 	// use.
 	dekCipher *crypto.Cipher

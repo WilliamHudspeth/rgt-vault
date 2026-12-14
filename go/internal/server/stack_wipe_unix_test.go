@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 )
 
 // RGT-515: the harness key buffer read for the HMAC verifier is wiped once
@@ -37,5 +39,33 @@ func TestCapabilityVerifierWipesHarnessKeyBuffer(t *testing.T) {
 	}
 	if !bytes.Equal(seen, make([]byte, len(seen))) {
 		t.Fatalf("harness key buffer not wiped: %q", seen)
+	}
+
+	// The verifier copied the key before the wipe (captoken keeps its own
+	// copy): tokens signed with the real key still verify, and a token made
+	// with an all-zero key of the same length (what a verifier aliasing the
+	// wiped buffer would accept) is refused (review L3).
+	realKey := []byte(strings.Repeat("ab", 32))
+	signer, err := captoken.NewHMACTokenVerifier(realKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := signer.Sign("agent", "ns.name", 1, nil, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Verify(tok); err != nil {
+		t.Fatalf("a token signed with the harness key no longer verifies after the wipe: %v", err)
+	}
+	zeroSigner, err := captoken.NewHMACTokenVerifier(make([]byte, len(realKey)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroTok, err := zeroSigner.Sign("agent", "ns.name", 1, nil, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Verify(zeroTok); err == nil {
+		t.Fatal("a token signed with an all-zero key was accepted: the verifier aliases the wiped buffer")
 	}
 }

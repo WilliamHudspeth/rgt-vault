@@ -67,12 +67,19 @@ func TestNewTOTPVerifierWipesOnBadSecret(t *testing.T) {
 func TestReadTOTPSecretSingleBufferLimits(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "totp.secret")
+	var refused []byte
+	observeTOTPFileBuf = func(b []byte) { refused = b }
+	t.Cleanup(func() { observeTOTPFileBuf = nil })
 	big := bytes.Repeat([]byte("A"), maxTOTPSecretFile+1)
 	if err := os.WriteFile(path, big, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := readTOTPSecret(path); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("oversize file: %v", err)
+	}
+	// A refusal wipes what it read (review L3).
+	if len(refused) == 0 || !bytes.Equal(refused, make([]byte, len(refused))) {
+		t.Fatalf("the oversize file's read buffer was not wiped: %d bytes, first %q", len(refused), refused[:min(8, len(refused))])
 	}
 	exact := bytes.Repeat([]byte("A"), maxTOTPSecretFile)
 	if err := os.WriteFile(path, exact, 0o600); err != nil {
@@ -85,7 +92,11 @@ func TestReadTOTPSecretSingleBufferLimits(t *testing.T) {
 	if err := os.WriteFile(path, []byte(" \n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	refused = nil
 	if _, _, err := readTOTPSecret(path); err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Fatalf("blank file: %v", err)
+	}
+	if len(refused) == 0 {
+		t.Fatal("the blank file's refusal did not wipe its buffer")
 	}
 }

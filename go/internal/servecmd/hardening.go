@@ -19,11 +19,12 @@ import (
 //     parent, and ptrace_scope=0 (older distributions) allows everyone.
 //
 // prctl(PR_SET_DUMPABLE, 0) closes both: the kernel then refuses core dumps
-// of the process (unless fs.suid_dumpable=2 and a root-only handler, which the
-// RLIMIT_CORE below also stops), and the access checks behind /proc/<pid>/mem,
+// of the process (fs.suid_dumpable does not override it: that setting only
+// decides what a process gets at exec or a credential change), and the access checks behind /proc/<pid>/mem,
 // /proc/<pid>/environ, ptrace and process_vm_readv demand CAP_SYS_PTRACE
-// instead of "same uid". RLIMIT_CORE is lowered to 1 byte as a second line:
-// 0 would not do (a core_pattern that pipes to a handler ignores a limit of 0
+// instead of "same uid". RLIMIT_CORE, soft AND hard, is lowered to 1 byte as a
+// second line (children inherit it, and a soft limit of 0 would still dump on a
+// piped pattern): 0 would not do (a core_pattern that pipes to a handler ignores a limit of 0
 // but honours 1, and a file dump needs at least a page).
 //
 // What it does NOT do: it does not protect against root, against a debugger
