@@ -330,7 +330,8 @@ var warnedUnlockedLoad atomic.Bool
 func (p *TPMProvider) unrecoverableInstallError(why string, lockErr error) error {
 	return fmt.Errorf("%w: an interrupted install of the sealed blobs is recorded or cannot be ruled out (%s) and %s "+
 		"cannot be locked from this account (%v): run the command as the account that owns the blobs, or fix the "+
-		"permissions of %s and its directory, so that the install can be recovered under the lock",
+		"permissions of %s and its directory (an immutable lock file needs `chattr -i`), so that the install can be "+
+		"recovered under the lock; or recover by hand (docs/guides/providers.md, \"TPM: recovering an interrupted install by hand\")",
 		ErrTPM, why, filepath.Base(p.lockPath()), lockErr, filepath.Base(p.lockPath()))
 }
 
@@ -511,7 +512,26 @@ func (p *TPMProvider) recoverInstallLocked() error {
 		}
 		return out
 	}
-	if _, err := os.Lstat(p.installedPath()); err == nil {
+	// The record and the "installed" marker are files in a directory that may be
+	// writable by others: they are acted on only when they are owned by an account
+	// that could legitimately have written them (this one, root, the blob directory's
+	// owner, the owner of the private blob in place), and their lines are only ever
+	// mapped onto THIS provider's own destinations by file name (never by the path
+	// the line spells, which may be another spelling of the same directory, another
+	// directory entirely, or an attack).
+	recPath := p.installingPath()
+	switch _, err := os.Lstat(p.installedPath()); {
+	case err == nil:
+		recPath = p.installedPath()
+	case !errors.Is(err, fs.ErrNotExist):
+		// The marker rolls the install forward by existing: one that cannot be
+		// examined may exist, so nothing is done.
+		return fmt.Errorf("%w: cannot examine %s: %w", ErrTPM, filepath.Base(p.installedPath()), err)
+	}
+	if err := p.checkRecordOwner(recPath); err != nil {
+		return err
+	}
+	if recPath == p.installedPath() {
 		for _, d := range dsts {
 			for _, b := range backups(d) {
 				_ = os.Remove(b)
@@ -528,15 +548,14 @@ func (p *TPMProvider) recoverInstallLocked() error {
 		}
 		return fmt.Errorf("%w: read the interrupted install record: %w", ErrTPM, err)
 	}
-	owners := backupOwners{}
-	owners.dir, owners.dirOK = fileOwnerOfPath(filepath.Dir(p.PrivatePath))
-	owners.rec, owners.recOK = fileOwnerOfPath(p.installingPath())
-	for _, line := range strings.Split(strings.TrimSpace(string(plan)), "\n") {
-		kind, dst, ok := strings.Cut(line, " ")
-		if !ok {
-			continue
-		}
-		switch kind {
+	entries, err := p.parseRecord(plan)
+	if err != nil {
+		return err
+	}
+	owners := p.backupOwnerSet()
+	for _, ent := range entries {
+		dst := ent.dst
+		switch ent.kind {
 		case "keep": // existed before: put a backup back
 			var good []string
 			rejected := 0
@@ -552,12 +571,11 @@ func (p *TPMProvider) recoverInstallLocked() error {
 					_ = os.Remove(b)
 					continue
 				}
-				// Only a regular file owned by this user, by the owner of the blob
-				// directory or by the owner of the install record (root recovering the
-				// install of the service account, or the reverse) is restored. The
-				// backup IS the blob's own inode (a hard link), so its mode is the
-				// blob's: whoever can write the directory could replace the blob anyway.
-				if !fi.Mode().IsRegular() || !trustedBackupOwner(fi, owners) {
+				// Only a regular file that is not world-writable and is owned by this
+				// user, root, the blob directory's owner or the owner of the blob in
+				// place is restored. The backup IS the blob's old inode (a hard link),
+				// so its owner and mode are the blob's.
+				if !fi.Mode().IsRegular() || !trustedBackupOwner(fi, owners.with(dst)) {
 					rejected++
 					continue
 				}
@@ -574,10 +592,11 @@ func (p *TPMProvider) recoverInstallLocked() error {
 			case rejected > 0:
 				// Backups exist and none may be trusted: the blob in place is the NEW
 				// one. Declaring success would drop the record and strand the vault.
-				return fmt.Errorf("%w: the interrupted install replaced %s, and its backup (%d candidate(s)) is not a regular "+
-					"file owned by this user, the blob directory's owner or the install record's owner; nothing was changed and "+
-					"the record %s is kept: run the command as the account that started the install, or restore the sealed "+
-					"blobs from your backup", ErrTPM, filepath.Base(dst), rejected, filepath.Base(p.installingPath()))
+				return fmt.Errorf("%w: the interrupted install replaced %s, and its backup (%d candidate(s)) is not a regular, "+
+					"non-world-writable file owned by this account, root, the blob directory's owner or the owner of the blob "+
+					"in place; nothing was changed and the record %s is kept. Recover by hand (docs/guides/providers.md, "+
+					"\"TPM: recovering an interrupted install by hand\") or run the command as root or the account that "+
+					"started the install", ErrTPM, filepath.Base(dst), rejected, filepath.Base(p.installingPath()))
 			default:
 				if fi, err := os.Stat(dst); err != nil || fi.Size() == 0 {
 					// Nothing to restore from and nothing in place: say so, and keep
@@ -594,6 +613,93 @@ func (p *TPMProvider) recoverInstallLocked() error {
 	scratch()
 	if err := os.Remove(p.installingPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%w: %w", ErrTPM, err)
+	}
+	return nil
+}
+
+type recEntry struct{ kind, dst string }
+
+// ownDestinations maps a file name to the provider's own blob destination. Two
+// destinations with the same file name (a private and a public blob of one name in
+// different directories) cannot be told apart by name: an error then.
+func (p *TPMProvider) ownDestinations() (map[string]string, error) {
+	m := map[string]string{}
+	for _, d := range []string{p.PrivatePath, p.PublicPath, pcrsPath(p.PrivatePath)} {
+		if prev, dup := m[filepath.Base(d)]; dup && prev != d {
+			return nil, fmt.Errorf("%w: %s and %s have the same file name, so an install record cannot say which is meant; "+
+				"it was not acted on and is kept (give the blobs different names)", ErrTPM, prev, d)
+		}
+		m[filepath.Base(d)] = d
+	}
+	return m, nil
+}
+
+// parseRecord turns the install record into entries on the provider's OWN
+// destinations, found by file name. A line that names anything else (a path
+// outside the three blobs, another kind) refuses the whole record: nothing is
+// changed and the record is kept.
+func (p *TPMProvider) parseRecord(plan []byte) ([]recEntry, error) {
+	own, err := p.ownDestinations()
+	if err != nil {
+		return nil, err
+	}
+	var out []recEntry
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(plan)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		kind, path, ok := strings.Cut(line, " ")
+		dst, known := own[filepath.Base(path)]
+		if !ok || (kind != "keep" && kind != "new") || !known {
+			return nil, fmt.Errorf("%w: the install record %s has a line that does not describe one of this provider's three "+
+				"sealed blobs (%q); it was not acted on and is kept. If it is not yours, delete it; otherwise recover by hand "+
+				"(docs/guides/providers.md, \"TPM: recovering an interrupted install by hand\")",
+				ErrTPM, filepath.Base(p.installingPath()), line)
+		}
+		if seen[dst] {
+			// "keep priv" then "new priv" would restore the blob and then delete it.
+			return nil, fmt.Errorf("%w: the install record %s names %s more than once; it was not acted on and is kept "+
+				"(docs/guides/providers.md, \"TPM: recovering an interrupted install by hand\")",
+				ErrTPM, filepath.Base(p.installingPath()), filepath.Base(dst))
+		}
+		seen[dst] = true
+		out = append(out, recEntry{kind, dst})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: the install record %s is empty; it was not acted on and is kept as evidence "+
+			"(delete it if it is not an interrupted install of yours)", ErrTPM, filepath.Base(p.installingPath()))
+	}
+	return out, nil
+}
+
+// checkRecordOwner refuses (fails closed on every doubt: only "does not exist" passes) a record (or marker) that is not a regular file owned by
+// this account, root, the blob directory's owner or the owner of the private blob in
+// place: anyone who can create files in a shared blob directory can plant one, so its
+// own owner is never what makes it trustworthy. Where ownership is unknown it passes.
+func (p *TPMProvider) checkRecordOwner(path string) error {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // gone: nothing to act on
+	}
+	if err != nil {
+		return fmt.Errorf("%w: cannot examine %s: %w; it was not acted on", ErrTPM, filepath.Base(path), err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file; it was not acted on", ErrTPM, filepath.Base(path))
+	}
+	if !ownersKnowable {
+		return nil // no file ownership on this OS
+	}
+	uid, ok := tpmFileOwner(fi)
+	if !ok {
+		return fmt.Errorf("%w: the owner of %s cannot be determined; it was not acted on and is kept", ErrTPM, filepath.Base(path))
+	}
+	o := p.backupOwnerSet().with(p.PrivatePath)
+	if !o.allowed(uid) {
+		return fmt.Errorf("%w: %s is owned by uid %d, which is neither this account, root, the blob directory's owner nor the "+
+			"owner of the private blob: it may have been planted. It was not acted on and is kept; if it is not an interrupted "+
+			"install of yours, delete it", ErrTPM, filepath.Base(path), uid)
 	}
 	return nil
 }

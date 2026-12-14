@@ -276,8 +276,8 @@ func TestTPMUnlockedLoadRefusesWhileAnInstallIsRecorded(t *testing.T) {
 	}
 }
 
-// An owner that cannot be determined is not root: with the directory's and the
-// record's owner unknown, a backup owned by uid 0 is not trusted by accident.
+// An owner that cannot be determined is never trusted (it must not pass as root):
+// with the backup's owner unknown, the backup is refused and the record kept.
 func TestTPMRecoveryDoesNotTrustAnUnknownOwner(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("no Unix ownership")
@@ -297,17 +297,16 @@ func TestTPMRecoveryDoesNotTrustAnUnknownOwner(t *testing.T) {
 	if err := os.WriteFile(p.installingPath(), []byte("keep "+priv+"\nkeep "+pub+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	oldOwner, oldEUID := tpmFileOwner, tpmEUID
-	t.Cleanup(func() { tpmFileOwner, tpmEUID = oldOwner, oldEUID })
-	tpmEUID = func() int { return 4242 } // not the owner of anything
+	oldOwner := tpmFileOwner
+	t.Cleanup(func() { tpmFileOwner = oldOwner })
 	tpmFileOwner = func(fi os.FileInfo) (uint32, bool) {
 		if strings.Contains(fi.Name(), ".rgt-old-") {
-			return 0, true // owned by uid 0
+			return 0, false // cannot be determined
 		}
-		return 0, false // the directory's and the record's owner: unknown
+		return oldOwner(fi)
 	}
 	if _, err := p.GetMasterSecret(); err == nil || !strings.Contains(err.Error(), "is kept") {
-		t.Fatalf("an unknown owner was trusted as root: %v", err)
+		t.Fatalf("an unknown owner was trusted: %v", err)
 	}
 }
 
