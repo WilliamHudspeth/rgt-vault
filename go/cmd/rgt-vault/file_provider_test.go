@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server"
@@ -532,7 +533,7 @@ func TestRotationCrashKeepsPreviousKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	providers.Wipe(newKey)
+	memwipe.Wipe(newKey)
 	_ = st.Close()
 	_ = prov.(*providers.FileProvider).Close() // the process died: its lock is gone
 

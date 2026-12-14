@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 )
 
 // TestASVSV6_KeychainCloseZeroizesDEK verifies ASVS 6.4.2 (RGT-408) best-effort
@@ -25,7 +26,7 @@ func TestASVSV6_KeychainCloseZeroizesDEK(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
-	defer Wipe(dekCopy)
+	defer memwipe.Wipe(dekCopy)
 
 	// Capture a reference to the Manager's internal DEK slice backing array.
 	mgr.mu.Lock()
@@ -66,7 +67,7 @@ func TestASVSV6_KeychainDEKNeverPersistedInClear(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
-	defer Wipe(dek)
+	defer memwipe.Wipe(dek)
 
 	raw, err := os.ReadFile(kcPath)
 	if err != nil {
@@ -104,7 +105,7 @@ func TestASVSV6_KeychainSaltUniqueness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
-	Wipe(dek)
+	memwipe.Wipe(dek)
 
 	recordSalt := func(step int) {
 		t.Helper()
@@ -154,7 +155,7 @@ func TestASVSV6_KeychainTamperingFailsClosed(t *testing.T) {
 	if dek, err := mgr.Initialize(master, vid, 2, small); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	} else {
-		Wipe(dek)
+		memwipe.Wipe(dek)
 	}
 
 	origRaw, err := os.ReadFile(kcPath)

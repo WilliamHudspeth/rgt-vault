@@ -16,6 +16,15 @@
 //	    binding_material[:32] = KEK (returned as-is)
 //	    binding_material[32:]  -> HKDF-Expand(info="nonce expansion", L=12) = nonce
 //
+// Memory hygiene (RGT-515): Derive wipes the Argon2id output, the 64-byte
+// binding material and the expanded nonce before it returns, on every path.
+// The returned DerivedKeyMaterial is the caller's to wipe (Key[:]). What
+// Derive cannot reach: the Argon2 block matrix (about MemoryCost KiB of
+// internal state that x/crypto/argon2 allocates and drops without clearing),
+// the pseudo-random key inside each x/crypto/hkdf reader, and copies the
+// runtime made on its own. Go gives no guarantee beyond "the buffers we own
+// are zero"; see package memwipe.
+//
 // Constants match the Python implementation. In particular, HKDF salt is
 // None (zero-length) and the nonce-expansion info is the literal byte
 // string "nonce expansion".
@@ -33,6 +42,8 @@ import (
 	"io"
 
 	"golang.org/x/crypto/argon2"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 )
 
 // Default parameters match rgt_vault/keychain.py defaults. These are heavy:
@@ -47,10 +58,10 @@ const (
 
 // Sentinel errors. Match the convention in internal/crypto/crypto.go.
 var (
-	ErrInvalidSalt     = errors.New("kdf: salt must be at least 8 bytes")
-	ErrInvalidContext  = errors.New("kdf: context must be non-empty")
-	ErrInvalidParams   = errors.New("kdf: invalid Argon2id parameters")
-	ErrDeriveFailed    = errors.New("kdf: derive failed")
+	ErrInvalidSalt    = errors.New("kdf: salt must be at least 8 bytes")
+	ErrInvalidContext = errors.New("kdf: context must be non-empty")
+	ErrInvalidParams  = errors.New("kdf: invalid Argon2id parameters")
+	ErrDeriveFailed   = errors.New("kdf: derive failed")
 )
 
 // DerivedKeyMaterial is the (KEK, nonce) pair produced by Derive.
@@ -101,8 +112,19 @@ func Derive(master, salt, context []byte, params Params) (DerivedKeyMaterial, er
 		return DerivedKeyMaterial{}, ErrInvalidParams
 	}
 
+	// Every intermediate below is secret-derived: the Argon2id output is the
+	// key that HKDF stretches, binding holds the KEK and the nonce seed, and
+	// the expanded nonce is derived from it. They are wiped on every return
+	// path (RGT-515). The observer is deferred first so that it runs last, after
+	// the wipes; it exists only for the tests (see observeIntermediates).
+	var intermediate, binding, nonceBytes []byte
+	if observeIntermediates != nil {
+		defer func() { observeIntermediates(intermediate, binding, nonceBytes) }()
+	}
+	defer func() { memwipe.WipeAll(intermediate, binding, nonceBytes) }()
+
 	// Stage 1: Argon2id stretch.
-	intermediate := argon2.IDKey(master, salt, params.TimeCost, params.MemoryCost, params.Parallelism, 32)
+	intermediate = argon2.IDKey(master, salt, params.TimeCost, params.MemoryCost, params.Parallelism, 32)
 
 	// Stage 2: HKDF-SHA512 bind to context, produce 64 bytes.
 	binding, err := hkdfExpand(intermediate, context, 64, sha512NewFunc)
@@ -114,15 +136,18 @@ func Derive(master, salt, context []byte, params Params) (DerivedKeyMaterial, er
 		return DerivedKeyMaterial{}, fmt.Errorf("%w: stage 2 produced %d bytes, want 64", ErrDeriveFailed, len(binding))
 	}
 
-	// Stage 3: split, expand the second half into a 12-byte nonce.
+	// Stage 3: split, expand the second half into a 12-byte nonce. nonceRaw
+	// aliases binding, so wiping binding wipes it too.
 	var kek [32]byte
 	copy(kek[:], binding[:32])
 	nonceRaw := binding[32:64]
-	nonceBytes, err := hkdfExpand(nonceRaw, []byte("nonce expansion"), 12, sha256NewFunc)
+	nonceBytes, err = hkdfExpand(nonceRaw, []byte("nonce expansion"), 12, sha256NewFunc)
 	if err != nil {
+		memwipe.Wipe(kek[:])
 		return DerivedKeyMaterial{}, fmt.Errorf("%w: stage 3: %v", ErrDeriveFailed, err)
 	}
 	if len(nonceBytes) != 12 {
+		memwipe.Wipe(kek[:])
 		return DerivedKeyMaterial{}, fmt.Errorf("%w: stage 3 produced %d bytes, want 12", ErrDeriveFailed, len(nonceBytes))
 	}
 	var nonce [12]byte
@@ -130,6 +155,13 @@ func Derive(master, salt, context []byte, params Params) (DerivedKeyMaterial, er
 
 	return DerivedKeyMaterial{Key: kek, Nonce: nonce}, nil
 }
+
+// observeIntermediates is a test seam: when set, Derive calls it as the very
+// last step, after the intermediate buffers were wiped, with the Argon2id
+// output, the 64-byte HKDF-SHA512 binding material and the expanded nonce.
+// A test keeps the slices and checks they are all zero. It is nil in
+// production.
+var observeIntermediates func(bufs ...[]byte)
 
 // Salt is a small helper that returns a cryptographically random salt of
 // the given length, suitable for use as input to Derive. The default

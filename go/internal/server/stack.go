@@ -25,6 +25,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/server/handlers"
@@ -255,6 +256,15 @@ const containerKeyAdvice = " (in a container the key must be owned by the user t
 	"0600: run the server as root with the secret mounted with defaultMode 0400, or copy it into a 0700 " +
 	"emptyDir with an init container; a systemd LoadCredential= key is accepted as it is; see docs/guides/providers.md)"
 
+// observeTOTPFileBuf is a test seam: readTOTPSecret calls it with its read
+// buffer after wiping it on a refusal (too large, empty, unreadable). Nil in
+// production.
+var observeTOTPFileBuf func(buf []byte)
+
+// observeHarnessKey is a test seam: capabilityVerifier calls it last, after
+// the wipe, with the harness key buffer it read. Nil in production.
+var observeHarnessKey func(key []byte)
+
 // readTrimmed reads a secret key file through secfile.OpenSecret, as `captoken
 // mint --hmac-key-file` does (RGT-546; both with captoken.MaxHMACKeyFile and
 // the credential rule): owned by the user or root, not accessible to group or
@@ -285,7 +295,7 @@ func readTrimmed(path, what string) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("read %s: %w", what, err)
 	}
-	defer clear(b) // the file buffer
+	defer memwipe.Wipe(b) // the file buffer
 	t := bytes.TrimSpace(b)
 	if len(t) == 0 {
 		return nil, fmt.Errorf("%s %s is empty", what, p)
@@ -310,7 +320,12 @@ func capabilityVerifier(o StackOptions) (captoken.TokenVerifier, string, error) 
 		}
 		// The verifier keeps its own copy (it needs the key for the life of the
 		// process); the caller's copy is wiped as soon as it has been made.
-		defer clear(key)
+		defer func() {
+			memwipe.Wipe(key)
+			if observeHarnessKey != nil {
+				observeHarnessKey(key)
+			}
+		}()
 		if hv, err = captoken.NewHMACTokenVerifier(key); err != nil {
 			return nil, "", fmt.Errorf("harness key: %w", err)
 		}
@@ -400,23 +415,9 @@ func OpenStack(ctx context.Context, o StackOptions) (*Stack, error) {
 			opts = append(opts, approval.WithTimeout(o.ApprovalTimeout))
 		}
 		if o.TOTPSecretFile != "" {
-			secret, secretPath, err := readTOTPSecret(o.TOTPSecretFile)
+			v, err := newTOTPVerifier(o.TOTPSecretFile)
 			if err != nil {
 				return nil, err
-			}
-			// Always the replay-guarded verifier: a code is accepted once,
-			// and a reuse is reported (audited and notified) as a replay.
-			// The last accepted step is kept in a file next to the secret,
-			// so a restart does not reopen the replay window (RGT-510).
-			topts := []totp.Option{totp.WithStateFile(secretPath + ".state")}
-			if fi, serr := os.Stat(secretPath); serr == nil {
-				// A secret younger than the window cannot have had a code used
-				// (cold-start guard of a missing state file, RGT-510).
-				topts = append(topts, totp.WithEnrolledAt(fi.ModTime()))
-			}
-			v, err := totp.NewReplayGuardedVerifier(string(secret), topts...)
-			if err != nil {
-				return nil, fmt.Errorf("TOTP secret: %w", err)
 			}
 			opts = append(opts, approval.WithTOTPChecker(func(code string) approval.CodeResult {
 				switch v.VerifyResult(code) {
@@ -605,6 +606,44 @@ func policyWarnings(v *vault.Vault) []string {
 		"(there are no time-bound leases; each lease is one request). Remove the key", n)}
 }
 
+// observeTOTPSecret is a test seam: newTOTPVerifier calls it last, after the
+// wipe, with the buffer the file was read into. Nil in production.
+var observeTOTPSecret func(buf []byte)
+
+// newTOTPVerifier reads the TOTP secret file and builds the replay-guarded
+// verifier from it. Always the replay-guarded verifier: a code is accepted
+// once, and a reuse is reported (audited and notified) as a replay. The last
+// accepted step is kept in a file next to the secret, so a restart does not
+// reopen the replay window (RGT-510).
+//
+// The file contents stay a []byte end to end (no string(secret): a string
+// cannot be wiped) and the buffer is wiped as soon as the verifier has
+// decoded its own copy of the key (RGT-515). Go cannot promise that no other
+// copy exists (see package memwipe); this removes the ones we make.
+func newTOTPVerifier(path string) (*totp.ReplayGuardedVerifier, error) {
+	secret, secretPath, err := readTOTPSecret(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		memwipe.Wipe(secret)
+		if observeTOTPSecret != nil {
+			observeTOTPSecret(secret)
+		}
+	}()
+	topts := []totp.Option{totp.WithStateFile(secretPath + ".state")}
+	if fi, serr := os.Stat(secretPath); serr == nil {
+		// A secret younger than the window cannot have had a code used
+		// (cold-start guard of a missing state file, RGT-510).
+		topts = append(topts, totp.WithEnrolledAt(fi.ModTime()))
+	}
+	v, err := totp.NewReplayGuardedVerifierBytes(secret, topts...)
+	if err != nil {
+		return nil, fmt.Errorf("TOTP secret: %w", err)
+	}
+	return v, nil
+}
+
 // maxTOTPSecretFile bounds what is read from the TOTP secret file.
 const maxTOTPSecretFile = 4096
 
@@ -635,16 +674,26 @@ func readTOTPSecret(path string) ([]byte, string, error) {
 	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
 		return nil, "", fmt.Errorf("TOTP secret file %s has mode %04o: it must not be accessible by group or others (chmod 600)", p, fi.Mode().Perm())
 	}
-	b, err := io.ReadAll(io.LimitReader(f, maxTOTPSecretFile+1))
-	if err != nil {
-		return nil, "", fmt.Errorf("read TOTP secret file: %w", err)
+	// One fixed buffer (io.ReadAll would grow by copying and leave the
+	// smaller buffers behind, unwiped).
+	buf := make([]byte, maxTOTPSecretFile+1)
+	refuse := func(err error) ([]byte, string, error) {
+		memwipe.Wipe(buf)
+		if observeTOTPFileBuf != nil {
+			observeTOTPFileBuf(buf)
+		}
+		return nil, "", err
 	}
-	if len(b) > maxTOTPSecretFile {
-		return nil, "", fmt.Errorf("TOTP secret file %s is too large", p)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return refuse(fmt.Errorf("read TOTP secret file: %w", err))
 	}
-	b = bytes.TrimSpace(b)
+	if n > maxTOTPSecretFile {
+		return refuse(fmt.Errorf("TOTP secret file %s is too large", p))
+	}
+	b := bytes.TrimSpace(buf[:n])
 	if len(b) == 0 {
-		return nil, "", fmt.Errorf("TOTP secret file %s is empty", p)
+		return refuse(fmt.Errorf("TOTP secret file %s is empty", p))
 	}
 	return b, p, nil
 }

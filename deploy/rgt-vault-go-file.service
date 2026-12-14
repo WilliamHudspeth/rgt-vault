@@ -155,5 +155,25 @@ SystemCallFilter=~@privileged @resources
 ReadWritePaths=/var/lib/rgt-vault
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
+# --- memory hygiene (RGT-514) ------------------------------------------ #
+# The daemon holds the DEK, the KEK and leased plaintext in memory. A core dump
+# (crash, SIGQUIT) would write them to disk or to a crash handler, and swap
+# would copy them to disk. `rgt-vault serve` already calls
+# prctl(PR_SET_DUMPABLE, 0) and sets RLIMIT_CORE to 1 on Linux (debug opt-out:
+# --no-memory-hardening). These two directives are the second line, and they
+# matter when that call is opted out or cannot run:
+#   LimitCORE=1       a core_pattern that PIPES to a handler (apport,
+#                     systemd-coredump) ignores a limit of 0 but honours 1, and
+#                     a file core needs at least a page, so 1 stops both. Use 1,
+#                     not 0: with hard limit 0 the daemon could not raise its own
+#                     soft limit to 1, and a transient unit with LimitCORE=0 was
+#                     seen to core-dump through apport.
+#   MemorySwapMax=0   the service's cgroup (v2, systemd 232+) may not swap out.
+#                     On a cgroup v1 host systemd logs that it is ignored.
+# Do NOT drop LimitCORE=1 to debug a crash: use --no-memory-hardening and a
+# one-off `systemd-run`/drop-in, then remove it.
+LimitCORE=1
+MemorySwapMax=0
+
 [Install]
 WantedBy=multi-user.target

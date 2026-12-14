@@ -306,6 +306,9 @@ type Flags struct {
 	Hook string
 	// AllowWritableFreezeDir accepts an unprotected freeze file directory.
 	AllowWritableFreezeDir bool
+	// NoMemoryHardening turns off the Linux process hardening (no core dumps, no
+	// same-user memory reads) for debugging (RGT-514; env RGT_VAULT_NO_MEMORY_HARDENING).
+	NoMemoryHardening bool
 
 	// CapabilityReplayAgentQuota is how many live capability tokens one agent
 	// may have in the single-use replay cache (RGT-510); 0 means the default
@@ -335,8 +338,10 @@ type config struct {
 	port string
 	// allowInsecure permits a non-loopback bind without TLS.
 	allowInsecure bool
-	tls           server.TLSSettings
-	tokenFile     string
+	// noMemoryHardening opts out of applyMemoryHardening (RGT-514).
+	noMemoryHardening bool
+	tls               server.TLSSettings
+	tokenFile         string
 	// tokenStore is the per-agent store; legacy selects the shared token
 	// files (tokenFile / operatorTokenFile) instead.
 	tokenStore string
@@ -426,11 +431,12 @@ func parseConfig(f Flags, vf *VaultFlags, getenv func(string) string) (config, e
 		return config{}, err
 	}
 	cfg := config{
-		logFile:       firstNonEmpty(f.LogFile, getenv("RGT_VAULT_LOG_FILE")),
-		logLevel:      firstNonEmpty(f.LogLevel, getenv("RGT_VAULT_LOG_LEVEL"), "info"),
-		host:          firstNonEmpty(f.Host, getenv("RGT_VAULT_HOST"), DefaultHost),
-		port:          firstNonEmpty(f.Port, getenv("RGT_VAULT_PORT"), DefaultPort),
-		allowInsecure: f.AllowInsecureNonLoopback || f.AllowNonLoopback,
+		logFile:           firstNonEmpty(f.LogFile, getenv("RGT_VAULT_LOG_FILE")),
+		logLevel:          firstNonEmpty(f.LogLevel, getenv("RGT_VAULT_LOG_LEVEL"), "info"),
+		host:              firstNonEmpty(f.Host, getenv("RGT_VAULT_HOST"), DefaultHost),
+		port:              firstNonEmpty(f.Port, getenv("RGT_VAULT_PORT"), DefaultPort),
+		allowInsecure:     f.AllowInsecureNonLoopback || f.AllowNonLoopback,
+		noMemoryHardening: f.NoMemoryHardening || envTrue(getenv(EnvNoMemoryHardening)),
 		tls: server.TLSSettings{
 			CertFile:       firstNonEmpty(f.TLSCert, getenv("RGT_VAULT_TLS_CERT")),
 			KeyFile:        firstNonEmpty(f.TLSKey, getenv("RGT_VAULT_TLS_KEY")),
@@ -656,6 +662,7 @@ func NewCommand(env Env, vf *VaultFlags) *cobra.Command {
 	fs.BoolVar(&f.AllowWritableFreezeDir, "allow-writable-freeze-dir", false, "accept a --freeze-file whose directory other users can write to (they could delete the file and lift the freeze; logged as a warning)")
 	fs.StringVar(&f.Hook, "hook", "", "vault hook consulted before every sensitive operation: off (default) or log (records each consultation in memory, allows) (env RGT_VAULT_HOOK)")
 	fs.StringVar(&f.Destinations, "destinations", "enforce", "destination allow-list mode: enforce, or warn (TEMPORARY, removed in the next release: secrets with no destinations: entry are sent to any host, logged and audited; secrets with an entry stay enforced) (env RGT_VAULT_DESTINATIONS)")
+	fs.BoolVar(&f.NoMemoryHardening, "no-memory-hardening", false, "do not disable core dumps and same-user memory reads (prctl PR_SET_DUMPABLE=0) on Linux; for debugging with dlv/gdb/gcore only, logged as a WARNING (env "+EnvNoMemoryHardening+"=1)")
 	return cmd
 }
 
@@ -839,6 +846,9 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// RGT-514: before anything secret is read, stop core dumps and same-user
+	// memory reads of this process (Linux). Logged once the logger exists.
+	hardening := hardenProcess(cfg.noMemoryHardening)
 	// RGT-540 (review M-2): capture SIGUSR1/SIGUSR2 from the very start. The
 	// vault takes a while to open (key derivation); a freeze signal sent
 	// meanwhile is buffered and applied as soon as the kill switch exists,
@@ -854,6 +864,7 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	defer ls.Close()
 	logger, logf := ls.logger, logging.AsLogf(ls.logger)
 	stdout := env.stdout()
+	logHardening(logf, hardening)
 
 	tlsOn := cfg.tls.Enabled()
 	insecureWarning, err := server.CheckBind(cfg.host, tlsOn, cfg.allowInsecure)

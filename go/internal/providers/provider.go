@@ -93,11 +93,6 @@ func Bootstrap(p MasterProvider) error {
 	return nil
 }
 
-// Wipe overwrites b with zeros. It is best-effort hygiene for secret buffers.
-func Wipe(b []byte) {
-	clear(b)
-}
-
 // newMasterSecret returns MasterSecretSize random bytes from the OS CSPRNG.
 func newMasterSecret() ([]byte, error) {
 	b := make([]byte, MasterSecretSize)

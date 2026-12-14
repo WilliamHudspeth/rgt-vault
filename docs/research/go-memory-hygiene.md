@@ -1,7 +1,9 @@
 # Research: memory hygiene for the Go implementation (RGT-32)
 
 Status: **research and recommendation, Go line (`go/`) only.** No code in `go/`
-was changed. Line numbers cite master at `3e269d3`. RGT-32 merges RGT-17
+was changed by this document. Implemented since: RGT-514, RGT-515, RGT-517, see
+[security-hardening](../guides/security-hardening.md); RGT-516 (`runtime/secret`)
+is still open. Line numbers cite master at `3e269d3`. RGT-32 merges RGT-17
 (memoryview-only callbacks) and RGT-18 (wipeable master secret), which were
 written for Python (`bytearray`, `memoryview`, `ctypes`); the Python line is
 end-of-life, so this document answers the same questions for Go.

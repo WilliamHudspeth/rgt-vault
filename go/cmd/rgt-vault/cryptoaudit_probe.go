@@ -18,6 +18,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/cryptopolicy"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/keychain"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/totp"
 )
 
@@ -68,7 +69,7 @@ func probeCipher() (cipherObservation, error) {
 	if _, err := rand.Read(key); err != nil {
 		return obs, fmt.Errorf("probe key: %w", err)
 	}
-	defer keychain.Wipe(key)
+	defer memwipe.Wipe(key)
 	pt := make([]byte, 37)
 	if _, err := rand.Read(pt); err != nil {
 		return obs, fmt.Errorf("probe plaintext: %w", err)
@@ -181,7 +182,7 @@ func probeKeychain() (keychainObservation, error) {
 	if _, err := rand.Read(master); err != nil {
 		return obs, err
 	}
-	defer keychain.Wipe(master)
+	defer memwipe.Wipe(master)
 
 	const vaultID = "00000000-0000-4000-8000-000000000000"
 	mgr := keychain.New(path)
@@ -192,7 +193,7 @@ func probeKeychain() (keychainObservation, error) {
 	if err != nil {
 		return obs, fmt.Errorf("initialize probe keychain: %w", err)
 	}
-	defer keychain.Wipe(dek)
+	defer memwipe.Wipe(dek)
 	obs.DEKBytes = len(dek)
 
 	audit, err := cryptopolicy.Default().CheckKeychainFile(path)
@@ -212,7 +213,7 @@ func probeKeychain() (keychainObservation, error) {
 	if err != nil {
 		return obs, fmt.Errorf("reload probe keychain: %w", err)
 	}
-	defer keychain.Wipe(dek2)
+	defer memwipe.Wipe(dek2)
 	if !bytes.Equal(dek, dek2) {
 		return obs, errors.New("reloaded DEK differs from initialized DEK")
 	}
@@ -253,7 +254,7 @@ func probeTokens() (tokenObservation, error) {
 		return obs, fmt.Errorf("bearer token is not urlsafe base64: %w", err)
 	}
 	obs.Bearer = len(raw)
-	keychain.Wipe(raw)
+	memwipe.Wipe(raw)
 
 	sec, err := totp.GenerateSecret(totp.DefaultSecretLength)
 	if err != nil {
@@ -264,7 +265,7 @@ func probeTokens() (tokenObservation, error) {
 		return obs, err
 	}
 	obs.TOTP = len(rawTOTP)
-	keychain.Wipe(rawTOTP)
+	memwipe.Wipe(rawTOTP)
 
 	for n := 1; n <= 64; n++ {
 		if _, err := captoken.NewHMACTokenVerifier(make([]byte, n)); err == nil {

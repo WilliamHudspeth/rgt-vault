@@ -28,13 +28,13 @@ func TestRotateDEKKeepsAllVersions(t *testing.T) {
 	if err := v.RevokeSecret(ctx, "n", "gone", SystemAgent); err != nil {
 		t.Fatal(err)
 	}
-	oldDEK := append([]byte(nil), v.dek...)
+	oldDEK := v.activeDEKForTest(t)
 	oldKeychain, _ := os.ReadFile(v.KeychainPath())
 
 	if err := v.RotateDEK(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Equal(oldDEK, v.dek) {
+	if bytes.Equal(oldDEK, v.activeDEKForTest(t)) {
 		t.Fatal("DEK unchanged")
 	}
 	if newKC, _ := os.ReadFile(v.KeychainPath()); bytes.Equal(oldKeychain, newKC) {
@@ -394,12 +394,12 @@ func TestRotateMaster(t *testing.T) {
 	prov.RotateErr = nil
 
 	// Success: same DEK, new wrap, epoch+1, Python's audit row.
-	dek := append([]byte(nil), mv.dek...)
+	dek := mv.activeDEKForTest(t)
 	kc0, _ := os.ReadFile(mv.KeychainPath())
 	if err := mv.RotateMaster(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(dek, mv.dek) || mv.KeyEpoch() != 2 {
+	if !bytes.Equal(dek, mv.activeDEKForTest(t)) || mv.KeyEpoch() != 2 {
 		t.Fatal("RotateMaster must keep the DEK and bump the epoch")
 	}
 	if kc, _ := os.ReadFile(mv.KeychainPath()); bytes.Equal(kc, kc0) {
