@@ -60,6 +60,12 @@ func envTrue(v string) bool {
 	return false
 }
 
+// hardenProcess is applyMemoryHardening; a test seam, so that the many tests
+// that call Run in-process do not lower the limits and the dumpable flag of the
+// test binary itself (which would also stop its helper processes from raising
+// the limits they need).
+var hardenProcess = applyMemoryHardening
+
 // hardeningReport is what applyMemoryHardening did, for the log.
 type hardeningReport struct {
 	// Applied lists what was switched on, for example "PR_SET_DUMPABLE=0".

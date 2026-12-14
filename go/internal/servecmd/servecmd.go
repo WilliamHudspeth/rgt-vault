@@ -848,7 +848,7 @@ func Run(ctx context.Context, cfg config, env Env) error {
 	}
 	// RGT-514: before anything secret is read, stop core dumps and same-user
 	// memory reads of this process (Linux). Logged once the logger exists.
-	hardening := applyMemoryHardening(cfg.noMemoryHardening)
+	hardening := hardenProcess(cfg.noMemoryHardening)
 	// RGT-540 (review M-2): capture SIGUSR1/SIGUSR2 from the very start. The
 	// vault takes a while to open (key derivation); a freeze signal sent
 	// meanwhile is buffered and applied as soon as the kill switch exists,
