@@ -172,6 +172,7 @@ type Vault struct {
 	testBeforeSwap          func() error      // called after commit, before the rename
 	testAfterCommit         func()
 	testMasterPreCommit     func() error // RotateMaster: after the provider switched, before the commit
+	testBeforeRotationTx    func()       // RotateMaster: the old master was read, the transaction not yet begun
 	testAfterNewWritten     func() error // RotateMaster: keychain.json.new written, provider not yet switched
 	testAfterRename         func()       // after installPending renamed .new over keychain.json
 	testAfterDiscard        func()       // after a rotation removed a leftover .new

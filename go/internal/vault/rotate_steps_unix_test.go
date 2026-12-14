@@ -112,6 +112,16 @@ func TestRotateStepsHelper(t *testing.T) {
 	switch phase {
 	case "newwritten":
 		h.testAfterNewWritten = func() error { selfKill(); return nil }
+	case "zswitch":
+		// Another rotation (a child, killed at precommit) switches the provider
+		// after this one read the old master and before its transaction.
+		h.testBeforeRotationTx = func() {
+			if killed, e := runStepChild(dir, rtKind(os.Getenv(envRTKind)), "precommit", "master"); !killed {
+				fmt.Fprintln(os.Stderr, "interfering rotation not killed:", e)
+				os.Exit(5)
+			}
+		}
+		h.testAfterNewWritten = func() error { selfKill(); return nil }
 	case "precommit":
 		h.testMasterPreCommit = func() error { selfKill(); return nil }
 	case "swap":

@@ -260,3 +260,31 @@ func TestRotateMasterVsRotateDEKDoNotInvertLocks(t *testing.T) {
 		t.Errorf("the rotations took %v: they waited on each other's locks", d)
 	}
 }
+
+// A master rotation reads the old master before its transaction. Another process
+// rotates in between: it switches the provider to its new master and dies before
+// its commit, leaving keychain.json under the old master and its .new, the only
+// wrap under the new one. The first rotation, once it holds the write lock, must
+// not discard that .new and carry on (and, killed before its own switch, strand
+// the vault with the provider on a master nothing wraps): it notices the master
+// changed and stops. Seen in the torture as "THE VAULT NO LONGER OPENS: unable to
+// unwrap DEK" with a leftover ".keychain.json.new.tmp-*" and no .new.
+func TestRotationDoesNotDiscardTheNewOfAProviderSwitchItMissed(t *testing.T) {
+	if os.Getenv(envRTDir) != "" {
+		t.Skip()
+	}
+	// Only providers without a key-file lock: the file and keyring providers hold a
+	// lock from before the master is read to the end of the rotation, so no other
+	// rotation can interleave there.
+	for _, k := range []provKind{tpmKind(nil), dpapiKind(nil)} {
+		dir := t.TempDir()
+		seeded := seedVault(t, dir, k, 4)
+		killed, e := runStepChild(dir, k, "zswitch", "master")
+		if killed {
+			t.Errorf("%s: the rotation went on after the provider changed under it (it was killed after discarding the other rotation's .new)", k.name)
+		} else if !strings.Contains(e, "stale") {
+			t.Errorf("%s: the rotation neither stopped as stale nor was killed: %s", k.name, strings.TrimSpace(e))
+		}
+		verifyRT(t, dir, k, seeded, k.name)
+	}
+}
