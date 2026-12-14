@@ -99,11 +99,18 @@ func TestTPMPlantedRecordByAnotherAccount(t *testing.T) {
 	if err := pairWrite(priv, pub, bytes.Repeat([]byte{0x22}, 32)); err != nil {
 		t.Fatal(err)
 	}
-	sh := "cd " + dir + " && printf 'keep " + priv + "\\nkeep " + pub + "\\n' > master_secret.priv.rgt-installing" +
-		" && printf 'ATTACK:00' > master_secret.priv.rgt-old-000 && printf 'ATTACK' > master_secret.pub.rgt-old-000"
-	if out, err := exec.Command("sudo", "-n", "-u", "nobody", "sh", "-c", sh).CombinedOutput(); err != nil {
-		t.Skipf("nobody cannot write the directory: %v %s", err, out)
+	// Written as nobody, without a shell: tee with the content on stdin.
+	plant := func(name, content string) {
+		t.Helper()
+		cmd := exec.Command("sudo", "-n", "-u", "nobody", "tee", filepath.Join(dir, name))
+		cmd.Stdin = strings.NewReader(content)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Skipf("nobody cannot write the directory: %v %s", err, out)
+		}
 	}
+	plant("master_secret.priv.rgt-installing", "keep "+priv+"\nkeep "+pub+"\n")
+	plant("master_secret.priv.rgt-old-000", "ATTACK:00")
+	plant("master_secret.pub.rgt-old-000", "ATTACK")
 	defer exec.Command("sudo", "-n", "rm", "-f", filepath.Join(dir, "master_secret.priv.rgt-installing"),
 		filepath.Join(dir, "master_secret.priv.rgt-old-000"), filepath.Join(dir, "master_secret.pub.rgt-old-000")).Run()
 	p, _ := NewTPMProvider(priv, pub, WithRunner((&pairRunner{}).Run))
