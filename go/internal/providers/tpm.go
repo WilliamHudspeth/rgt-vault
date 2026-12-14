@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
@@ -234,7 +235,7 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 	// zeros, and a vault must never be wrapped under an all-zero master secret.
 	// A real sealed secret is random bytes or ASCII, never all zeros.
 	if allZero(secret) {
-		Wipe(secret)
+		memwipe.Wipe(secret)
 		return nil, fmt.Errorf("%w: unsealed secret is all zero bytes; refusing it", ErrTPM)
 	}
 	return secret, nil
@@ -271,7 +272,7 @@ func (p *TPMProvider) RotateMasterSecret() ([]byte, error) {
 		return nil, err
 	}
 	if err := p.CommitMasterSecret(secret); err != nil {
-		Wipe(secret)
+		memwipe.Wipe(secret)
 		return nil, err
 	}
 	return secret, nil

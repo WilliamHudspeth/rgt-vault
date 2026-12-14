@@ -106,15 +106,31 @@ func OpenSecret(path string, opts Options) ([]byte, error) {
 	if size > limit {
 		return nil, fmt.Errorf("%w: %s is %d bytes (at most %d)", ErrTooLarge, path, size, limit)
 	}
-	b, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
+	// One buffer sized from the fstat (plus one byte to see growth), not
+	// io.ReadAll: ReadAll reads in chunks and copies them into a final slice,
+	// and the chunks it leaves behind cannot be wiped (RGT-515).
+	want := size
+	if want > limit {
+		want = limit
+	}
+	b := make([]byte, want+1)
+	n, err := io.ReadFull(f, b)
+	if err == nil { // the file grew after the fstat: one more buffer, up to the limit
+		big := make([]byte, limit+1)
+		copy(big, b[:n])
+		clear(b)
+		m, rerr := io.ReadFull(f, big[n:])
+		b, n, err = big, n+m, rerr
+	}
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		clear(b)
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	if int64(len(b)) > limit { // grew after the fstat
+	if int64(n) > limit { // grew after the fstat
 		clear(b)
 		return nil, fmt.Errorf("%w: %s is over %d bytes", ErrTooLarge, path, limit)
 	}
-	return b, nil
+	return b[:n], nil
 }
 
 // CheckDir checks dir, the directory a secret file lives in, and its

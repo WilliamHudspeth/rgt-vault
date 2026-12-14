@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"strings"
 )
 
@@ -98,10 +99,10 @@ func securityFind(ctx context.Context, run Runner, service, account string) (str
 		if errors.As(err, &ee) && ee.Code == securityItemNotFound {
 			return "", errKeyNotFound
 		}
-		Wipe(out)
+		memwipe.Wipe(out)
 		return "", err
 	}
-	defer Wipe(out)
+	defer memwipe.Wipe(out)
 	secret := strings.TrimSpace(string(out))
 	return secret, nil
 }
@@ -161,7 +162,7 @@ func sealMacOS(ctx context.Context, run Runner, secret []byte, service, account 
 		return errors.New("keychain item values are too large for security(1)")
 	}
 	stdin := []byte(line)
-	defer Wipe(stdin)
+	defer memwipe.Wipe(stdin)
 	_, err := run(ctx, macOSSecurityTool, []string{"-i"}, stdin)
 	if err != nil {
 		return fmt.Errorf("security add-generic-password failed: %s", describeSecurityError(err))
@@ -226,7 +227,7 @@ func SealMacOSKeychainWith(run Runner, masterSecret []byte, service, account str
 func securityDelete(ctx context.Context, run Runner, service, account string) error {
 	out, err := run(ctx, macOSSecurityTool,
 		append([]string{"delete-generic-password", "-s", service, "-a", account}, keychainArg()...), nil)
-	Wipe(out)
+	memwipe.Wipe(out)
 	if err != nil {
 		var ee *ExitError
 		if errors.As(err, &ee) && ee.Code == securityItemNotFound {

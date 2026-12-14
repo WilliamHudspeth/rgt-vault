@@ -226,8 +226,8 @@ func TestRotateMasterInterruptedRecovery(t *testing.T) {
 	if err := v.RotateMaster(ctx); !errors.Is(err, ErrInconsistent) {
 		t.Fatalf("got %v", err)
 	}
-	if v.dek != nil {
-		t.Fatal("broken vault kept its DEK")
+	if v.dekCipher != nil {
+		t.Fatal("broken vault kept its DEK cipher")
 	}
 	_ = v.Close()
 	v = openT(t, Config{DBPath: filepath.Join(dir, "vault.db"), Provider: prov, PolicyYAML: allowAllPolicy})

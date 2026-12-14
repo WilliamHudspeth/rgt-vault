@@ -9,6 +9,7 @@ import (
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/captoken"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/hooks/pyfmt"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 )
 
 // Config is the hook configuration (python hook_from_config's dict):
@@ -55,6 +56,10 @@ type TwoFactorConfig struct {
 // maxWebhookTimeoutSeconds bounds timeout_seconds so the conversion to a
 // time.Duration cannot overflow.
 const maxWebhookTimeoutSeconds = 3600
+
+// observeTwoFactorSecret is a test seam: called with the conversion buffer of
+// the two_factor shared secret after it was wiped. Nil in production.
+var observeTwoFactorSecret func(buf []byte)
 
 // FromConfig builds a hook (python hook_from_config). An empty mode is
 // "off"; "soar" was removed (use webhook); errors match
@@ -109,7 +114,15 @@ func fromConfig(cfg Config, getenv func(string) string) (Hook, error) {
 		if maxTTL == 0 {
 			maxTTL = 3600
 		}
-		th, err := NewTwoFactorHook([]byte(secret), WithMaxTTL(maxTTL), WithReplayObserver(cfg.ReplayObserver))
+		// The hook keeps its own copy for its lifetime; the conversion buffer
+		// made here is wiped as soon as it has it (RGT-515). The string it came
+		// from (config or environment) cannot be wiped.
+		sb := []byte(secret)
+		th, err := NewTwoFactorHook(sb, WithMaxTTL(maxTTL), WithReplayObserver(cfg.ReplayObserver))
+		memwipe.Wipe(sb)
+		if observeTwoFactorSecret != nil {
+			observeTwoFactorSecret(sb)
+		}
 		if err != nil {
 			return nil, err
 		}

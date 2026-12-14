@@ -3,6 +3,7 @@ package secfile
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -225,5 +226,45 @@ func TestReplaceSecretRenameFails(t *testing.T) {
 	}
 	if err := ReplaceSecret(filepath.Join(d, "missing", "k"), []byte("x")); err == nil {
 		t.Fatal("ReplaceSecret into a missing dir succeeded")
+	}
+}
+
+// RGT-515 (review L4): OpenSecret reads into ONE buffer sized from the file,
+// so no chunk copies are left behind that the caller cannot wipe. io.ReadAll
+// grows in steps and ends with a differently sized slice.
+func TestOpenSecretSingleBuffer(t *testing.T) {
+	d := keyDir(t)
+	for _, n := range []int{1, 100, 481, 3000, 4096} {
+		p := filepath.Join(d, fmt.Sprintf("big%d.key", n))
+		want := bytes.Repeat([]byte{'k'}, n)
+		if err := CreateSecret(p, want); err != nil {
+			t.Fatal(err)
+		}
+		got, err := OpenSecret(p, Options{MaxSize: 4096})
+		if err != nil {
+			t.Fatalf("%d bytes: %v", n, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%d bytes: content differs", n)
+		}
+		if cap(got) != n+1 {
+			t.Errorf("%d bytes: capacity %d, want exactly %d (one buffer sized from the file)", n, cap(got), n+1)
+		}
+	}
+	// An empty file is still read (and still an empty result, not an error).
+	p := filepath.Join(d, "empty.key")
+	if err := CreateSecret(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := OpenSecret(p, Options{MaxSize: 4096}); err != nil || len(got) != 0 {
+		t.Fatalf("empty file: %q %v", got, err)
+	}
+	// One byte over the limit is refused.
+	p = filepath.Join(d, "over.key")
+	if err := CreateSecret(p, bytes.Repeat([]byte{'k'}, 4097)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenSecret(p, Options{MaxSize: 4096}); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("oversize: %v", err)
 	}
 }

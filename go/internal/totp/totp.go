@@ -15,6 +15,7 @@
 package totp
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1" //nolint:gosec // RFC 6238 default algorithm; HMAC-SHA1 is not weakened by SHA-1 collisions
@@ -39,6 +40,7 @@ import (
 	"time"
 
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/logging"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 )
 
@@ -205,18 +207,44 @@ func GenerateSecret(length int) (string, error) {
 // padding optional. Embedded newlines, other non-alphabet characters and an
 // empty result are errors.
 func DecodeSecret(secret string) ([]byte, error) {
-	s := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(secret), " ", ""))
-	if strings.ContainsAny(s, "\r\n") {
+	// The []byte copy is the one this function makes itself; it is wiped.
+	// The caller's string stays as it is (a string cannot be wiped).
+	b := []byte(secret)
+	defer memwipe.Wipe(b)
+	return DecodeSecretBytes(b)
+}
+
+// observeDecodeScratch is a test seam: DecodeSecretBytes calls it last, after
+// the wipes, with its working copies. Nil in production.
+var observeDecodeScratch func(bufs ...[]byte)
+
+// DecodeSecretBytes is DecodeSecret for a secret held as bytes, so that the
+// caller can wipe its buffer afterwards (RGT-515). It does not modify secret,
+// and it wipes every working copy it makes; only the decoded key is returned.
+func DecodeSecretBytes(secret []byte) ([]byte, error) {
+	// Each step makes a copy: all of them are wiped before returning.
+	squeezed := bytes.ReplaceAll(bytes.TrimSpace(secret), []byte(" "), nil)
+	upper := bytes.ToUpper(squeezed)
+	padded := upper // append may move it to a new buffer: both are wiped
+	defer func() {
+		memwipe.WipeAll(squeezed, upper, padded)
+		if observeDecodeScratch != nil {
+			observeDecodeScratch(squeezed, upper, padded)
+		}
+	}()
+	if bytes.ContainsAny(upper, "\r\n") {
 		return nil, fmt.Errorf("totp: invalid base32 secret")
 	}
-	if pad := (-len(s)) % 8; pad != 0 {
-		s += strings.Repeat("=", (8+pad)%8)
+	if pad := (-len(upper)) % 8; pad != 0 {
+		padded = append(upper, bytes.Repeat([]byte("="), (8+pad)%8)...)
 	}
-	key, err := b32.DecodeString(s)
-	if err != nil || len(key) == 0 {
+	key := make([]byte, b32.DecodedLen(len(padded)))
+	n, err := b32.Decode(key, padded)
+	if err != nil || n == 0 {
+		memwipe.Wipe(key)
 		return nil, fmt.Errorf("totp: invalid base32 secret")
 	}
-	return key, nil
+	return key[:n], nil
 }
 
 // HOTP computes the RFC 4226 code for key at counter, zero-padded to digits.
@@ -366,11 +394,21 @@ type ReplayGuardedVerifier struct {
 
 // NewReplayGuardedVerifier validates the secret and options up front.
 func NewReplayGuardedVerifier(secret string, opts ...Option) (*ReplayGuardedVerifier, error) {
+	b := []byte(secret)
+	defer memwipe.Wipe(b)
+	return NewReplayGuardedVerifierBytes(b, opts...)
+}
+
+// NewReplayGuardedVerifierBytes is NewReplayGuardedVerifier for a secret held
+// as bytes (the contents of the secret file), so that the caller can wipe its
+// buffer as soon as this returns. The verifier decodes the key into its own
+// buffer; secret is neither retained nor modified.
+func NewReplayGuardedVerifierBytes(secret []byte, opts ...Option) (*ReplayGuardedVerifier, error) {
 	p, err := resolve(opts)
 	if err != nil {
 		return nil, err
 	}
-	key, err := DecodeSecret(secret)
+	key, err := DecodeSecretBytes(secret)
 	if err != nil {
 		return nil, err
 	}

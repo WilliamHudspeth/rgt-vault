@@ -192,6 +192,10 @@ static_check() {
         if ! assigned_empty Service CapabilityBoundingSet "$f"; then
             fail "$f" "[Service] a unit running 'rgt-vault serve' must set an empty CapabilityBoundingSet="
         fi
+        # Memory hygiene (RGT-514): no core file (1 byte, not 0: a piped core_pattern ignores 0) and no swap for the daemon that
+        # holds the keys in memory.
+        require_value "$f" Service LimitCORE '1'
+        require_value "$f" Service MemorySwapMax '0'
     fi
 
     [ -n "$(value Install WantedBy "$f")" ] || fail "$f" "[Install] WantedBy is missing"

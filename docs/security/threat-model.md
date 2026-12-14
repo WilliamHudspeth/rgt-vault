@@ -118,7 +118,9 @@ What it does not cover:
 
 - **Root / Administrator compromise** of the host.
 - **Kernel or hypervisor compromise.**
-- **Memory scraping by a privileged attacker** (debugger, core dump, ptrace).
+- **Memory scraping by a privileged attacker** (debugger, core dump, ptrace). On Linux the Go server since RGT-514 is not dumpable and refuses same-user
+  `/proc/PID/mem` and ptrace (root is still out of scope); see
+  [security-hardening](../guides/security-hardening.md).
 - **TPM/DPAPI/Keychain extraction attacks** against the OS store itself.
 - **A malicious operator** who controls the policy file, the master secret, or
   the audit database.

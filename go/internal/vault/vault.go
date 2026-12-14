@@ -20,6 +20,7 @@ import (
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/crypto"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/kdf"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/keychain"
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/policy"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/store"
@@ -142,12 +143,20 @@ type Vault struct {
 	// behind a rotation. Hooks and the approval gate are consulted WITHOUT
 	// it, so a slow approval never stalls the vault and a hook may call back
 	// into the vault.
-	mu       sync.RWMutex
-	km       *keychain.Manager
-	dek      []byte
-	keyEpoch int64
-	closed   bool
-	broken   error
+	mu sync.RWMutex
+	km *keychain.Manager
+	// dekCipher is the AES-256-GCM cipher of the current DEK, built once when
+	// the DEK is installed (Open, reload after another process rotated, a DEK
+	// rotation) and shared by every Seal/Open: a bounded number of key
+	// schedules per DEK instead of two per operation (the schedule holds the raw
+	// key, see crypto.Cipher). The vault keeps no copy of the DEK bytes; the
+	// keychain.Manager (km) holds the only one. Replaced under mu
+	// exclusively, read under mu shared; crypto.Cipher is safe for concurrent
+	// use.
+	dekCipher *crypto.Cipher
+	keyEpoch  int64
+	closed    bool
+	broken    error
 	// stale is set (from any goroutine) when this handle learned that another
 	// process rotated keys since it loaded its own: the next call reloads the
 	// keys under mu (reloadKeys) before it does anything else.
@@ -354,7 +363,7 @@ func (v *Vault) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer func() { keychain.Wipe(master) }()
+	defer func() { memwipe.Wipe(master) }()
 
 	km := keychain.New(v.keychainPath)
 	var dek []byte
@@ -379,12 +388,29 @@ func (v *Vault) load(ctx context.Context) error {
 	if r, ok := v.provider.(MasterRecovery); ok {
 		if err := r.ConfirmMasterSecret(v.vaultID, master); err != nil {
 			_ = km.Close()
-			keychain.Wipe(dek)
+			memwipe.Wipe(dek)
 			return err
 		}
 	}
-	v.km, v.dek = km, dek
+	c, err := newDEKCipher(dek) // wipes dek
+	if err != nil {
+		_ = km.Close()
+		return err
+	}
+	v.km, v.dekCipher = km, c
 	return nil
+}
+
+// newDEKCipher builds the cipher for dek and wipes dek: the caller's copy is
+// not needed once the key schedule exists, and the keychain.Manager holds the
+// one DEK copy the vault relies on (RGT-517).
+func newDEKCipher(dek []byte) (*crypto.Cipher, error) {
+	defer memwipe.Wipe(dek)
+	c, err := crypto.NewCipher(dek)
+	if err != nil {
+		return nil, fmt.Errorf("vault: cipher for DEK: %w", err)
+	}
+	return c, nil
 }
 
 // explainUnwrap turns "unable to unwrap DEK" into a message that names the
@@ -400,8 +426,8 @@ func (v *Vault) explainUnwrap(orig error) error {
 		if prev, err := r.PreviousMasterSecret(); err == nil {
 			km := keychain.New(v.keychainPath)
 			dek, lerr := km.Load(prev, v.vaultID, v.keyEpoch)
-			keychain.Wipe(dek)
-			keychain.Wipe(prev)
+			memwipe.Wipe(dek)
+			memwipe.Wipe(prev)
 			_ = km.Close()
 			if lerr == nil {
 				return fmt.Errorf("vault %s: %s does not unwrap keychain.json, but the PREVIOUS master secret, kept by an "+
@@ -454,7 +480,7 @@ func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Dur
 			v.keyEpoch = e
 		}
 		if fresh, gerr := v.provider.GetMasterSecret(); gerr == nil {
-			keychain.Wipe(master)
+			memwipe.Wipe(master)
 			master = fresh
 		}
 	}
@@ -496,7 +522,7 @@ func (v *Vault) recoverRotation(ctx context.Context, master []byte, orig error, 
 	// The .new key must actually decrypt the stored rows: a stale .new from
 	// a RotateDEK that never committed holds a DEK that encrypts nothing.
 	ok, verr := v.dekDecryptsRows(ctx, dek)
-	keychain.Wipe(dek)
+	memwipe.Wipe(dek)
 	if verr != nil {
 		return nil, nil, verr
 	}
@@ -523,6 +549,10 @@ func (v *Vault) recoverRotation(ctx context.Context, master []byte, orig error, 
 // dekDecryptsRows reports whether dek decrypts the newest ACTIVE row, or,
 // with no ACTIVE row, any of the newest 50 rows. An empty vault matches.
 func (v *Vault) dekDecryptsRows(ctx context.Context, dek []byte) (bool, error) {
+	c, err := crypto.NewCipher(dek) // one key schedule for the whole check
+	if err != nil {
+		return false, err
+	}
 	rows, err := v.aux.QueryContext(ctx,
 		"SELECT namespace, name, ciphertext, status FROM secrets WHERE dek_version = 1 "+
 			"ORDER BY (status = 'ACTIVE') DESC, id DESC LIMIT 50")
@@ -538,8 +568,8 @@ func (v *Vault) dekDecryptsRows(ctx context.Context, dek []byte) (bool, error) {
 			return false, fmt.Errorf("vault: read secrets: %w", err)
 		}
 		seen = true
-		pt, err := crypto.Decrypt(ct, dek, v.aad(ns, name))
-		keychain.Wipe(pt)
+		pt, err := c.Open(ct, v.aad(ns, name))
+		memwipe.Wipe(pt)
 		if err == nil {
 			return true, nil
 		}
@@ -613,8 +643,7 @@ func (v *Vault) Close() error {
 		return nil
 	}
 	v.closed = true
-	keychain.Wipe(v.dek)
-	v.dek = nil
+	v.dekCipher = nil // drop the key schedule; km.Close wipes the one DEK copy
 	if v.km != nil {
 		_ = v.km.Close()
 	}
@@ -678,7 +707,7 @@ func (v *Vault) reloadKeys(ctx context.Context) error {
 		dek    []byte
 		master []byte
 	)
-	defer func() { keychain.Wipe(master) }()
+	defer func() { memwipe.Wipe(master) }()
 	// The epoch and keychain.json are two reads: a rotation committing between
 	// them makes the second look like a rollback. Read again while the epoch
 	// keeps moving.
@@ -692,7 +721,7 @@ func (v *Vault) reloadKeys(ctx context.Context) error {
 		if v.testBetweenEpochAndLoad != nil {
 			v.testBetweenEpochAndLoad()
 		}
-		keychain.Wipe(master)
+		memwipe.Wipe(master)
 		if master, err = v.provider.GetMasterSecret(); err != nil {
 			v.keyEpoch = oldEpoch
 			return reloadFailed(err)
@@ -713,16 +742,23 @@ func (v *Vault) reloadKeys(ctx context.Context) error {
 	if r, ok := v.provider.(MasterRecovery); ok {
 		if err := r.ConfirmMasterSecret(v.vaultID, master); err != nil {
 			_ = km.Close()
-			keychain.Wipe(dek)
+			memwipe.Wipe(dek)
 			v.keyEpoch = oldEpoch
 			return reloadFailed(err)
 		}
 	}
-	keychain.Wipe(v.dek)
+	// Another process rotated the DEK: replace the cached cipher with one for
+	// the new DEK and wipe the old key (km.Close wipes the old Manager's copy).
+	c, err := newDEKCipher(dek) // wipes dek
+	if err != nil {
+		_ = km.Close()
+		v.keyEpoch = oldEpoch
+		return reloadFailed(err)
+	}
 	if v.km != nil {
 		_ = v.km.Close()
 	}
-	v.km, v.dek = km, dek
+	v.km, v.dekCipher = km, c
 	v.stale.Store(false)
 	return nil
 }

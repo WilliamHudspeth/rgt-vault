@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/memwipe"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/secfile"
 	"github.com/WilliamHudspeth/rgt-vault/go/internal/servecmd"
@@ -58,13 +59,13 @@ func newSealFileCmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer providers.Wipe(secret)
+			defer memwipe.Wipe(secret)
 			if len(secret) != providers.MasterSecretSize {
 				return fmt.Errorf("the file provider holds exactly %d bytes; this source has %d "+
 					"(a --master-file must hold exactly 32 raw bytes)", providers.MasterSecretSize, len(secret))
 			}
 			text := providers.EncodeKeyFile(secret)
-			defer providers.Wipe(text)
+			defer memwipe.Wipe(text)
 			if out == "-" {
 				if stdoutIsTerminal(stdout) {
 					return errors.New("refusing to print the master key to a terminal: redirect it (--out - | systemd-creds encrypt ...) or use --out PATH")
@@ -114,7 +115,7 @@ func newSealFileCmd(stdout io.Writer) *cobra.Command {
 				if old, err := secfile.OpenSecret(path, secfile.Options{MaxSize: providers.MaxKeyFileSize}); err == nil {
 					kept := path + ".replaced-" + time.Now().UTC().Format("20060102T150405.000000000Z")
 					err = secfile.CreateSecret(kept, old)
-					providers.Wipe(old)
+					memwipe.Wipe(old)
 					if err != nil {
 						return fmt.Errorf("keeping the replaced key as %s: %w", kept, err)
 					}
@@ -195,7 +196,7 @@ func (m *masterSource) secret(text bool) ([]byte, error) {
 		}
 		if text {
 			enc := []byte(base64.StdEncoding.EncodeToString(b))
-			providers.Wipe(b)
+			memwipe.Wipe(b)
 			return enc, nil
 		}
 		return b, nil
@@ -262,7 +263,7 @@ func newSealDPAPICmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer providers.Wipe(secret)
+			defer memwipe.Wipe(secret)
 			path, err := server.ExpandHome(firstNonEmpty(out, os.Getenv(providers.EnvDPAPIBlob), providers.DefaultDPAPIBlobPath))
 			if err != nil {
 				return err
@@ -343,7 +344,7 @@ func newSealMacOSCmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer providers.Wipe(secret)
+			defer memwipe.Wipe(secret)
 			service = firstNonEmpty(service, os.Getenv(providers.EnvKeychainService), providers.DefaultMacOSService)
 			account = firstNonEmpty(account, os.Getenv(providers.EnvKeychainAccount), providers.DefaultMacOSAccount)
 			if err := sealMacOS(secret, service, account, update); err != nil {
@@ -377,7 +378,7 @@ func newSealTPMCmd(stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer providers.Wipe(secret)
+			defer memwipe.Wipe(secret)
 			dir := outDir
 			if dir == "" {
 				if priv := os.Getenv(providers.EnvTPMPrivate); priv != "" {
