@@ -324,13 +324,14 @@ file, so for the length of the call the plaintext exists in a scratch directory 
   installing the sealed blobs". `<priv>.lock` is created next to the blobs on the first unseal and stays; if it
   cannot be created (a read-only blob directory, where nobody can install either) the load runs without it.
   Recovery restores a backup (a hard link of the blob, so it has the blob's mode: 0664 blobs are fine) only if it
-  is a regular, non-empty file owned by the running account, by the blob directory's owner or by the owner of the
-  install record, so root can recover a service account's install and the reverse. If backups exist and none
+  is a regular, non-empty file that is not world-writable (group-writable is fine) and is owned by the running account,
+  by the blob directory's owner or by the owner of the install record (an owner that cannot be determined is not
+  trusted), so root can recover a service account's install and the reverse. If backups exist and none
   qualifies, nothing is changed and the record is kept, with an error saying so (the blob in place is the new one).
   When root takes the lock it gives the lock file the owner and group of the private blob, so the service account
   can still use it. An account that cannot use the lock (read-only blob directory or mount, a lock file it may not
-  open) loads without it with a warning, but refuses while an install is recorded (`<priv>.rgt-installing`): the
-  owner's locked unseal would roll that install back later.
+  open) loads without it with a warning, but refuses while an install is recorded (`<priv>.rgt-installing`), or when that record cannot be examined, and
+  discards the load if a record appeared while it ran: the owner's locked unseal would roll that install back later.
   Lock order: the vault's database write lock first, `<priv>.lock` only inside the unseal's `tpm2_load` step and
   inside an install, never held across a call into the vault (a master rotation does not hold it for its whole
   length: that inverted the order against a DEK rotation, which reads the master inside its own transaction). An

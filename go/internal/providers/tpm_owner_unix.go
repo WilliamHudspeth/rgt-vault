@@ -56,13 +56,25 @@ func alignLockOwner(lockPath, privPath string) {
 	}
 }
 
+// backupOwners are the owners (when known) that may own a backup besides the
+// running account: the blob directory's and the install record's.
+type backupOwners struct {
+	dir, rec     uint32
+	dirOK, recOK bool
+}
+
 // trustedBackupOwner: a backup is restored when this account, the owner of the
-// blob directory or the owner of the install record owns it; where ownership is
-// unknown (non-Unix) it is trusted.
-func trustedBackupOwner(fi os.FileInfo, dirOwner, recOwner uint32) bool {
+// blob directory or the owner of the install record owns it. An owner that cannot
+// be determined is never trusted (and never matches root by default). A
+// world-writable backup is refused whatever its owner; group-writable ones are
+// fine (a hard link of a 0664 blob has the blob's mode).
+func trustedBackupOwner(fi os.FileInfo, o backupOwners) bool {
+	if fi.Mode().Perm()&0o002 != 0 {
+		return false
+	}
 	uid, ok := tpmFileOwner(fi)
 	if !ok {
-		return true
+		return false
 	}
-	return int(uid) == tpmEUID() || uid == dirOwner || uid == recOwner
+	return int(uid) == tpmEUID() || (o.dirOK && uid == o.dir) || (o.recOK && uid == o.rec)
 }

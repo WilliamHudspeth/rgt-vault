@@ -13,4 +13,9 @@ func fileOwnerOfPath(string) (uint32, bool) { return 0, false }
 
 func alignLockOwner(string, string) {}
 
-func trustedBackupOwner(os.FileInfo, uint32, uint32) bool { return true }
+type backupOwners struct {
+	dir, rec     uint32
+	dirOK, recOK bool
+}
+
+func trustedBackupOwner(os.FileInfo, backupOwners) bool { return true }

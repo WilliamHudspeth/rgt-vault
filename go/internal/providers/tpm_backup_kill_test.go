@@ -275,3 +275,114 @@ func TestTPMUnlockedLoadRefusesWhileAnInstallIsRecorded(t *testing.T) {
 		t.Fatalf("no install recorded: %v", err)
 	}
 }
+
+// An owner that cannot be determined is not root: with the directory's and the
+// record's owner unknown, a backup owned by uid 0 is not trusted by accident.
+func TestTPMRecoveryDoesNotTrustAnUnknownOwner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix ownership")
+	}
+	useScratchBase(t)
+	priv, pub := pairFixture(t, bytes.Repeat([]byte{0x22}, 32))
+	p, _ := NewTPMProvider(priv, pub, WithRunner((&pairRunner{}).Run))
+	if err := os.Link(priv, priv+".rgt-old-abc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(priv+".tmp", []byte("ffff:00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(priv+".tmp", priv); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.installingPath(), []byte("keep "+priv+"\nkeep "+pub+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldOwner, oldEUID := tpmFileOwner, tpmEUID
+	t.Cleanup(func() { tpmFileOwner, tpmEUID = oldOwner, oldEUID })
+	tpmEUID = func() int { return 4242 } // not the owner of anything
+	tpmFileOwner = func(fi os.FileInfo) (uint32, bool) {
+		if strings.Contains(fi.Name(), ".rgt-old-") {
+			return 0, true // owned by uid 0
+		}
+		return 0, false // the directory's and the record's owner: unknown
+	}
+	if _, err := p.GetMasterSecret(); err == nil || !strings.Contains(err.Error(), "is kept") {
+		t.Fatalf("an unknown owner was trusted as root: %v", err)
+	}
+}
+
+// A world-writable backup is refused whoever owns it; a group-writable one is fine.
+func TestTPMRecoveryRefusesAWorldWritableBackup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix modes")
+	}
+	useScratchBase(t)
+	priv, pub := pairFixture(t, bytes.Repeat([]byte{0x22}, 32))
+	p, _ := NewTPMProvider(priv, pub, WithRunner((&pairRunner{}).Run))
+	bak := priv + ".rgt-old-abc"
+	if err := os.Link(priv, bak); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(priv+".tmp", []byte("ffff:00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(priv+".tmp", priv); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.installingPath(), []byte("keep "+priv+"\nkeep "+pub+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bak, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.GetMasterSecret(); err == nil || !strings.Contains(err.Error(), "is kept") {
+		t.Fatalf("a world-writable backup was restored: %v", err)
+	}
+	if err := os.Chmod(bak, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.GetMasterSecret(); err != nil {
+		t.Fatalf("a group-writable backup must be restored: %v", err)
+	}
+}
+
+// The unlocked load (the lock is unusable) refuses when the install record cannot
+// even be examined, and discards a load during which an install began.
+func TestTPMUnlockedLoadFailsClosedOnRecordUncertainty(t *testing.T) {
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("needs a non-root Unix user")
+	}
+	useScratchBase(t)
+	oldWarn := tpmWarn
+	t.Cleanup(func() { tpmWarn = oldWarn; warnedUnlockedLoad.Store(false) })
+	tpmWarn = func(string) {}
+
+	// (a) the directory is unsearchable: the lock fails and the record cannot be examined.
+	priv, pub := pairFixture(t, bytes.Repeat([]byte{0x11}, 32))
+	run := &pairRunner{}
+	p, _ := NewTPMProvider(priv, pub, WithRunner(run.Run))
+	dir := filepath.Dir(priv)
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	_, err := p.GetMasterSecret()
+	_ = os.Chmod(dir, 0o700)
+	if err == nil || !strings.Contains(err.Error(), "cannot be ruled out") || run.loads != 0 {
+		t.Fatalf("unexaminable record: err=%v loads=%d", err, run.loads)
+	}
+
+	// (b) an install begins while the unlocked load runs.
+	priv, pub = pairFixture(t, bytes.Repeat([]byte{0x11}, 32))
+	run = &pairRunner{}
+	p, _ = NewTPMProvider(priv, pub, WithRunner(run.Run))
+	if err := os.WriteFile(p.lockPath(), nil, 0); err != nil { // a lock file this account cannot open
+		t.Fatal(err)
+	}
+	run.loadGap = func() {
+		_ = os.WriteFile(p.installingPath(), []byte("keep "+priv+"\n"), 0o600)
+	}
+	got, err := p.GetMasterSecret()
+	if err == nil || !strings.Contains(err.Error(), "began while") || got != nil {
+		t.Fatalf("an install that began during the unlocked load: %x %v", got, err)
+	}
+}

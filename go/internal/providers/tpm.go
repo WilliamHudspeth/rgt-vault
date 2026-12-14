@@ -294,17 +294,26 @@ func (p *TPMProvider) loadLocked(ctx context.Context, args []string) error {
 		// lock file this account may not open). Nothing can complete or roll back an
 		// install without it, and reading while one is recorded could return the
 		// secret of an install that the locked path (another account's unseal) rolls
-		// back later: refuse then.
-		if _, serr := os.Lstat(p.installingPath()); serr == nil {
-			return fmt.Errorf("%w: an interrupted install of the sealed blobs is recorded (%s) and %s cannot be locked "+
-				"from this account (%v): run the command as the account that owns the blobs, or fix the permissions of "+
-				"%s and its directory, so that the install can be recovered under the lock",
-				ErrTPM, filepath.Base(p.installingPath()), filepath.Base(p.lockPath()), err, filepath.Base(p.lockPath()))
+		// back later: refuse then, and also when the record cannot be examined.
+		if recorded, why := p.installRecorded(); recorded {
+			return fmt.Errorf("%w: an interrupted install of the sealed blobs is recorded or cannot be ruled out (%s) and %s "+
+				"cannot be locked from this account (%v): run the command as the account that owns the blobs, or fix the "+
+				"permissions of %s and its directory, so that the install can be recovered under the lock",
+				ErrTPM, why, filepath.Base(p.lockPath()), err, filepath.Base(p.lockPath()))
 		}
 		if warnedUnlockedLoad.CompareAndSwap(false, true) {
 			tpmWarn("WARNING: " + p.lockPath() + " cannot be used by this account (" + err.Error() + "): the sealed blobs " +
 				"are loaded without the install lock; do not rotate them from another account while this runs.")
 		}
+		if err := tpmRun(ctx, p.run, args...); err != nil {
+			return err
+		}
+		// An installer of the owning account may have recorded an install while the
+		// load ran: what was loaded may then be half of a pair. Discard it.
+		if recorded, why := p.installRecorded(); recorded {
+			return fmt.Errorf("%w: an install of the sealed blobs began while they were being loaded (%s); try again", ErrTPM, why)
+		}
+		return nil
 	default:
 		return fmt.Errorf("%w: cannot take the install lock %s: %w", ErrTPM, p.lockPath(), err)
 	}
@@ -313,6 +322,19 @@ func (p *TPMProvider) loadLocked(ctx context.Context, args []string) error {
 
 // warnedUnlockedLoad limits the read-only-directory warning to once per process.
 var warnedUnlockedLoad atomic.Bool
+
+// installRecorded reports whether an install record exists, treating a record that
+// cannot be examined (any stat error but "does not exist") as recorded.
+func (p *TPMProvider) installRecorded() (bool, string) {
+	_, err := os.Lstat(p.installingPath())
+	switch {
+	case err == nil:
+		return true, filepath.Base(p.installingPath())
+	case errors.Is(err, fs.ErrNotExist):
+		return false, ""
+	}
+	return true, "cannot examine " + filepath.Base(p.installingPath()) + ": " + err.Error()
+}
 
 // lockUnusable: the lock file cannot be opened or created by this account
 // (permission, read-only file system), as opposed to being insecure (a symlink,
@@ -475,8 +497,9 @@ func (p *TPMProvider) recoverInstallLocked() error {
 		}
 		return fmt.Errorf("%w: read the interrupted install record: %w", ErrTPM, err)
 	}
-	dirOwner, _ := fileOwnerOfPath(filepath.Dir(p.PrivatePath))
-	recOwner, _ := fileOwnerOfPath(p.installingPath())
+	owners := backupOwners{}
+	owners.dir, owners.dirOK = fileOwnerOfPath(filepath.Dir(p.PrivatePath))
+	owners.rec, owners.recOK = fileOwnerOfPath(p.installingPath())
 	for _, line := range strings.Split(strings.TrimSpace(string(plan)), "\n") {
 		kind, dst, ok := strings.Cut(line, " ")
 		if !ok {
@@ -503,7 +526,7 @@ func (p *TPMProvider) recoverInstallLocked() error {
 				// install of the service account, or the reverse) is restored. The
 				// backup IS the blob's own inode (a hard link), so its mode is the
 				// blob's: whoever can write the directory could replace the blob anyway.
-				if !fi.Mode().IsRegular() || !trustedBackupOwner(fi, dirOwner, recOwner) {
+				if !fi.Mode().IsRegular() || !trustedBackupOwner(fi, owners) {
 					rejected++
 					continue
 				}

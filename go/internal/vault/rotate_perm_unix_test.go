@@ -88,7 +88,7 @@ func TestPermChild(t *testing.T) {
 			return
 		}
 		s, err := p.GetMasterSecret()
-		fmt.Printf("PERM-UNSEAL euid=%d len=%d err=%v\n", os.Geteuid(), len(s), err)
+		fmt.Printf("PERM-UNSEAL euid=%d len=%d secret=%x err=%v\n", os.Geteuid(), len(s), s, err)
 	}
 }
 
@@ -107,18 +107,36 @@ func permKill(t *testing.T, dir string, at int) {
 	t.Fatalf("child not killed at %d: %v %s", at, err, eb.String())
 }
 
-// asRoot runs the unseal helper as root and returns its PERM- lines.
-func asRoot(t *testing.T, dir string) string {
+// blobSecret is the secret the (fake) sealed blobs in <dir>/sealed hold now.
+func blobSecret(t *testing.T, dir string) string {
 	t.Helper()
-	out, _ := exec.Command("sudo", "-n", "env", envPermDir+"="+dir, envPermRole+"=unseal", "XDG_RUNTIME_DIR=",
+	b, err := os.ReadFile(filepath.Join(dir, "sealed", "master_secret.priv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, hx, _ := strings.Cut(string(b), ":")
+	return hx
+}
+
+// asRoot runs the unseal helper as root and requires it to succeed and to return
+// want (hex), in a line "PERM-UNSEAL euid=0 len=.. secret=.. err=<nil>".
+func asRoot(t *testing.T, dir, want string) {
+	t.Helper()
+	out, err := exec.Command("sudo", "-n", "env", envPermDir+"="+dir, envPermRole+"=unseal", "XDG_RUNTIME_DIR=",
 		os.Args[0], "-test.run=^TestPermChild$", "-test.count=1", "-test.v").CombinedOutput()
-	var lines []string
+	if err != nil {
+		t.Fatalf("root's unseal helper failed: %v\n%s", err, out)
+	}
+	want = fmt.Sprintf("PERM-UNSEAL euid=0 len=%d secret=%s err=<nil>", len(want)/2, want)
 	for _, l := range strings.Split(string(out), "\n") {
 		if strings.HasPrefix(l, "PERM-") {
-			lines = append(lines, l)
+			if l != want {
+				t.Fatalf("root's unseal:\n got %q\nwant %q", l, want)
+			}
+			return
 		}
 	}
-	return strings.Join(lines, "; ")
+	t.Fatalf("root's unseal printed no result:\n%s", out)
 }
 
 func haveSudo() bool { return exec.Command("sudo", "-n", "true").Run() == nil }
@@ -228,8 +246,12 @@ func TestSealedRootRecoversTheAccountsInstall(t *testing.T) {
 		defer exec.Command("sudo", "-n", "rm", "-rf", dir).Run()
 		k := sealedKind(0)
 		want := seedVault(t, dir, k, 3)
+		oldSecret := blobSecret(t, dir)
 		permKill(t, dir, at)
-		t.Logf("kill@install%d: root: %s", at, asRoot(t, dir))
+		asRoot(t, dir, oldSecret) // root rolls the install back: the OLD secret
+		if _, err := os.Lstat(filepath.Join(dir, "sealed", "master_secret.priv.rgt-installing")); err == nil {
+			t.Errorf("kill@install%d: the install record is still there after root's recovery", at)
+		}
 		checkOpens(t, dir, k, want, fmt.Sprintf("kill@install%d, after root's unseal", at))
 	}
 }
@@ -249,7 +271,7 @@ func TestSealedRootDoesNotLeaveALockTheAccountCannotUse(t *testing.T) {
 	want := seedVault(t, dir, k, 2)
 	lock := filepath.Join(dir, "sealed", "master_secret.priv.lock")
 	_ = os.Remove(lock)
-	t.Logf("root: %s", asRoot(t, dir))
+	asRoot(t, dir, blobSecret(t, dir))
 	fi, err := os.Lstat(lock)
 	if err != nil {
 		t.Fatalf("root's unseal left no lock file: %v", err)
