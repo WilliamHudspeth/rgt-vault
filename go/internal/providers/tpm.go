@@ -156,7 +156,6 @@ func tpmRun(ctx context.Context, run Runner, args ...string) error {
 // tpm2_startauthsession, tpm2_policypcr, tpm2_unseal.
 func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 	ctx := context.Background()
-	p.recoverInstall() // an install a killed process left half done (RGT-562)
 
 	// P0-1 / RGT-518: everything the tools write (contexts and the plaintext
 	// unseal target) lives in a private 0700 scratch directory on a tmpfs
@@ -218,6 +217,19 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 		{"tpm2_unseal", "-c", ctxPath, "-o", outPath, "-p", "session:" + sessionPath},
 	}
 	for _, args := range steps {
+		if args[0] == "tpm2_load" {
+			// tpm2_load reads the private and the public blob, one after the
+			// other. An install renames them one after the other too, so without
+			// the install lock a load can see the new private blob with the old
+			// public one, which a TPM refuses ("tpm2_load failed"): a vault that
+			// would not open for as long as the install takes, or for good if the
+			// installer was killed. Hold the lock, finish or undo an install a
+			// killed process left half done (RGT-562), then load (RGT-518 review).
+			if err := p.loadLocked(ctx, args); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err := tpmRun(ctx, p.run, args...); err != nil {
 			return nil, err
 		}
@@ -238,6 +250,28 @@ func (p *TPMProvider) GetMasterSecret() ([]byte, error) {
 		return nil, fmt.Errorf("%w: unsealed secret is all zero bytes; refusing it", ErrTPM)
 	}
 	return secret, nil
+}
+
+// tpmReadLockWait bounds how long an unseal waits for an install of the blobs
+// (a rotation seals first, which a real TPM does in seconds).
+var tpmReadLockWait = 30 * time.Second
+
+// loadLocked runs the tpm2_load step (args) while holding <priv>.lock, the lock
+// every install holds, after completing or rolling back an interrupted install.
+// If the lock file cannot be used at all (a read-only blob directory, where no
+// install by this user can happen either) it loads without it, as before.
+func (p *TPMProvider) loadLocked(ctx context.Context, args []string) error {
+	unlock, err := secfile.TryLock(p.lockPath(), tpmReadLockWait)
+	switch {
+	case err == nil:
+		defer unlock()
+		if err := p.recoverInstallLocked(); err != nil {
+			return err
+		}
+	case errors.Is(err, secfile.ErrLockTimeout):
+		return fmt.Errorf("%w: another process is installing the sealed blobs: %w", ErrTPM, err)
+	}
+	return tpmRun(ctx, p.run, args...)
 }
 
 func allZero(b []byte) bool {
@@ -329,28 +363,12 @@ func (p *TPMProvider) lockPath() string       { return p.PrivatePath + ".lock" }
 func (p *TPMProvider) installingPath() string { return p.PrivatePath + ".rgt-installing" }
 func (p *TPMProvider) installedPath() string  { return p.PrivatePath + ".rgt-installed" }
 
-// recoverInstall finishes or undoes an install of the blob set that a process
-// died in the middle of (RGT-562). The blobs are three files and a TPM refuses
-// a private blob that does not belong to its public blob, so a kill between
-// two of the renames leaves a vault no unseal can open. It is called before
-// every unseal and every install; when nothing was interrupted it costs two
-// stat calls, and when another process is installing right now (it holds
-// <priv>.lock) it does nothing.
-func (p *TPMProvider) recoverInstall() {
-	if _, err := os.Lstat(p.installingPath()); err != nil {
-		if _, err := os.Lstat(p.installedPath()); err != nil {
-			return
-		}
-	}
-	unlock, err := secfile.TryLock(p.lockPath(), 0)
-	if err != nil {
-		return // a live install owns the marker
-	}
-	defer unlock()
-	_ = p.recoverInstallLocked()
-}
-
-// recoverInstallLocked is recoverInstall with <priv>.lock held:
+// recoverInstallLocked finishes or undoes an install of the blob set that a
+// process died in the middle of (RGT-562), with <priv>.lock held. The blobs are
+// three files and a TPM refuses a private blob that does not belong to its
+// public blob, so a kill between two of the renames leaves a vault no unseal can
+// open. Every unseal calls it (under the lock, just before tpm2_load) and every
+// install does:
 //   - a ".rgt-installed" marker means every blob had been renamed: only the
 //     backups were left to delete, so they are deleted (roll forward);
 //   - a ".rgt-installing" marker means some blobs may be new and some old:

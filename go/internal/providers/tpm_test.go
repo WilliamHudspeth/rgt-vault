@@ -83,6 +83,19 @@ func sealedFixture(t *testing.T) (dir, priv, pub string) {
 	return
 }
 
+// dirNamesNoLock is dirNames without "<priv>.lock", which an unseal leaves
+// (like the file provider's lock): its tpm2_load runs under the install lock.
+func dirNamesNoLock(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	for _, n := range dirNames(t, dir) {
+		if !strings.HasSuffix(n, ".lock") {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 func dirNames(t *testing.T, dir string) []string {
 	t.Helper()
 	es, err := os.ReadDir(dir)
@@ -192,7 +205,7 @@ func TestTPMUnsealSequence(t *testing.T) {
 	if flushed != 3 {
 		t.Errorf("flushed %d contexts, want 3", flushed)
 	}
-	if left := dirNames(t, dir); !reflect.DeepEqual(left, []string{"master_secret.priv", "master_secret.pub"}) {
+	if left := dirNamesNoLock(t, dir); !reflect.DeepEqual(left, []string{"master_secret.priv", "master_secret.pub"}) {
 		t.Fatalf("leftover files: %v", left)
 	}
 }
@@ -279,7 +292,7 @@ func TestTPMErrorsDoNotEchoToolOutput(t *testing.T) {
 			t.Errorf("%s: message %q", tool, msg)
 		}
 		// No scratch leftovers even on failure.
-		if left := dirNames(t, filepath.Dir(priv)); len(left) != 2 {
+		if left := dirNamesNoLock(t, filepath.Dir(priv)); len(left) != 2 {
 			t.Errorf("%s: leftovers %v", tool, left)
 		}
 	}

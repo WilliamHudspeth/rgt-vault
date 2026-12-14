@@ -316,6 +316,13 @@ file, so for the length of the call the plaintext exists in a scratch directory 
   The shipped `deploy/rgt-vault-go.service` sets it (`PrivateDevices=true` gives that unit its own `/dev/shm`
   tmpfs). The command-line default stays fail-open with the warning; flipping it to fail-closed on Linux is a
   candidate for the next minor release.
+* **An unseal cannot see a half-installed blob pair.** `tpm2_load` reads the private and the public blob one after
+  the other, and an install (`rotate`) renames them one after the other, so a load in between sees the new private
+  blob with the old public one, which the TPM refuses (`tpm2_load failed`). The unseal therefore takes `<priv>.lock`,
+  the lock every install holds, around `tpm2_load`, and finishes or rolls back an install a killed process left
+  half done before loading. It waits up to 30 s for an install in progress, then fails with "another process is
+  installing the sealed blobs". `<priv>.lock` is created next to the blobs on the first unseal and stays; if it
+  cannot be created (a read-only blob directory, where nobody can install either) the load runs without it.
 * The sealed blobs are encrypted and stay where they are. `rotate` still writes the new blobs into a
   `.rgt-rotate-*` directory next to the old ones (they must be on the same file system for the atomic rename) and
   uses the `<priv>.rgt-installing` / `<priv>.rgt-installed` roll-back/roll-forward protocol of RGT-562 unchanged.
