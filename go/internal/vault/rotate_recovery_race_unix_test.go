@@ -45,41 +45,46 @@ func TestConcurrentOpensAfterPrecommitKill(t *testing.T) {
 	}
 }
 
-// The exact interleaving, deterministically: open B has read the epoch and
-// loaded the OLD keychain.json under the NEW master (ErrUnwrapFailed), and just
-// before it looks for keychain.json.new another open completes the recovery.
+// The exact interleavings, deterministically. Open B has read the epoch and
+// loaded keychain.json, which no longer fits (after "precommit": the OLD keychain
+// under the NEW master; after "swap": the old keychain at an epoch the database
+// has already left), and just before it looks for keychain.json.new another open
+// completes the recovery (commits the epoch if needed, renames the .new). B must
+// notice and succeed, not report "does not match this vault" or "Rollback attack".
 func TestOpenSurvivesAConcurrentRecovery(t *testing.T) {
 	if os.Getenv(envRTDir) != "" {
 		t.Skip()
 	}
-	for _, k := range raceKinds() {
-		dir := t.TempDir()
-		seeded := seedVault(t, dir, k, 4)
-		if killed, e := runStepChild(dir, k, "precommit", "master"); !killed {
-			t.Fatalf("%s: not killed: %s", k.name, strings.TrimSpace(e))
-		}
-		var fired atomic.Bool
-		testRecoverRotationEntry = func() {
-			if !fired.CompareAndSwap(false, true) {
-				return
+	for _, c := range []struct{ phase, op string }{{"precommit", "master"}, {"swap", "master"}, {"swap", "dek"}} {
+		for _, k := range raceKinds() {
+			dir := t.TempDir()
+			seeded := seedVault(t, dir, k, 4)
+			if killed, e := runStepChild(dir, k, c.phase, c.op); !killed {
+				t.Fatalf("%s@%s: not killed: %s", k.name, c.phase, strings.TrimSpace(e))
 			}
-			a, err := openReal(t, dir, k) // "process" A completes the recovery
+			var fired atomic.Bool
+			testRecoverRotationEntry = func() {
+				if !fired.CompareAndSwap(false, true) {
+					return
+				}
+				a, err := openReal(t, dir, k) // "process" A completes the recovery
+				if err != nil {
+					t.Errorf("%s@%s: the interfering open failed: %v", k.name, c.phase, err)
+					return
+				}
+				_ = a.Close()
+			}
+			b, err := openReal(t, dir, k)
+			testRecoverRotationEntry = nil
+			if !fired.Load() {
+				t.Fatalf("%s@%s/%s: the seam was never reached", k.name, c.phase, c.op)
+			}
 			if err != nil {
-				t.Errorf("%s: the interfering open failed: %v", k.name, err)
-				return
+				t.Fatalf("%s@%s/%s: open after a concurrent recovery: %v", k.name, c.phase, c.op, err)
 			}
-			_ = a.Close()
+			_ = b.Close()
+			verifyRT(t, dir, k, seeded, k.name)
 		}
-		b, err := openReal(t, dir, k)
-		testRecoverRotationEntry = nil
-		if !fired.Load() {
-			t.Fatalf("%s: the seam was never reached", k.name)
-		}
-		if err != nil {
-			t.Fatalf("%s: open after a concurrent recovery: %v", k.name, err)
-		}
-		_ = b.Close()
-		verifyRT(t, dir, k, seeded, k.name)
 	}
 }
 
