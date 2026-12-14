@@ -125,7 +125,13 @@ func TestTPMRecoveryNeverRestoresANonRegularBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(priv)
-	_, _ = p.GetMasterSecret()
+	_, err := p.GetMasterSecret()
+	if err == nil || !strings.Contains(err.Error(), "is kept") {
+		t.Fatalf("recovery with only untrustworthy backups must refuse and keep the record: %v", err)
+	}
+	if _, serr := os.Lstat(p.installingPath()); serr != nil {
+		t.Fatalf("the install record was dropped: %v", serr)
+	}
 	if fi, err := os.Lstat(priv); err != nil || !fi.Mode().IsRegular() {
 		t.Fatalf("the private blob is now %v (%v)", fi, err)
 	}
@@ -134,5 +140,138 @@ func TestTPMRecoveryNeverRestoresANonRegularBackup(t *testing.T) {
 	}
 	if fi, err := os.Lstat(pub); err != nil || !fi.Mode().IsRegular() {
 		t.Fatalf("the public blob is now %v (%v)", fi, err)
+	}
+}
+
+// A rollback whose backups are all REJECTED (here: foreign-owned, simulated) must
+// not be declared done: the blob in place is the new one. The record stays, the
+// blob is untouched, and the error says what to do (review R1/R2 of PR 109).
+func TestTPMRecoveryKeepsTheRecordWhenAllBackupsAreRejected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix ownership")
+	}
+	useScratchBase(t)
+	priv, pub := pairFixture(t, bytes.Repeat([]byte{0x22}, 32))
+	p, _ := NewTPMProvider(priv, pub, WithRunner((&pairRunner{}).Run))
+	if err := os.Link(priv, priv+".rgt-old-abc"); err != nil { // the real backup (hard link)
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(priv+".tmp", []byte("ffff:00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(priv+".tmp", priv); err != nil { // priv is the NEW blob now
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.installingPath(), []byte("keep "+priv+"\nkeep "+pub+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldOwner, oldEUID := tpmFileOwner, tpmEUID
+	t.Cleanup(func() { tpmFileOwner, tpmEUID = oldOwner, oldEUID })
+	realOwner := oldOwner
+	tpmFileOwner = func(fi os.FileInfo) (uint32, bool) {
+		if strings.Contains(fi.Name(), ".rgt-old-") {
+			return 54321, true // a stranger's file
+		}
+		return realOwner(fi)
+	}
+	_, err := p.GetMasterSecret()
+	if err == nil || !strings.Contains(err.Error(), "is kept") {
+		t.Fatalf("got %v", err)
+	}
+	if _, serr := os.Lstat(p.installingPath()); serr != nil {
+		t.Fatalf("the record was dropped: %v", serr)
+	}
+	if _, serr := os.Lstat(priv + ".rgt-old-abc"); serr != nil {
+		t.Fatalf("the backup was removed: %v", serr)
+	}
+	if b, _ := os.ReadFile(priv); string(b) != "ffff:00" {
+		t.Fatalf("the blob was changed: %q", b)
+	}
+
+	// The same backup owned by the blob directory's owner (root recovering the
+	// service account's install, simulated by making the directory the stranger's) is restored.
+	oldDirOwner := tpmFileOwner
+	tpmFileOwner = func(fi os.FileInfo) (uint32, bool) {
+		if strings.Contains(fi.Name(), ".rgt-old-") || fi.IsDir() {
+			return 54321, true
+		}
+		return realOwner(fi)
+	}
+	t.Cleanup(func() { tpmFileOwner = oldDirOwner })
+	if _, err := p.GetMasterSecret(); err != nil {
+		t.Fatalf("backup owned by the directory's owner: %v", err)
+	}
+	if b, _ := os.ReadFile(priv); string(b) == "ffff:00" {
+		t.Fatal("the old blob was not restored")
+	}
+}
+
+// Group-writable blobs (0664, Python's seal under umask 002) are backed up by a
+// hard link of the same mode and are restored: the mode is not a reason to refuse.
+func TestTPMRecoveryRestoresGroupWritableBackups(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix modes")
+	}
+	useScratchBase(t)
+	secret := bytes.Repeat([]byte{0x22}, 32)
+	for _, mode := range []os.FileMode{0o664, 0o640, 0o600} {
+		priv, pub := pairFixture(t, secret)
+		for _, f := range []string{priv, pub} {
+			if err := os.Chmod(f, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p, _ := NewTPMProvider(priv, pub, WithRunner((&pairRunner{}).Run))
+		p.AfterInstallStep = func(n int) {
+			if n == 1 {
+				panic("killed after the private blob was renamed")
+			}
+		}
+		func() {
+			defer func() { _ = recover() }()
+			_ = p.CommitMasterSecret(bytes.Repeat([]byte{0x33}, 32))
+		}()
+		p.AfterInstallStep = nil
+		got, err := p.GetMasterSecret()
+		if err != nil || !bytes.Equal(got, secret) {
+			t.Errorf("mode %o: recovery after a kill at install1: %x %v", mode, got, err)
+		}
+	}
+}
+
+// An unlocked load (the lock cannot be used by this account) refuses while an
+// install is recorded: the locked path of another account would roll it back.
+func TestTPMUnlockedLoadRefusesWhileAnInstallIsRecorded(t *testing.T) {
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("needs a non-root Unix user")
+	}
+	useScratchBase(t)
+	oldWarn := tpmWarn
+	t.Cleanup(func() { tpmWarn = oldWarn; warnedUnlockedLoad.Store(false) })
+	tpmWarn = func(string) {}
+	priv, pub := pairFixture(t, bytes.Repeat([]byte{0x11}, 32))
+	run := &pairRunner{}
+	p, _ := NewTPMProvider(priv, pub, WithRunner(run.Run))
+	dir := filepath.Dir(priv)
+	if err := os.WriteFile(p.installingPath(), []byte("keep "+priv+"\nkeep "+pub+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil { // no lock file can be created
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+	_, err := p.GetMasterSecret()
+	if err == nil || !strings.Contains(err.Error(), "interrupted install") {
+		t.Fatalf("got %v", err)
+	}
+	if run.loads != 0 {
+		t.Fatal("tpm2_load ran without the lock while an install was recorded")
+	}
+	// With no install recorded the unlocked load is allowed (with its warning).
+	_ = os.Chmod(dir, 0o700)
+	_ = os.Remove(p.installingPath())
+	_ = os.Chmod(dir, 0o500)
+	if _, err := p.GetMasterSecret(); err != nil {
+		t.Fatalf("no install recorded: %v", err)
 	}
 }

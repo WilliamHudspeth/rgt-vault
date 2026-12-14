@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -284,14 +283,26 @@ func (p *TPMProvider) loadLocked(ctx context.Context, args []string) error {
 	switch {
 	case err == nil:
 		defer unlock()
+		alignLockOwner(p.lockPath(), p.PrivatePath) // root never leaves the service account a lock it cannot use
 		if err := p.recoverInstallLocked(); err != nil {
 			return err
 		}
 	case errors.Is(err, secfile.ErrLockTimeout):
 		return fmt.Errorf("%w: another process is installing the sealed blobs: %w", ErrTPM, err)
-	case isReadOnlyDirError(err, p.lockPath()):
+	case lockUnusable(err):
+		// The lock cannot be taken here (a read-only blob directory or mount, or a
+		// lock file this account may not open). Nothing can complete or roll back an
+		// install without it, and reading while one is recorded could return the
+		// secret of an install that the locked path (another account's unseal) rolls
+		// back later: refuse then.
+		if _, serr := os.Lstat(p.installingPath()); serr == nil {
+			return fmt.Errorf("%w: an interrupted install of the sealed blobs is recorded (%s) and %s cannot be locked "+
+				"from this account (%v): run the command as the account that owns the blobs, or fix the permissions of "+
+				"%s and its directory, so that the install can be recovered under the lock",
+				ErrTPM, filepath.Base(p.installingPath()), filepath.Base(p.lockPath()), err, filepath.Base(p.lockPath()))
+		}
 		if warnedUnlockedLoad.CompareAndSwap(false, true) {
-			tpmWarn("WARNING: " + p.lockPath() + " cannot be created (read-only blob directory): the sealed blobs " +
+			tpmWarn("WARNING: " + p.lockPath() + " cannot be used by this account (" + err.Error() + "): the sealed blobs " +
 				"are loaded without the install lock; do not rotate them from another account while this runs.")
 		}
 	default:
@@ -303,14 +314,11 @@ func (p *TPMProvider) loadLocked(ctx context.Context, args []string) error {
 // warnedUnlockedLoad limits the read-only-directory warning to once per process.
 var warnedUnlockedLoad atomic.Bool
 
-// isReadOnlyDirError: the lock file does not exist and its directory refuses to
-// create it (a read-only file system, or no write permission on the directory).
-func isReadOnlyDirError(err error, lockPath string) bool {
-	if !errors.Is(err, syscall.EROFS) && !errors.Is(err, fs.ErrPermission) {
-		return false
-	}
-	_, statErr := os.Lstat(lockPath)
-	return errors.Is(statErr, fs.ErrNotExist)
+// lockUnusable: the lock file cannot be opened or created by this account
+// (permission, read-only file system), as opposed to being insecure (a symlink,
+// a FIFO), which fails the unseal.
+func lockUnusable(err error) bool {
+	return errors.Is(err, syscall.EROFS) || errors.Is(err, fs.ErrPermission)
 }
 
 func allZero(b []byte) bool {
@@ -371,6 +379,7 @@ func (p *TPMProvider) CommitMasterSecret(secret []byte) error {
 		return fmt.Errorf("%w: another process is installing the sealed blobs: %w", ErrTPM, err)
 	}
 	defer unlock()
+	alignLockOwner(p.lockPath(), p.PrivatePath)
 	if err := p.recoverInstallLocked(); err != nil {
 		return err
 	}
@@ -466,6 +475,8 @@ func (p *TPMProvider) recoverInstallLocked() error {
 		}
 		return fmt.Errorf("%w: read the interrupted install record: %w", ErrTPM, err)
 	}
+	dirOwner, _ := fileOwnerOfPath(filepath.Dir(p.PrivatePath))
+	recOwner, _ := fileOwnerOfPath(p.installingPath())
 	for _, line := range strings.Split(strings.TrimSpace(string(plan)), "\n") {
 		kind, dst, ok := strings.Cut(line, " ")
 		if !ok {
@@ -474,38 +485,53 @@ func (p *TPMProvider) recoverInstallLocked() error {
 		switch kind {
 		case "keep": // existed before: put a backup back
 			var good []string
+			rejected := 0
 			for _, b := range backups(dst) {
-				// A zero-length "backup" is never a backup: an earlier build
-				// created the name empty before it linked the blob to it, and a
-				// kill in between left it. Restoring it would destroy the blob.
 				fi, err := os.Lstat(b)
 				if err != nil {
 					continue
 				}
-				if !fi.Mode().IsRegular() || !ownedByUs(fi) || (runtime.GOOS != "windows" && fi.Mode().Perm()&0o022 != 0) {
-					// A symlink, a directory, someone else's file or a world-writable
-					// one named like a backup is not ours: never renamed over a blob.
+				// A zero-length "backup" is never a backup: an earlier build
+				// created the name empty before it linked the blob to it, and a
+				// kill in between left it. Restoring it would destroy the blob.
+				if fi.Mode().IsRegular() && fi.Size() == 0 {
+					_ = os.Remove(b)
 					continue
 				}
-				if fi.Size() == 0 {
-					_ = os.Remove(b)
+				// Only a regular file owned by this user, by the owner of the blob
+				// directory or by the owner of the install record (root recovering the
+				// install of the service account, or the reverse) is restored. The
+				// backup IS the blob's own inode (a hard link), so its mode is the
+				// blob's: whoever can write the directory could replace the blob anyway.
+				if !fi.Mode().IsRegular() || !trustedBackupOwner(fi, dirOwner, recOwner) {
+					rejected++
 					continue
 				}
 				good = append(good, b)
 			}
-			if len(good) > 0 {
+			switch {
+			case len(good) > 0:
 				if err := os.Rename(good[0], dst); err != nil {
 					return fmt.Errorf("%w: restore %s: %w", ErrTPM, filepath.Base(dst), err)
 				}
 				for _, extra := range good { // a rename onto a hard link of itself leaves the source
 					_ = os.Remove(extra)
 				}
-			} else if fi, err := os.Stat(dst); err != nil || fi.Size() == 0 {
-				// Nothing to restore from and nothing in place: say so, and keep
-				// the install record (the evidence) instead of declaring success.
-				return fmt.Errorf("%w: the interrupted install replaced %s and left no usable backup of it; "+
-					"restore the sealed blobs from your backup (the record %s is kept)",
-					ErrTPM, filepath.Base(dst), filepath.Base(p.installingPath()))
+			case rejected > 0:
+				// Backups exist and none may be trusted: the blob in place is the NEW
+				// one. Declaring success would drop the record and strand the vault.
+				return fmt.Errorf("%w: the interrupted install replaced %s, and its backup (%d candidate(s)) is not a regular "+
+					"file owned by this user, the blob directory's owner or the install record's owner; nothing was changed and "+
+					"the record %s is kept: run the command as the account that started the install, or restore the sealed "+
+					"blobs from your backup", ErrTPM, filepath.Base(dst), rejected, filepath.Base(p.installingPath()))
+			default:
+				if fi, err := os.Stat(dst); err != nil || fi.Size() == 0 {
+					// Nothing to restore from and nothing in place: say so, and keep
+					// the install record (the evidence) instead of declaring success.
+					return fmt.Errorf("%w: the interrupted install replaced %s and left no usable backup of it; "+
+						"restore the sealed blobs from your backup (the record %s is kept)",
+						ErrTPM, filepath.Base(dst), filepath.Base(p.installingPath()))
+				}
 			}
 		case "new": // did not exist before
 			_ = os.Remove(dst)

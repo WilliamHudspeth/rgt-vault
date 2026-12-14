@@ -103,7 +103,7 @@ func TestTPMUnsealInReadOnlyDirectoryWarns(t *testing.T) {
 			t.Fatalf("read-only directory: %x %v", got, err)
 		}
 	}
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "read-only") {
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "cannot be used") {
 		t.Fatalf("warnings %v", warnings)
 	}
 }

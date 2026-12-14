@@ -716,6 +716,11 @@ func (v *Vault) casEpoch(ctx context.Context, old, new int64) error {
 		}
 		return busyErr(tx.Commit())
 	default:
+		if cur > new {
+			// Another open completed this recovery and a rotation has moved on since:
+			// this open's epoch and master are stale, the retry loop reads them again.
+			return fmt.Errorf("%w: key_epoch is %d during recovery (expected %d)", errInstallEpochMoved, cur, old)
+		}
 		return fmt.Errorf("vault: key_epoch is %d during recovery (expected %d)", cur, old)
 	}
 }

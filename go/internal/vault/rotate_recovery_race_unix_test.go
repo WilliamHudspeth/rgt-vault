@@ -288,3 +288,23 @@ func TestRotationDoesNotDiscardTheNewOfAProviderSwitchItMissed(t *testing.T) {
 		verifyRT(t, dir, k, seeded, k.name)
 	}
 }
+
+// casEpoch finding the epoch already PAST the one it was to commit means another
+// open completed this recovery and a rotation moved on: errInstallEpochMoved, so
+// the open reads epoch and master again instead of failing (PR 109 review).
+func TestCasEpochPastTheTargetIsRetryable(t *testing.T) {
+	k := realProviders()[0]
+	dir := t.TempDir()
+	seedVault(t, dir, k, 1)
+	v := mustOpenReal(t, dir, k)
+	defer v.Close()
+	for i := 0; i < 2; i++ { // epoch 1 -> 3
+		if err := v.RotateDEK(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := v.casEpoch(context.Background(), 1, 2) // wanted 1 -> 2, the database is at 3
+	if !errors.Is(err, errInstallEpochMoved) {
+		t.Fatalf("got %v, want errInstallEpochMoved", err)
+	}
+}
