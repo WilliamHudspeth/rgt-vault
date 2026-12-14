@@ -323,10 +323,13 @@ file, so for the length of the call the plaintext exists in a scratch directory 
   half done before loading. It waits up to 30 s for an install in progress, then fails with "another process is
   installing the sealed blobs". `<priv>.lock` is created next to the blobs on the first unseal and stays; if it
   cannot be created (a read-only blob directory, where nobody can install either) the load runs without it.
-  A whole master rotation (`rgt-vault rotate`) also holds `<priv>.lock` from before its database transaction until
-  the new key epoch is committed and `keychain.json` replaced (the TPM provider implements the vault's
-  `RotationLocker`), so another process that opens the vault meanwhile waits and then sees the committed state
-  instead of the new master secret next to the not yet replaced keychain.
+  Lock order: the vault's database write lock first, `<priv>.lock` only inside the unseal's `tpm2_load` step and
+  inside an install, never held across a call into the vault (a master rotation does not hold it for its whole
+  length: that inverted the order against a DEK rotation, which reads the master inside its own transaction). An
+  open that meets a rotation that installed the new blobs and has not committed yet is completed by Open's recovery.
+  A lock file that is a symlink or not a regular file fails the unseal; one this user cannot write (another account
+  created it) is locked read-only; with a read-only blob directory the load runs without the lock and a warning is
+  printed once.
 * The sealed blobs are encrypted and stay where they are. `rotate` still writes the new blobs into a
   `.rgt-rotate-*` directory next to the old ones (they must be on the same file system for the atomic rename) and
   uses the `<priv>.rgt-installing` / `<priv>.rgt-installed` roll-back/roll-forward protocol of RGT-562 unchanged.

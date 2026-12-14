@@ -561,6 +561,9 @@ func tortureKindsFiltered() []provKind {
 			out = append(out, k)
 		}
 	}
+	if len(out) == 0 { // a typo must not make the test pass without testing anything
+		panic("RGT_TORTURE_KIND=" + want + " matches no provider kind")
+	}
 	return out
 }
 

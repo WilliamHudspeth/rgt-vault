@@ -563,12 +563,12 @@ func TestZeroAndRemove(t *testing.T) {
 func TestBackupFileUniqueAndRestorable(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "blob")
-	if bak, err := backupFile(path); err != nil || bak != "" {
+	if bak, err := backupFile(path, nil); err != nil || bak != "" {
 		t.Fatalf("missing file: %q %v", bak, err)
 	}
 	_ = os.WriteFile(path, []byte("v1"), 0o600)
-	b1, err1 := backupFile(path)
-	b2, err2 := backupFile(path)
+	b1, err1 := backupFile(path, nil)
+	b2, err2 := backupFile(path, nil)
 	if err1 != nil || err2 != nil || b1 == b2 || b1 == "" {
 		t.Fatalf("backups must be unique: %q %q %v %v", b1, b2, err1, err2)
 	}
@@ -588,7 +588,7 @@ func TestBackupFileCopyFallback(t *testing.T) {
 	// A directory cannot be hard-linked or read: backup must fail cleanly.
 	sub := filepath.Join(dir, "sub")
 	_ = os.Mkdir(sub, 0o700)
-	if _, err := backupFile(sub); err == nil {
+	if _, err := backupFile(sub, nil); err == nil {
 		t.Fatal("backing up a directory must fail")
 	}
 }

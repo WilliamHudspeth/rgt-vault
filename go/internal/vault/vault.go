@@ -359,6 +359,9 @@ func (v *Vault) load(ctx context.Context) error {
 			}
 		}
 	}
+	if testBeforeOpenMasterGet != nil {
+		testBeforeOpenMasterGet()
+	}
 	master, err := v.provider.GetMasterSecret()
 	if err != nil {
 		return err
@@ -461,22 +464,6 @@ func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Dur
 	for pause := 50 * time.Millisecond; ; {
 		km := keychain.New(v.keychainPath)
 		dek, err := km.Load(master, v.vaultID, v.keyEpoch)
-		if err != nil && errors.Is(err, keychain.ErrRollback) && !time.Now().After(deadline) {
-			// The epoch this open read before it asked the provider is behind the
-			// keychain: a rotation completed in between. That is no rollback when the
-			// database has moved on too (a provider that makes an open wait for a
-			// rotation, as the TPM's does, makes this window as long as the rotation):
-			// take the new epoch and the new master secret and load again.
-			if e, eerr := v.store.KeyEpoch(ctx); eerr == nil && e != v.keyEpoch {
-				_ = km.Close()
-				v.keyEpoch = e
-				if fresh, gerr := v.provider.GetMasterSecret(); gerr == nil {
-					keychain.Wipe(master)
-					master = fresh
-				}
-				continue
-			}
-		}
 		if err != nil && (errors.Is(err, keychain.ErrRollback) || errors.Is(err, keychain.ErrUnwrapFailed) ||
 			errors.Is(err, fs.ErrNotExist)) {
 			km, dek, err = v.recoverRotation(ctx, master, err, budget)
@@ -502,6 +489,13 @@ func (v *Vault) openKeychain(ctx context.Context, master []byte, budget time.Dur
 	}
 }
 
+// testRecoverRotationEntry runs at the top of recoverRotation (tests only).
+var testRecoverRotationEntry func()
+
+// testBeforeOpenMasterGet runs in Open after the key epoch was read and before
+// the provider is asked for the master secret (tests only).
+var testBeforeOpenMasterGet func()
+
 // testAfterRecoverWait runs in openKeychain after it waited out a rotation in
 // flight, before it reads the epoch and the master again (tests only).
 var testAfterRecoverWait func()
@@ -520,7 +514,18 @@ var testAfterRecoverWait func()
 // only the holder of that master can produce.
 func (v *Vault) recoverRotation(ctx context.Context, master []byte, orig error, wait time.Duration) (*keychain.Manager, []byte, error) {
 	newPath := v.keychainPath + ".new"
+	if testRecoverRotationEntry != nil {
+		testRecoverRotationEntry()
+	}
 	if _, err := os.Stat(newPath); err != nil {
+		// No .new: either nothing is pending, or another process completed the
+		// recovery (committed the epoch, renamed the .new) after this open read
+		// the epoch, so the keychain it loaded is already the new one and this
+		// open's epoch and master secret are stale. Say so, and the retry loop
+		// reads both again; "does not match this vault" would be a lie.
+		if e, eerr := v.store.KeyEpoch(ctx); eerr == nil && e != v.keyEpoch {
+			return nil, nil, fmt.Errorf("%w: another process completed the rotation", errInstallEpochMoved)
+		}
 		return nil, nil, orig
 	}
 	pending := keychain.New(newPath)

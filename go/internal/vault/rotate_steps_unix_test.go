@@ -5,7 +5,7 @@ package vault
 // RGT-562: kill -9 at every labelled step of RotateMaster, RotateDEK and
 // Open's recovery, for the file and the keyring provider, with a stale handle
 // (opened before everything) rotating afterwards. 13 steps x 2 providers x
-// holder master/DEK = 52 cases. After each: the vault re-opens WITHOUT the
+// holder master/DEK (TPM: plus the kill points inside its install, each followed by six concurrent opens). After each: the vault re-opens WITHOUT the
 // operator's restore-previous step (the window between the provider's switch
 // and the write of the new keychain is closed by wrapping first), loses no
 // secret, and both rotations still work.
@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -31,7 +32,8 @@ const envStepPhase = "RGT_STEP_PHASE"
 // (inside the switch, before the old secret is gone) and "afterswitch" (right
 // after the provider holds the new secret); any other phase leaves k alone.
 func stepKind(dir string, k provKind, phase string) provKind {
-	if phase != "prevonly" && phase != "afterswitch" && !strings.HasPrefix(phase, "install") {
+	if phase != "prevonly" && phase != "afterswitch" && !strings.HasPrefix(phase, "install") &&
+		!strings.HasPrefix(phase, "backup") && !strings.HasPrefix(phase, "backed") {
 		return k
 	}
 	switch k.name {
@@ -39,7 +41,10 @@ func stepKind(dir string, k provKind, phase string) provKind {
 		// The three blobs are renamed one by one: die before the first rename
 		// ("prevonly": the install is recorded, nothing replaced), after the n-th
 		// ("installN"), or after all of them, recorded complete ("afterswitch").
-		at := map[string]int{"prevonly": 0, "afterswitch": -1, "install1": 1, "install2": 2, "install3": 3}[phase]
+		// "backupN" is inside the backup of the N-th blob (before it is linked to its
+		// backup name), "backedN" after the backup and before the rename.
+		at := map[string]int{"prevonly": 0, "afterswitch": -1, "install1": 1, "install2": 2, "install3": 3,
+			"backup1": 100, "backup2": 101, "backed1": 200, "backed2": 201}[phase]
 		return tpmKind(func(n int) {
 			if n == at {
 				selfKill()
@@ -153,6 +158,14 @@ func TestRotateKillAtEveryStep(t *testing.T) {
 	type step struct{ pre, preOp, phase, op string }
 	steps := []step{
 		{"", "", "prevonly", "master"},     // provider: old key kept as .prev, key file not yet replaced
+		{"", "", "backup1", "master"},      // TPM: inside the backup of the first blob (before its link)
+		{"", "", "backed1", "master"},      // TPM: first blob backed up, not renamed
+		{"", "", "backup2", "master"},      // TPM: inside the backup of the second blob
+		{"", "", "backed2", "master"},      // TPM: second blob backed up, not renamed
+		{"", "", "install1", "master"},     // TPM: first blob renamed
+		{"", "", "install2", "master"},     // TPM: second blob renamed
+		{"", "", "install3", "master"},     // TPM: all renamed, install not yet recorded complete
+		{"", "", "afterswitch", "master"},  // provider holds the new secret (TPM: install recorded complete)
 		{"", "", "newwritten", "master"},   // .new wrapped under the NEW master, provider not yet switched
 		{"", "", "precommit", "master"},    // provider switched, epoch not committed
 		{"", "", "swap", "master"},         // epoch committed, not renamed
@@ -170,7 +183,8 @@ func TestRotateKillAtEveryStep(t *testing.T) {
 	for r := 0; r < reps; r++ {
 		for _, k := range append(realProviders(), dpapiKind(nil), tpmKind(nil)) {
 			for _, st := range steps {
-				if strings.HasPrefix(st.phase, "install") && k.name != "tpm" {
+				if (strings.HasPrefix(st.phase, "install") || strings.HasPrefix(st.phase, "backup") ||
+					strings.HasPrefix(st.phase, "backed")) && k.name != "tpm" {
 					continue // kill points inside the TPM provider's three-blob install
 				}
 				for _, holderOp := range []string{"master", "dek"} {
@@ -186,6 +200,10 @@ func TestRotateKillAtEveryStep(t *testing.T) {
 					if killed, e := runStepChild(dir, k, st.phase, st.op); !killed {
 						t.Fatalf("%s: the step was not killed (seam not reached?): %s", label, strings.TrimSpace(e))
 					}
+					// Several processes open the vault at once while it needs recovery.
+					for _, err := range concurrentOpens(t, dir, k, 6) {
+						t.Errorf("%s: concurrent open after the kill: %v", label, err)
+					}
 					herr := runOp(holder, holderOp)
 					_ = holder.Close()
 					if herr != nil && strings.Contains(herr.Error(), "Rollback attack") {
@@ -196,4 +214,28 @@ func TestRotateKillAtEveryStep(t *testing.T) {
 			}
 		}
 	}
+}
+
+// concurrentOpens opens the vault n times at once and returns the errors.
+func concurrentOpens(t *testing.T, dir string, k provKind, n int) []error {
+	t.Helper()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []error
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v, err := openReal(t, dir, k)
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+				return
+			}
+			_ = v.Close()
+		}()
+	}
+	wg.Wait()
+	return errs
 }

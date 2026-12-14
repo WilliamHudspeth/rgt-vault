@@ -1,0 +1,198 @@
+//go:build unix
+
+package vault
+
+// Races between processes that open a vault whose rotation was interrupted, and
+// between a master rotation and a DEK rotation (PR 109 review, HIGH-2, MED-1).
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/WilliamHudspeth/rgt-vault/go/internal/providers"
+)
+
+func raceKinds() []provKind { return append(realProviders(), tpmKind(nil)) }
+
+// A rotation killed after the provider switched to the new master and before the
+// epoch commit (precommit), then six processes open the vault at once: whichever
+// completes the recovery, every open succeeds. Before the fix an open that
+// loaded the old keychain under the new master found, after another open had
+// completed the recovery, no .new left and reported "master secret does not
+// match this vault ... unable to unwrap DEK".
+func TestConcurrentOpensAfterPrecommitKill(t *testing.T) {
+	if os.Getenv(envRTDir) != "" {
+		t.Skip()
+	}
+	for _, k := range raceKinds() {
+		for r := 0; r < rtRounds(5); r++ {
+			dir := t.TempDir()
+			seeded := seedVault(t, dir, k, 6)
+			if killed, e := runStepChild(dir, k, "precommit", "master"); !killed {
+				t.Fatalf("%s: not killed: %s", k.name, strings.TrimSpace(e))
+			}
+			for _, err := range concurrentOpens(t, dir, k, 6) {
+				t.Errorf("%s round %d: concurrent open: %v", k.name, r, err)
+			}
+			verifyRT(t, dir, k, seeded, k.name)
+		}
+	}
+}
+
+// The exact interleaving, deterministically: open B has read the epoch and
+// loaded the OLD keychain.json under the NEW master (ErrUnwrapFailed), and just
+// before it looks for keychain.json.new another open completes the recovery.
+func TestOpenSurvivesAConcurrentRecovery(t *testing.T) {
+	if os.Getenv(envRTDir) != "" {
+		t.Skip()
+	}
+	for _, k := range raceKinds() {
+		dir := t.TempDir()
+		seeded := seedVault(t, dir, k, 4)
+		if killed, e := runStepChild(dir, k, "precommit", "master"); !killed {
+			t.Fatalf("%s: not killed: %s", k.name, strings.TrimSpace(e))
+		}
+		var fired atomic.Bool
+		testRecoverRotationEntry = func() {
+			if !fired.CompareAndSwap(false, true) {
+				return
+			}
+			a, err := openReal(t, dir, k) // "process" A completes the recovery
+			if err != nil {
+				t.Errorf("%s: the interfering open failed: %v", k.name, err)
+				return
+			}
+			_ = a.Close()
+		}
+		b, err := openReal(t, dir, k)
+		testRecoverRotationEntry = nil
+		if !fired.Load() {
+			t.Fatalf("%s: the seam was never reached", k.name)
+		}
+		if err != nil {
+			t.Fatalf("%s: open after a concurrent recovery: %v", k.name, err)
+		}
+		_ = b.Close()
+		verifyRT(t, dir, k, seeded, k.name)
+	}
+}
+
+// A rotation that completed between an open reading the key epoch and loading
+// the keychain is no rollback: the open takes the new epoch and master secret.
+func TestOpenSurvivesARotationBetweenEpochAndKeychain(t *testing.T) {
+	for _, k := range raceKinds() {
+		dir := t.TempDir()
+		seeded := seedVault(t, dir, k, 4)
+		var fired atomic.Bool
+		testBeforeOpenMasterGet = func() {
+			if !fired.CompareAndSwap(false, true) {
+				return
+			}
+			r := mustOpenReal(t, dir, k)
+			if err := r.RotateMaster(context.Background()); err != nil {
+				t.Errorf("%s: interfering rotation: %v", k.name, err)
+			}
+			_ = r.Close()
+		}
+		v, err := openReal(t, dir, k)
+		testBeforeOpenMasterGet = nil
+		if err != nil {
+			t.Fatalf("%s: open across a rotation: %v", k.name, err)
+		}
+		_ = v.Close()
+		verifyRT(t, dir, k, seeded, k.name)
+	}
+}
+
+// A genuine rollback (keychain.json restored from before a rotation, database at
+// the newer epoch) must still say "Rollback attack detected".
+func TestGenuineRollbackStillDetected(t *testing.T) {
+	for _, k := range raceKinds() {
+		dir := t.TempDir()
+		seedVault(t, dir, k, 3)
+		kc := filepath.Join(dir, "keychain.json")
+		old, err := os.ReadFile(kc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := mustOpenReal(t, dir, k)
+		if err := v.RotateDEK(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		_ = v.Close()
+		if err := os.WriteFile(kc, old, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err = openReal(t, dir, k)
+		if err == nil || !strings.Contains(err.Error(), "Rollback attack detected") {
+			t.Errorf("%s: restored old keychain.json: open = %v, want Rollback attack detected", k.name, err)
+		}
+	}
+}
+
+// A master rotation and a DEK rotation from two handles (two processes) overlap
+// while the first one is unsealing. The database lock is always taken before
+// <priv>.lock, so neither fails nor stalls (an earlier version held <priv>.lock
+// across the master rotation and inverted the order: the master rotation failed
+// after 5 s with SQLITE_BUSY while the DEK rotation held the write lock).
+func TestRotateMasterVsRotateDEKDoNotInvertLocks(t *testing.T) {
+	dir := t.TempDir()
+	k := tpmKind(nil)
+	seedVault(t, dir, k, 3)
+
+	var armed atomic.Bool
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	blockingKind := provKind{"tpm", func(t testing.TB, d string) MasterProvider {
+		priv, pub := filepath.Join(d, "master_secret.priv"), filepath.Join(d, "master_secret.pub")
+		p, err := providers.NewTPMProvider(priv, pub, providers.WithRunner(
+			func(ctx context.Context, name string, args []string, stdin []byte) ([]byte, error) {
+				if name == "tpm2_load" && armed.CompareAndSwap(true, false) {
+					entered <- struct{}{}
+					<-release
+				}
+				return fakeTPMRunner(ctx, name, args, stdin)
+			}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}}
+
+	a := mustOpenReal(t, dir, blockingKind) // "process" A: master rotation
+	defer func() { _ = a.Close() }()
+	b := mustOpenReal(t, dir, k) // "process" B: DEK rotation
+	defer func() { _ = b.Close() }()
+
+	armed.Store(true)
+	aErr := make(chan error, 1)
+	start := time.Now()
+	go func() { aErr <- a.RotateMaster(context.Background()) }()
+	<-entered // A is inside tpm2_load
+
+	bErr := make(chan error, 1)
+	var bDone time.Duration
+	go func() { err := b.RotateDEK(context.Background()); bDone = time.Since(start); bErr <- err }()
+	time.Sleep(300 * time.Millisecond)
+	close(release)
+
+	ea, eb := <-aErr, <-bErr
+	t.Logf("RotateMaster after %v: %v; RotateDEK after %v: %v", time.Since(start), ea, bDone, eb)
+	// One of them may be refused as a stale handle (that is the vault's contract);
+	// neither may time out on a lock, and neither may take seconds to be refused.
+	for name, err := range map[string]error{"master": ea, "dek": eb} {
+		if err != nil && (strings.Contains(err.Error(), "database is locked") || strings.Contains(err.Error(), "SQLITE_BUSY") ||
+			errors.Is(err, providers.ErrTPM)) {
+			t.Errorf("%s rotation failed on a lock: %v", name, err)
+		}
+	}
+	if d := time.Since(start); d > 4*time.Second {
+		t.Errorf("the rotations took %v: they waited on each other's locks", d)
+	}
+}
