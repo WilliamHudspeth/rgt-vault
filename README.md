@@ -4,16 +4,18 @@
 [![Demo](https://github.com/WilliamHudspeth/rgt-vault/actions/workflows/demo.yml/badge.svg?branch=master)](https://github.com/WilliamHudspeth/rgt-vault/actions/workflows/demo.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
 
-**AI agents use your credentials. They never hold them.**
+**Let AI agents use your credentials without handing them over.**
 
 An AI agent that holds an API token can be tricked, by one malicious email or web page, into giving that token
-away. RGT Vault keeps the token. The agent asks for an action, the vault checks the rules, a person approves if
-you require it, and the vault makes the call itself. The agent gets the result, not the credential.
+away. RGT Vault is a credential broker that sits between the agent and your services, and keeps the token. The agent
+asks for an action, the vault checks the rules, a person approves if you require it, and the vault makes the call
+itself. The agent gets the result, not the credential.
+
+> **Status: security preview, for evaluation and prototyping.** Not recommended for production secrets, not independently
+> audited, and [maintained by one person](docs/governance/GOVERNANCE.md). Read the
+> [threat model](docs/security/threat-model.md) first if you plan to rely on it.
 
 ![The demo: the same malicious email steals a token without the vault and gets nothing with it, and the audit log records every attempt](docs/assets/demo.png)
-
-> **Status: security preview.** Ready to evaluate and prototype with. Not yet recommended for production secrets, not
-> independently audited, and [maintained by one person](docs/governance/GOVERNANCE.md).
 
 ## How it works
 
@@ -36,11 +38,11 @@ sequenceDiagram
 | Control | What it does |
 |---|---|
 | **Policy** | Denies by default. Rules name the agent, the secret's namespace, the purpose and the action. |
-| **Destination list** | Each credential can only be sent to hosts you list, even if a person approves something else. |
+| **Destination list** | The vault sends each credential only to hosts you list. A person's approval cannot override the list. |
 | **Approval and 2FA** | A person can confirm each use. Sensitive secrets can also need a code from their phone. |
 | **Decoys** | Touching a fake secret is refused and raises a critical alert. |
 | **Kill switch and revoke** | Stop every agent at once, or cut off one and leave the rest working. |
-| **Audit log** | Every decision is recorded in a hash chain, so an edited row is detected. |
+| **Audit log** | Requests, approvals and refusals are recorded in a hash chain. Editing a row breaks it, unless the whole chain is rebuilt ([limits](#what-is-and-is-not-guaranteed)). |
 
 Everything is one Go binary: an encrypted SQLite store, a local HTTP server, a command line, a terminal console and
 an [MCP bridge](docs/guides/mcp.md) for AI assistants.
@@ -49,7 +51,11 @@ Today it can make HTTPS `GET` and `POST` calls with a bearer token, and OpenAI-c
 ## Try the demo
 
 Six steps, about six minutes. An email assistant is fooled by a malicious message, first holding its own token,
-then behind the vault. You play the person who approves.
+then behind the vault. You play the person who approves. In the first run the attacker walks away with a token; behind
+the vault, the same message gets nothing, and the audit log shows each attempt.
+
+It runs entirely on your machine and needs no accounts or API keys. The first start downloads and builds everything,
+which can take a few minutes.
 
 **macOS or Linux**, with [Docker](https://docs.docker.com/get-started/get-docker/) running (on Linux, Go and Python 3 work too):
 
@@ -68,7 +74,8 @@ docker build -t rgt-vault-demo -f examples/demo/Dockerfile .
 docker run --rm --init -p 127.0.0.1:8770:8770 rgt-vault-demo
 ```
 
-Then open <http://127.0.0.1:8770>. Ctrl+C stops it and deletes the demo vault.
+Then open <http://127.0.0.1:8770>. Click the button at the top of each step. Ctrl+C stops it and deletes the demo vault.
+If something goes wrong, see [troubleshooting](examples/demo/README.md#troubleshooting).
 
 The vault is the real program. The agent is a fixed script, not a language model, and the email service and the
 attacker are mock servers on your machine. More ways to run it, including a terminal version and one with Claude
@@ -259,7 +266,7 @@ and requires the blocks above to be a verbatim part of the full quickstart.
 | [`examples/demo/`](examples/demo/README.md) | The demos |
 | [`docs/`](docs/README.md) | Documentation |
 | [`deploy/`](deploy) | Hardened Linux services and Windows setup |
-| `python/`, `tests/`, `rgt_vault`, `bootstrap.py`, `examples/*.py` | The original Python version. End-of-life since 2026-11-26 and kept only until the Go version is confirmed to match it. |
+| `python/`, `tests/`, `rgt_vault`, `bootstrap.py`, `examples/*.py` | The original Python version: end-of-life, kept for migration and [removed later](docs/ROADMAP.md#retiring-python) |
 | `internal/`, `scripts/`, `benchmarks/` | Project tooling |
 
 ## Contributing and security

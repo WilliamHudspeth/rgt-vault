@@ -43,6 +43,14 @@ the page with `?beside` to hide its own copy of the log. This needs Linux or WSL
 
 ![The demo page with the operator console and the live audit log in terminals next to it](../../docs/assets/demo-operator.png)
 
+### Troubleshooting
+
+- **"address already in use" or "port is already allocated":** another copy is running, or something else uses port 8770.
+  Stop it and start again.
+- **"Cannot connect to the Docker daemon":** start Docker Desktop, or the Docker service, and wait until it is running.
+- **The page does not open by itself:** open <http://127.0.0.1:8770>. Use that address; the demo refuses other host names.
+- **Remove everything:** `docker rmi rgt-vault-demo`, and delete `~/.cache/rgt-vault-demo` if you built it with Go.
+
 ## The terminal demo
 
 It stages a throw-away vault, a mock API, a policy and three identities, then tells one story: **an AI coding agent
