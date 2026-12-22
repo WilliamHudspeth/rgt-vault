@@ -6,7 +6,7 @@ labels: bug
 ---
 
 > ⚠️ **Do not report security vulnerabilities here.** Follow the private
-> disclosure process in [SECURITY.md](../../SECURITY.md).
+> disclosure process in [SECURITY.md](https://github.com/WilliamHudspeth/rgt-vault/blob/master/.github/SECURITY.md).
 
 ## Description
 
@@ -16,7 +16,7 @@ A clear description of the bug.
 
 Steps to reproduce (minimal code if possible). **Never include real secrets.**
 
-```python
+```bash
 # ...
 ```
 
@@ -27,9 +27,8 @@ Steps to reproduce (minimal code if possible). **Never include real secrets.**
 
 ## Environment
 
-- `rgt-vault` version / commit:
-- Python version:
+- `rgt-vault version` output:
 - OS:
-- Master-secret provider (Keyring / DPAPI / TPM / macOS):
+- Master-secret provider (`keyring` / `file` / `platform`):
 
 ## Additional context

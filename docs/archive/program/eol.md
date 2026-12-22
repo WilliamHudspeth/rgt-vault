@@ -6,7 +6,7 @@ approaching **end of life**. The supported release is now the Go line
 
 **Effective date:** 2026-06-22
 **Python line EOL date:** 2026-12-22 (6-month soak from effective date)
-**Migration target:** [go/README.md](go/README.md) (the new server)
+**Migration target:** [go/README.md](../../../go/README.md) (the new server)
 
 ## Why
 
@@ -15,7 +15,7 @@ grew we hit a wall that no amount of Python work could remove: the
 capability-based execution layer and the v2-token system (delivered on the
 `audit-hook-layer` branch) need single-binary deployment, a Go-style `cgo`-free
 build chain, and a memory profile that fits on a $5 VPS. The Go rewrite
-[landed as the `go/` subdirectory](go/README.md) and is now the supported
+[landed as the `go/` subdirectory](../../../go/README.md) and is now the supported
 release.
 
 ## What this means for users
@@ -41,7 +41,7 @@ lands.
 ## Migration path
 
 1. **Today:** pin to `rgt-vault v0.2.x`. It is still maintained for security
-   fixes. The maintenance-mode banner in the [top-level README](README.md)
+   fixes. The maintenance-mode banner in the [top-level README](../../../README.md)
    makes this explicit.
 2. **2026-09 (target):** `rgt-vault-server v0.3.0` tags. The Go line gets:
    - Store integration of `internal/crypto` (encrypt-at-rest)
@@ -55,9 +55,9 @@ lands.
 ## Crypto parity gaps
 
 The Go line currently ships AES-256-GCM primitives
-([`go/internal/crypto/`](go/internal/crypto/), committed in
+([`go/internal/crypto/`](../../../go/internal/crypto/), committed in
 `2e189b9`) that are byte-for-byte compatible with
-[`rgt_vault/crypto.py`](rgt_vault/crypto.py). The Store, however, does **not**
+[`rgt_vault/crypto.py`](../../../python/crypto.py). The Store, however, does **not**
 yet call `Encrypt`/`Decrypt` — secrets are still stored plaintext in memory.
 Closing this gap is the next big lever; tracked under RGT-145 / RGT-146.
 
@@ -71,7 +71,7 @@ addressed in follow-up tickets.
 1. **Inventory your secrets.** `rgt-vault list` (Python) gives you everything
    in the active namespace.
 2. **Stand up a `rgt-vault-server` instance** following
-   [go/README.md](go/README.md). Auth is via the same 32-byte bearer-token
+   [go/README.md](../../../go/README.md). Auth is via the same 32-byte bearer-token
    pattern; the token file is at `~/.config/rgt-vault/server.token` on both
    lines.
 3. **Replay your secrets** via `POST /v1/secrets`. (A bulk-import endpoint is
@@ -91,7 +91,7 @@ addressed in follow-up tickets.
 ## License
 
 The Python line and the Go line are released under the same license
-([LICENSE](LICENSE) in this repo). The EOL transition does not change the
+([LICENSE](../../../LICENSE) in this repo). The EOL transition does not change the
 license of either codebase.
 
 ---

@@ -116,7 +116,7 @@ if ($expected -and $actual -eq $expected) {
 ```
 
 Windows SmartScreen may warn about the unsigned executable. The Windows install steps above and the
-Windows builds are tested in CI only (see the [platform table](../../README.md#what-is-and-is-not-guaranteed)).
+Windows builds are tested in CI only (see the [platform table](../concepts/guarantees.md#platform-support)).
 
 ### Verify the SBOM (optional)
 

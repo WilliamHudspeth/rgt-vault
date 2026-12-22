@@ -1,3 +1,7 @@
+> **Archived snapshot, 2026-11-27.** It describes the code before the work it recommended. Since then, among other
+> things: credentials got a destination allow-list (RGT-523), the CLI got `use`, and `init` works without a desktop
+> keyring. For the current state see [Guarantees](../../concepts/guarantees.md) and the [changelog](../../../CHANGELOG.md).
+
 # rgt-vault: whole-repo assessment and demo-readiness plan
 
 Date: 2026-11-27. Assessed commit: master `5a049d2` (PR #62 merged). Assessor: Claude (research sub-agent).

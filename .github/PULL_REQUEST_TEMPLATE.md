@@ -14,14 +14,14 @@
 
 - [ ] No secret plaintext is logged, returned, or placed in exceptions/audit records
 - [ ] Crypto/authorization/audit/storage changes include tests
-- [ ] All salts/nonces/keys use `os.urandom`
+- [ ] All salts/nonces/keys use `crypto/rand`
 - [ ] Docs do not overstate guarantees (partial/best-effort protections are labeled)
 
 ## Validation
 
-- [ ] `pytest -q` passes
+- [ ] `go vet ./...` and `go test -race ./...` pass in `go/`
 - [ ] `CHANGELOG.md` updated under "Unreleased"
-- [ ] Relevant docs updated (README / ARCHITECTURE / SECURITY / llm_guide)
+- [ ] Relevant docs updated (README, `docs/`, SECURITY)
 
 ## Related issues
 

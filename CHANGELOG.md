@@ -5,6 +5,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Demo
+- **Browser demo (`examples/demo/console`)**: a six-step story for a non-technical audience, driven by the real binary and checked in CI (`run.sh --check`). `--attach FILE` and `attach.sh` put the real audit log and operator console next to it. `--docker` runs it in a container, for macOS, Windows, or a machine without Go.
+- **README and docs reorganized**: a shorter front page with the demo first; the full list of limits is `docs/concepts/guarantees.md`; the outdated assessment and Python roadmap moved to `docs/archive`; tracked agent scratch notes removed. The governance documents described teams, reviews and approvals that do not exist; one short, checkable page replaces them.
+- **`rgt-vault audit` on a terminal** colors the action by outcome (off with `NO_COLOR`), and `--follow` keeps its columns aligned and uses a wide window for the detail. Piped and `--json` output are unchanged.
+- **`rgt-vault tui --requests`** opens on the pending approvals. In a narrow window the key hints wrap and the destination of a request moves to its own line instead of being cut off.
+- **The demo kit runs where `*.demo.localhost` does not resolve (WSL)**: the 15-minute script expected the scheme guard's message for plain http, but on the loopback-IP fallback the destination list refuses first. Shell scripts now check out with LF on Windows.
+
 ### Security
 - **`serve` is not dumpable and refuses same-user memory reads on Linux (RGT-514, Go)**: before the vault is opened `serve` calls `prctl(PR_SET_DUMPABLE, 0)` and sets `RLIMIT_CORE` to 1, soft and hard (0 is not enough with a piped `core_pattern` such as apport). No core dump is written, and a process of the same user can no longer open `/proc/PID/mem` or `/proc/PID/environ` or `ptrace`-attach. The log says `memory hardening on: ...` at start. **Debugging (`dlv`, `gdb -p`, `strace -p`, `gcore`) needs the opt-out** `--no-memory-hardening` or `RGT_VAULT_NO_MEMORY_HARDENING=1`, logged as a `WARNING`. `deploy/rgt-vault-go.service` and `deploy/rgt-vault-go-file.service` gain `LimitCORE=1` (not 0: a piped `core_pattern` ignores 0) and `MemorySwapMax=0` (cgroup v2, systemd 232+); `scripts/lint_systemd_units.sh` requires both in a unit that runs `rgt-vault serve`. macOS (`PT_DENY_ATTACH`, deliberately not used) and Windows: not implemented, see docs/guides/security-hardening.md.
 - **Secret intermediates are wiped (RGT-515, Go)**: `kdf.Derive` zeroes the Argon2id output, the 64-byte HKDF binding material and the expanded nonce before returning; the TOTP secret file, the harness HMAC key (and every `secfile.OpenSecret` read, master key file included, which now uses one buffer sized from the file instead of `io.ReadAll`) are read into one buffer, handed to the verifier as `[]byte` (`totp.NewReplayGuardedVerifierBytes`, `totp.DecodeSecretBytes`; the string forms stay) and wiped. `keychain.Wipe` and `providers.Wipe` became one helper, `internal/memwipe.Wipe`. No derived value, format or primitive changes (the Python vectors stay green). Go cannot promise more than "the buffers we own are zero": GC and stack copies, strings, and the argon2/hkdf/aes internals are out of reach; the docs say so.
@@ -97,7 +104,7 @@ See `capability-security.md`, `migration.md`, and
 - **`eol.md` published at the repo root (RGT-165).** Sets the Python
   line's EOL date at **2026-12-22** (6-month soak from the maintenance
   notice on 2026-06-22). Documents the migration path, the
-  [crypto parity gaps](docs/program/eol.md#crypto-parity-gaps) that the Go line must
+  [crypto parity gaps](docs/archive/program/eol.md#crypto-parity-gaps) that the Go line must
   close before `v0.3.0` ships, and the "what users should do today"
   table (pin to `v0.2.x`; plan to migrate to the Go line once
   crypto-integration and persistence land).
@@ -274,7 +281,7 @@ See `capability-security.md`, `migration.md`, and
 
 193 passed, 4 skipped in 149.65s (130 pre-existing + 63 new).
 
-### Security (v0.2.1 hardening pass — see [AUDIT-v3.md](AUDIT-v3.md))
+### Security (v0.2.1 hardening pass — see AUDIT-v3)
 
 - **RGT-113: `VaultManager.set_secret` zeroizes the plaintext buffer
   immediately after encryption.** The value is copied into a mutable
@@ -309,7 +316,7 @@ See `capability-security.md`, `migration.md`, and
 
 ## [0.2.0] — 2026-06-16
 
-### Security (v0.2.0 hardening pass — see [audit-v0.2.md](docs/audits/audit-v0.2.md))
+### Security (v0.2.0 hardening pass — see [audit-v0.2.md](docs/archive/audits/audit-v0.2.md))
 
 - **P0-1: SSRF in built-in HTTP actions closed.** A new
   `_validate_outbound_url` gates every outbound HTTP request made by
@@ -362,7 +369,7 @@ See `capability-security.md`, `migration.md`, and
   `set_secret` atomic audit, `revoke_secret` atomic audit.
 - **`audit-v0.2.md`** — the v0.2.0 audit document.
 
-### Security (prior audit pass — see [audit-v0.1.md](docs/audits/audit-v0.1.md))
+### Security (prior audit pass — see [audit-v0.1.md](docs/archive/audits/audit-v0.1.md))
 
 ### Fixed
 - **Audit-chain verification mismatch on null `secret_name`.** `log_audit`
@@ -399,7 +406,7 @@ See `capability-security.md`, `migration.md`, and
   the seal path used. Without this, any change to the provider's
   hardcoded PCR list would silently break previously-sealed blobs.
 
-### Security (audit pass — see [audit-v0.1.md](docs/audits/audit-v0.1.md))
+### Security (audit pass — see [audit-v0.1.md](docs/archive/audits/audit-v0.1.md))
 
 - **P0-1: LinuxTPMProvider no longer exposes plaintext master secret via
   the temp file written by `tpm2_unseal`.** The unseal target file is now
