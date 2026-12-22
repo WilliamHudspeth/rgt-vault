@@ -69,6 +69,7 @@ func TestAuditJSONByteForByte(t *testing.T) {
 }
 
 func TestAuditTable(t *testing.T) {
+	t.Setenv("NO_COLOR", "1") // the only escape codes left would come from the rows themselves
 	old := auditIsTerminal
 	auditIsTerminal = func(io.Writer) bool { return true }
 	defer func() { auditIsTerminal = old }()

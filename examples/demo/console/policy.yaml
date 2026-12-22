@@ -1,0 +1,10 @@
+# Policy of the browser demo. Deny by default. __WORKSPACE__ becomes the mock Workspace API's host:port.
+rules:
+  - {effect: allow, agent: operator, namespace: "*", action: "*"}
+  - {effect: allow, agent: triage-agent, namespace: workspace, purpose: "phish-*", action: read}
+  - {effect: allow, agent: report-agent, namespace: workspace, purpose: "weekly-report", action: read}
+
+# Where each credential may be sent. Any other host is refused before a connection is made.
+destinations:
+  workspace/MAIL_READ: ["__WORKSPACE__"]
+  workspace/MAIL_ADMIN: ["__WORKSPACE__"]

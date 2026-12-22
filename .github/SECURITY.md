@@ -3,8 +3,8 @@
 `rgt-vault` is a local, encrypted secrets manager for AI agents. This document
 states what it protects, what it explicitly does **not** protect, and how to
 report a vulnerability. Please read the guarantees carefully — they are
-deliberately conservative. The longer, current statements are the README's
-["What is and is not guaranteed"](../README.md#what-is-and-is-not-guaranteed),
+deliberately conservative. The longer, current statements are
+["What RGT Vault does and does not guarantee"](../docs/concepts/guarantees.md),
 the [threat model](../docs/security/threat-model.md) and the
 [trust boundary](../docs/concepts/trust-boundary.md); when this page and one of
 them disagree, tell us, and read the stricter one.
@@ -136,6 +136,7 @@ Under the assumptions above:
 Please report security issues **privately**. Do not open a public issue for
 undisclosed vulnerabilities.
 
+- **GitHub (preferred):** [report a vulnerability](https://github.com/WilliamHudspeth/rgt-vault/security/advisories/new)
 - **Email:** williamhudspethblackburn@gmail.com
 - Include: affected version/commit (`rgt-vault version`), a description,
   reproduction steps or a proof-of-concept, and impact.

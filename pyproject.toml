@@ -88,14 +88,13 @@ rgt_vault = "python"
 [tool.ruff]
 line-length = 120
 target-version = "py39"
-# .agents: agent scratch notes (markdown with code snippets), not project code.
 # go: Python scripts under go/ are Go-test vector generators run against the
 # frozen Python reference; they are not product code and are not linted/formatted.
-extend-exclude = [".agents", "go"]
+extend-exclude = ["go"]
 
 [tool.ruff.lint]
 # E/F (pyflakes+pycodestyle) and I (isort). B (bugbear) / UP (pyupgrade) are
-# planned once the typing-style modernization lands — see ROADMAP.md.
+# planned once the typing-style modernization lands — see docs/archive/roadmap-python.md.
 select = ["E", "F", "I"]
 ignore = ["E501"]  # line length handled by formatter; long strings in guide/docs
 
