@@ -472,6 +472,7 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 	// tui  — interactive Bubble Tea dashboard
 	// -----------------------------------------------------------------------
 	var tuiNamespace string
+	var tuiRequests bool
 	tuiCmd := &cobra.Command{
 		Use:   "tui",
 		Short: "Launch the interactive dashboard (read-only by default)",
@@ -484,10 +485,11 @@ func newRootCmd(stdin io.Reader, stdout io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runTUI(base, tr, t, tuiNamespace)
+			return runTUI(base, tr, t, tuiNamespace, tuiRequests)
 		},
 	}
 	tuiCmd.Flags().StringVar(&tuiNamespace, "namespace", "default", "namespace to display")
+	tuiCmd.Flags().BoolVar(&tuiRequests, "requests", false, "open on the pending approval requests")
 
 	rootCmd.AddCommand(setCmd, getCmd, listCmd, revokeCmd, simulateCmd,
 		fingerprintCmd, rotateCmd, verifyAuditCmd, auditCmd,

@@ -88,6 +88,37 @@ func (m Model) inRequests() bool {
 	return m.mode == modeRequests || m.mode == modeApproveConfirm || m.mode == modeTOTPPrompt
 }
 
+// OnRequests returns the model opened on the pending-requests view.
+func (m Model) OnRequests() Model {
+	if m.approver != nil {
+		m.mode = modeRequests
+		m.reqGen++
+	}
+	return m
+}
+
+// joinWrapped joins the key hints with " | " and starts a new line where the
+// next hint would run past width (0 = width not known yet).
+func joinWrapped(parts []string, width int) string {
+	var b strings.Builder
+	col := 0
+	for i, p := range parts {
+		n := lipgloss.Width(p)
+		switch {
+		case i == 0:
+		case width > 0 && col+3+n > width:
+			b.WriteByte('\n')
+			col = 0
+		default:
+			b.WriteString(" | ")
+			col += 3
+		}
+		b.WriteString(p)
+		col += n
+	}
+	return b.String()
+}
+
 // enterRequests switches to the requests view and starts its refresh loop.
 func (m Model) enterRequests() (Model, tea.Cmd) {
 	if m.approver == nil {
@@ -319,14 +350,21 @@ func (m Model) viewRequests() string {
 			line := fmt.Sprintf("%-14s %-20s %-12s %-24s %-8s %s",
 				safeText(r.Agent, 14), safeText(r.SecretName, 20), safeText(r.Namespace, 12),
 				safeText(r.Purpose, 24), safeText(r.Action, 8), yesNo(r.Require2FA))
+			dest := ""
 			if r.UseAction != "" || r.Destination != "" {
-				line += "  " + destinationLine(r)
+				dest = destinationLine(r)
 			}
 			switch {
 			case r.Decoy:
 				line += "  DECOY (honeytoken)"
 			case r.DecoyUnknown:
 				line += "  DECOY? (could not check)"
+			}
+			// Where the secret goes must never be cut off by a narrow window.
+			if dest != "" && m.width > 0 && lipgloss.Width(line)+lipgloss.Width(dest)+4 > m.width {
+				line += "\n    " + dest
+			} else if dest != "" {
+				line += "  " + dest
 			}
 			if i == m.reqCursor {
 				sb.WriteString(selectedStyle.Render("> "+line) + "\n")

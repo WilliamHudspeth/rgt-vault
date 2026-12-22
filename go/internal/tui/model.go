@@ -221,6 +221,9 @@ func (m Model) Init() tea.Cmd {
 	if m.approver != nil {
 		cmds = append(cmds, m.loadPendingCmd(), pendingTickCmd(m.requestPoll))
 	}
+	if m.mode == modeRequests {
+		cmds = append(cmds, m.loadRequestsCmd(), requestsTickCmd(m.reqGen, m.requestPoll))
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -641,7 +644,7 @@ func (m Model) View() string {
 	} else if m.mode == modeFreezeConfirm {
 		footerParts = append(footerParts, "[y] freeze the vault", "[n/esc] cancel")
 	}
-	sb.WriteString(strings.Join(footerParts, " | "))
+	sb.WriteString(joinWrapped(footerParts, m.width))
 
 	if m.status != "" {
 		sb.WriteString("\n\n" + safeText(m.status, 200))

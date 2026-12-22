@@ -12,13 +12,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	termsize "github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 )
 
@@ -259,6 +262,53 @@ func tableRow(e auditEntry, detailRunes int) []string {
 type tableLayout struct {
 	w     [5]int
 	sized bool
+	color bool // paint the ACTION cell by outcome (a terminal only, see auditColor)
+}
+
+// auditColor reports whether the table may use colors: only on a terminal,
+// and never when the user opted out (https://no-color.org). A legacy Windows
+// console would print the escape codes, so there only Windows Terminal counts.
+func auditColor(w io.Writer) bool {
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" || !auditIsTerminal(w) {
+		return false
+	}
+	return runtime.GOOS != "windows" || os.Getenv("WT_SESSION") != ""
+}
+
+// auditColumns is the width of the terminal w writes to, 0 when unknown.
+var auditColumns = func(w io.Writer) int {
+	f, ok := w.(*os.File)
+	if !ok {
+		return 0
+	}
+	cols, _, err := termsize.GetSize(f.Fd())
+	if err != nil {
+		return 0
+	}
+	return cols
+}
+
+// actionColor is the SGR code for an action: red for a decoy or tamper alert,
+// yellow for anything refused or cut off, green for an approval or a call that
+// was made, "" for the rest. It only decorates; the text always says the same.
+func actionColor(action string) string {
+	has := func(words ...string) bool {
+		for _, w := range words {
+			if strings.Contains(action, w) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case has("HONEY", "TAMPER") && has("TRIGGERED", "TAMPER"):
+		return "1;31"
+	case has("DENIED", "REFUSED", "FAILED", "BAD_CODE", "REVOKED", "_FROZEN", "EXPIRED"):
+		return "33"
+	case has("APPROVED", "EXECUTED"):
+		return "32"
+	}
+	return ""
 }
 
 var tableHeader = []string{"ID", "TIME (UTC)", "ACTION", "AGENT", "SECRET", "DETAIL"}
@@ -266,7 +316,15 @@ var tableHeader = []string{"ID", "TIME (UTC)", "ACTION", "AGENT", "SECRET", "DET
 func (l *tableLayout) line(w io.Writer, cells []string) error {
 	var b strings.Builder
 	for i := 0; i < 5; i++ {
-		b.WriteString(cells[i])
+		code := ""
+		if l.color && i == 2 {
+			code = actionColor(cells[i])
+		}
+		if code != "" {
+			b.WriteString("\x1b[" + code + "m" + cells[i] + "\x1b[0m")
+		} else {
+			b.WriteString(cells[i])
+		}
 		for n := utf8.RuneCountInString(cells[i]); n < l.w[i]+2; n++ {
 			b.WriteByte(' ')
 		}
@@ -308,7 +366,7 @@ func (l *tableLayout) write(w io.Writer, es []auditEntry, header bool, detailRun
 }
 
 func writeTable(w io.Writer, es []auditEntry, header bool, detailRunes int) error {
-	var l tableLayout
+	l := tableLayout{color: auditColor(w)}
 	return l.write(w, es, header, detailRunes)
 }
 
@@ -454,7 +512,14 @@ func (c *cli) runAuditCmd(ctx context.Context, o auditOptions, errw io.Writer) e
 // With --json each row is one compact JSON object per line.
 func (c *cli) auditFollow(ctx context.Context, o auditOptions, asTable bool, detail int, es []auditEntry) error {
 	var last int64
-	var layout tableLayout
+	layout := tableLayout{color: auditColor(c.stdout)}
+	if asTable && auditIsTerminal(c.stdout) {
+		// A person is watching: leave room for the usual longer cells, so rows that arrive later line up.
+		layout.w = [5]int{4, 20, 21, 12, 15}
+		if room := auditColumns(c.stdout) - (4 + 20 + 21 + 12 + 15 + 5*2) - 1; !o.wide && room > detail {
+			detail = room // use a wide window instead of cutting the reason off
+		}
+	}
 	emit := func(batch []auditEntry, header bool) error { // batch is oldest first
 		for _, e := range batch {
 			if e.ID > last {
