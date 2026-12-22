@@ -37,7 +37,7 @@ mkdir -p "$BIN"
 if ! command -v go >/dev/null; then
   for g in /usr/local/go/bin "$HOME"/sdk/go*/bin; do [ ! -x "$g/go" ] || PATH=$g:$PATH; done
 fi
-command -v python3 >/dev/null || { echo "python3 is needed" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "Python 3 not found: using Docker"; in_docker "$@"; }
 if command -v go >/dev/null; then
   echo "Building..."
   (cd "$HERE/../../../go" && go build -o "$BIN/rgt-vault" ./cmd/rgt-vault) &

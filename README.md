@@ -12,36 +12,8 @@ you require it, and the vault makes the call itself. The agent gets the result, 
 
 ![The demo: the same malicious email steals a token without the vault and gets nothing with it, and the audit log records every attempt](docs/assets/demo.png)
 
-> **Status: security preview.** Ready to evaluate and prototype with. Not yet recommended for production secrets,
-> and not independently audited.
-
-## Try the demo
-
-Six steps, about six minutes. An email assistant is fooled by a malicious message, first holding its own token,
-then behind the vault. You play the person who approves.
-
-**macOS or Linux**, with [Docker](https://docs.docker.com/get-started/get-docker/) running (on Linux, Go and Python 3 work too):
-
-```bash
-git clone https://github.com/WilliamHudspeth/rgt-vault.git
-cd rgt-vault
-./examples/demo/console/run.sh
-```
-
-**Windows**, with Docker Desktop running:
-
-```powershell
-git clone https://github.com/WilliamHudspeth/rgt-vault.git
-cd rgt-vault
-docker build -t rgt-vault-demo -f examples/demo/Dockerfile .
-docker run --rm --init -p 127.0.0.1:8770:8770 rgt-vault-demo
-```
-
-Then open <http://127.0.0.1:8770>. Ctrl+C stops it and deletes everything it created.
-
-The vault is the real program. The agent is a fixed script, not a language model, and the email service and the
-attacker are mock servers on your machine. More ways to run it, including a terminal version and one with Claude
-Code as the agent, are in the [demo guide](examples/demo/README.md).
+> **Status: security preview.** Ready to evaluate and prototype with. Not yet recommended for production secrets, not
+> independently audited, and [maintained by one person](docs/governance/GOVERNANCE.md).
 
 ## How it works
 
@@ -72,6 +44,35 @@ sequenceDiagram
 
 Everything is one Go binary: an encrypted SQLite store, a local HTTP server, a command line, a terminal console and
 an [MCP bridge](docs/guides/mcp.md) for AI assistants.
+Today it can make HTTPS `GET` and `POST` calls with a bearer token, and OpenAI-compatible chat calls.
+
+## Try the demo
+
+Six steps, about six minutes. An email assistant is fooled by a malicious message, first holding its own token,
+then behind the vault. You play the person who approves.
+
+**macOS or Linux**, with [Docker](https://docs.docker.com/get-started/get-docker/) running (on Linux, Go and Python 3 work too):
+
+```bash
+git clone https://github.com/WilliamHudspeth/rgt-vault.git
+cd rgt-vault
+./examples/demo/console/run.sh
+```
+
+**Windows**, with Docker Desktop running:
+
+```powershell
+git clone https://github.com/WilliamHudspeth/rgt-vault.git
+cd rgt-vault
+docker build -t rgt-vault-demo -f examples/demo/Dockerfile .
+docker run --rm --init -p 127.0.0.1:8770:8770 rgt-vault-demo
+```
+
+Then open <http://127.0.0.1:8770>. Ctrl+C stops it and deletes the demo vault.
+
+The vault is the real program. The agent is a fixed script, not a language model, and the email service and the
+attacker are mock servers on your machine. More ways to run it, including a terminal version and one with Claude
+Code as the agent, are in the [demo guide](examples/demo/README.md).
 
 ## What is and is not guaranteed
 
@@ -88,7 +89,8 @@ an [MCP bridge](docs/guides/mcp.md) for AI assistants.
 - **Protect against code running as the vault's own user.** Run the vault under a separate account, or in a container.
 - **Make the audit log tamper-proof.** Someone who can write to the database can rebuild the whole chain. Copy the
   chain head elsewhere if you need more.
-- **Refresh OAuth tokens**, or turn approval on for only some reads: approving reads is a server-wide setting.
+- **Refresh OAuth tokens**, or require approval for only some secrets: approval for using secrets is on or off for the
+  whole server.
 
 These are summaries. The exact conditions, limits and tested platforms are in
 [Guarantees](docs/concepts/guarantees.md), the [trust boundary](docs/concepts/trust-boundary.md) and the
