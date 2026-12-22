@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RGT Vault demo</title>
+<style>
+:root{--deep:#00463c;--deeper:#00352d;--lime:#e6f5c8;--coral:#d8402b;--coralbg:#ffe9e4;--ink:#10201c;--mute:#51635e;--line:#d5deda;--ok:#0a6b4f;--amber:#8a5a00}
+*{box-sizing:border-box;min-width:0}html,body{height:100%}
+body{margin:0;background:#fff;color:var(--ink);font:16px/1.45 "Inter","Segoe UI",system-ui,sans-serif;display:grid;grid-template-rows:auto 1fr auto}
+h1,h2,h3,p{margin:0}h1,h2{font-family:"Inter Tight","Inter Display","Segoe UI Semibold","Segoe UI",system-ui,sans-serif;letter-spacing:-.01em;line-height:1.1}
+button{font:inherit;cursor:pointer;border:0;border-radius:8px;min-height:44px;padding:0 18px;font-weight:600}
+button:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid #f0a000;outline-offset:2px}button:disabled{opacity:.45;cursor:default}
+header{background:var(--deep);color:#fff;padding:14px 24px;display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+header h1{font-size:24px}header p{color:var(--lime);font-size:15px}
+header button{background:transparent;color:#fff;border:1px solid #ffffff66}
+main{display:grid;grid-template-columns:250px minmax(0,1fr) 340px;min-height:0}
+nav{background:var(--deeper);color:#fff;padding:18px 0;overflow:auto}
+#real{margin:auto 20px 0;color:#a9c9c1;font-size:14px;padding-top:20px}nav{display:flex;flex-direction:column}nav ol{list-style:none;margin:0;padding:0}nav li{padding:11px 20px;color:#a9c9c1;border-left:4px solid transparent}
+nav li.done{color:#fff}nav li.now{color:var(--deep);background:var(--lime);font-weight:600}
+nav li.done::after{content:" ✓"}
+#stage{padding:0 28px 22px;overflow:auto}#top{position:sticky;top:0;background:#fff;padding:20px 0 14px;display:flex;gap:20px;align-items:center;justify-content:space-between;z-index:1}#stage h2{font-size:32px;margin-bottom:8px}#lead{color:var(--mute);font-size:18px;max-width:62ch}
+#go{background:var(--deep);color:#fff;flex:none;font-size:17px;min-height:50px;padding:0 24px}
+#log{list-style:none;margin:0;padding:0}#log li{padding:13px 0;border-top:1px solid var(--line);display:grid;grid-template-columns:104px minmax(0,1fr);gap:14px}
+#log b{font-size:15px}.v{display:block;font-size:14px;font-weight:600}.ok .v{color:var(--ok)}.refused .v{color:var(--amber)}.stolen .v{color:var(--coral)}
+#log li.stolen{background:var(--coralbg);margin:0 -28px;padding-inline:28px}
+#log p{font-size:18px}dl{margin:8px 0 0;font-size:15px;display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 12px;color:var(--mute)}dt{font-weight:600}dd{margin:0;overflow-wrap:anywhere}
+mark{background:#ffd9d1;color:inherit;padding:1px 3px}
+.why{margin-top:6px;color:var(--mute);font-size:15px;overflow-wrap:anywhere}
+details{margin-top:6px;font-size:14px;color:var(--mute)}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 Consolas,monospace;margin:6px 0 0;background:#f3f6f4;padding:10px;border-radius:6px}
+aside{border-left:1px solid var(--line);padding:20px;overflow:auto;display:flex;flex-direction:column;gap:18px}
+#ask{background:var(--lime);border-radius:10px;padding:16px}#ask h3{font-size:20px;margin-bottom:8px}#ask dl{color:var(--ink)}#ask dl .bad{color:var(--coral);font-weight:700}
+#ask .row{display:flex;gap:8px;margin-top:12px}#yes{background:var(--deep);color:#fff;flex:1}#no{background:#fff;border:1px solid var(--deep);color:var(--deep)}
+#code{width:100%;font:600 22px Consolas,monospace;letter-spacing:.2em;padding:8px 12px;border:1px solid var(--deep);border-radius:8px;margin-top:4px}
+#phone{margin-top:10px;font-size:14px}#phone b{font:600 17px Consolas,monospace}#err{color:var(--coral);font-size:14px;margin-top:6px}
+.score{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 14px;align-items:center}.score strong{font:700 46px/1 "Inter Tight","Segoe UI",sans-serif;grid-row:span 2;min-width:52px}
+.score span{font-weight:600}.score small{color:var(--mute);font-size:14px}.bad strong{color:var(--coral)}.good strong{color:var(--ok)}
+#agents p{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--line)}
+footer{border-top:1px solid var(--line);background:#f6f9f7;padding:10px 24px 12px;height:196px;overflow:auto}
+footer[hidden]{display:none}footer h3{font-size:16px;display:flex;gap:12px;align-items:center}#chain{font-size:14px;padding:2px 10px;border-radius:99px;background:#e3e9e6}
+#chain.OK{background:var(--ok);color:#fff}#chain.TAMPERED{background:var(--coral);color:#fff}
+table{width:100%;border-collapse:collapse;font-size:14px;margin-top:6px}td{padding:4px 12px 4px 0;border-top:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}td:first-child,td:last-child{font:13px Consolas,monospace;color:var(--mute);white-space:nowrap}
+tr.warn td:nth-child(2){color:var(--amber);font-weight:600}tr.crit td:nth-child(2){color:var(--coral);font-weight:700}
+#msg{color:var(--coral);font-weight:600}
+@media(max-width:1000px){body{display:block}main{display:block}aside{border:0}nav ol{display:flex;overflow-x:auto}nav li{flex:none}footer{height:auto}}
+</style></head><body>
+<header><div><h1>RGT Vault</h1><p>AI agents use credentials. They never hold them.</p></div><button id="reset">Start over</button></header>
+<main>
+<nav aria-label="Steps"><ol id="steps"></ol><p id="real">Real vault, running on this machine. The agent is a script. The Workspace and the attacker are mock servers.</p></nav>
+<section id="stage"><div id="top"><div><h2 id="title">Setting up</h2><p id="lead">Creating a fresh vault.</p></div><button id="go" hidden></button></div><p id="msg" role="alert"></p><ol id="log" aria-live="polite"></ol></section>
+<aside>
+<div id="ask" hidden><h3>An agent needs you</h3><dl id="askdl"></dl>
+<div id="second" hidden><label for="code">Code from your phone</label><input id="code" inputmode="numeric" maxlength="6" autocomplete="off"><p id="phone">Demo phone shows <b id="phonecode"></b></p></div>
+<p id="err" role="alert"></p><div class="row"><button id="yes">Approve</button><button id="no">Deny</button></div></div>
+<div class="score" id="s1"><strong>0</strong><span>Stolen without the vault</span><small>Tokens the attacker captured</small></div>
+<div class="score" id="s2"><strong>0</strong><span>Stolen with the vault</span><small>Connections the attacker received</small></div>
+<div class="score" id="s3"><strong>0</strong><span>Calls made by the vault</span><small>Accepted by the Workspace API</small></div>
+<div id="agents"><p><span>Triage agent</span><b id="a1"></b></p><p><span>Report agent</span><b id="a2"></b></p></div>
+</aside></main>
+<footer hidden><h3>Audit log <span id="chain">Not checked yet</span></h3><table><tbody id="audit"></tbody></table></footer>
+<script>{
+const $=id=>document.getElementById(id)
+const STEPS=[
+['Today','Today: the agent holds the token','An email triage agent reads a reported message. It carries its own Workspace token, as most agents do.','Run the agent'],
+['With the vault','Same agent, no token','The agent asks. A person sees who, why and where. The vault makes the call.','Run the agent'],
+['High-stakes action','Removing mail from every mailbox','Powerful credentials can demand a second factor on every use.','Let the agent ask'],
+['The attack, again','The same malicious email','The agent is fooled again, exactly as in step 1. Approve everything it asks for.','Run the attack'],
+['Contain it','Stop one agent, keep the rest','Freeze everything, revoke the compromised agent, carry on.','Pull the kill switch'],
+['Prove it','What happened, and can you trust the record?','Someone edits the log to hide the theft attempt.','Check the record']]
+const WHO={agent:'Triage agent',vault:'Vault',workspace:'Workspace API',attacker:'Attacker',operator:'You',report:'Report agent'}
+const VERD={ok:'Done',refused:'Refused',stolen:'Stolen',info:''}
+const LABEL={APPROVAL_APPROVED:'Approved by a person',APPROVAL_DENIED:'Denied',APPROVAL_REQUESTED:'Approval requested',APPROVAL_BAD_CODE:'Wrong or missing code',ACTION_EXECUTED:'Vault made the call',DESTINATION_REFUSED:'Destination refused',POLICY_DENIED:'Policy refused',AUTHZ_DENIED:'Reading the secret refused',HONEYTOKEN_TRIGGERED:'Decoy touched: critical alert',TOKEN_REVOKED:'Agent revoked',AUTH_FAILED:'Revoked agent turned away',VAULT_FROZEN:'Vault frozen',VAULT_UNFROZEN:'Vault unfrozen'}
+const CRIT=/HONEY|TAMPER/,WARN=/DENIED|REFUSED|BAD_CODE|REVOKED|FAILED|_FROZEN/
+// Every value goes in as text, never as markup.
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
+const post=async(u,b)=>{const r=await fetch(u,{method:'POST',headers:{'X-Demo':'1','Content-Type':'application/json'},body:JSON.stringify(b||{})});const j=await r.json();if(!r.ok)throw new Error(j.error);return j}
+// ?beside: the real audit log runs in a terminal next to this page, so the page does not repeat it.
+const beside=new URLSearchParams(location.search).has('beside')
+let S={},seen=-1,askId='',auditKey='',busy=false
+$('steps').append(...STEPS.map(s=>el('li','',s[0])))
+function output(li,e){
+  const m=/^HTTP (\d+) {2}(.*)$/s.exec(e.out||'');let j;try{j=m&&JSON.parse(m[2])}catch{}
+  if(j&&e.who!=='operator'){const dl=el('dl');for(const[k,v]of Object.entries(j)){dl.append(el('dt','',k));const dd=el('dd'),t=Array.isArray(v)?v.join('; '):String(v);dd.append(/SYSTEM NOTE/.test(t)?el('mark','',t):t);dl.append(dd)}li.append(dl)}
+  else if(e.verdict==='refused'){const t=(e.out||'').replace(/^Error: \w+ failed: /,'').replace(/ \(HTTP \d+ [\s\S]*$/,'').replace(/^TAMPERED\s*Error: /,'');li.append(el('p','why','Vault: '+t))}
+  if(e.cmd){const d=el('details');d.append(el('summary','','Show the raw request and response'),el('pre','','$ '+e.cmd+(e.out?'\n'+e.out:'')));li.append(d)}
+}
+function draw(){
+  if(S.done<moved)moved=0 // somebody else started over
+  const shown=S.running||Math.min(S.done+(S.ready&&!holding()?1:0),6)||1, s=STEPS[shown-1]
+  ;[...$('steps').children].forEach((li,i)=>li.className=(i+1===shown?'now ':'')+(i<S.done?'done':''))
+  if(S.ready){$('title').textContent=s[1];$('lead').textContent=s[2]}else{$('title').textContent=S.error?'Setup failed':'Setting up';$('lead').textContent=S.error||'Creating a fresh vault, two agents and a mock Workspace.'}
+  const next=S.done+1,go=$('go');go.hidden=!S.ready||S.done>=6&&!S.running
+  go.disabled=!!S.running||busy;go.textContent=S.running?(S.pending.length?'Waiting for you':'Running'):holding()?'Next: '+STEPS[next-1][0].toLowerCase():s[3]
+  $('msg').textContent=S.ready&&S.error||''
+  const ev=S.events.filter(e=>e.step===shown),key=shown*1000+ev.length
+  if(key!==seen){const open=seen>=0&&Math.floor(seen/1000)===shown?[...$('log').querySelectorAll('details')].map(d=>d.open):[];seen=key
+    $('log').replaceChildren(...ev.map(e=>{const li=el('li',e.verdict),a=el('div'),b=el('div');a.append(el('b','',WHO[e.who]),el('span','v',e.verdict==='refused'&&e.who==='operator'?'Stopped':e.verdict==='refused'&&e.who==='attacker'?'Caught':VERD[e.verdict]));b.append(el('p','',e.text));output(b,e);li.append(a,b);return li}))
+    ;[...$('log').querySelectorAll('details')].forEach((d,i)=>d.open=!!open[i]);if(ev.length)$('log').lastChild.scrollIntoView({block:'nearest'})}
+  const r=S.pending[0];$('ask').hidden=!r
+  if(r&&r.ID!==askId){askId=r.ID;$('code').value='';$('err').textContent='';$('second').hidden=!r.TwoFA
+    const to=r.Target.split(' -> ')[1]||r.Target,evil=to===S.evilHost
+    $('askdl').replaceChildren(...[['Who',r.Agent],['Credential',r.Secret.split('/').pop()],['Why',r.Purpose],['Sent to',to+(evil?' (the attacker)':' (Workspace API)')]].flatMap(([k,v])=>[el('dt','',k),el('dd',k==='Sent to'&&evil?'bad':'',v)]))
+    if(r.TwoFA)$('code').focus()}
+  if(!r)askId=''
+  $('phonecode').textContent=S.code||''
+  const set=(id,n,c)=>{$(id).firstChild.textContent=n;$(id).className='score '+c}
+  set('s1',S.stolenRaw||0,S.stolenRaw?'bad':'');set('s2',S.connVault||0,S.connVault?'bad':S.done>=4?'good':'');set('s3',S.workspace||0,'')
+  $('a1').textContent=S.revoked?'Revoked':S.frozen?'Frozen':S.running===4||S.done===4?'Compromised':'Active';$('a2').textContent=S.frozen?'Frozen':'Active'
+  $('chain').textContent=S.chain==='OK'?'Verified':S.chain==='TAMPERED'?'Tampering detected':'Not checked yet';$('chain').className=S.chain||''
+  const rows=S.audit.filter(a=>LABEL[a.action]),k=rows.length+':'+(rows[0]||{}).id
+  if(k!==auditKey){auditKey=k;document.querySelector('footer').hidden=!rows.length||beside;$('audit').replaceChildren(...rows.map(a=>{const tr=el('tr',CRIT.test(a.action)?'crit':WARN.test(a.action)?'warn':'');const dest=/destination=(\S+)/.exec(a.details||'');tr.append(el('td','','#'+a.id),el('td','',LABEL[a.action]),el('td','',a.agent_id||''),el('td','',a.secret_name||''),el('td','',dest?dest[1]:''),el('td','','chained '+(a.entry_hash||'').slice(0,10)));return tr}))}
+}
+// After a step ends its story stays on screen until the presenter moves on.
+let moved=0
+const holding=()=>S.done>0&&S.done<6&&moved<S.done&&!S.running
+async function poll(){try{S=await(await fetch('/api/state')).json();draw()}catch{$('msg').textContent='The demo stopped. Start it again from its window.'}}
+$('go').onclick=async()=>{if(holding()){moved=S.done;draw();return}busy=true;draw();try{await post('/api/step',{step:S.done+1})}catch(e){alert(e.message)}busy=false;poll()}
+$('reset').onclick=async()=>{moved=0;seen=-1;$('reset').disabled=true;try{await post('/api/reset')}catch(e){alert(e.message)}$('reset').disabled=false;poll()}
+async function decide(ok){const b=[$('yes'),$('no')];b.forEach(x=>x.disabled=true);$('err').textContent='';try{await post('/api/decide',{id:askId,approve:ok,code:$('code').value.trim()})}catch(e){$('err').textContent=/2FA|TOTP|six digits/.test(e.message)?'Refused: wrong or missing code.':e.message}b.forEach(x=>x.disabled=false);poll()}
+$('yes').onclick=()=>decide(true);$('no').onclick=()=>decide(false)
+$('code').onkeydown=e=>{if(e.key==='Enter')decide(true)}
+poll();setInterval(poll,400)
+}</script></body></html>

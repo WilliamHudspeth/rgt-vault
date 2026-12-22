@@ -41,7 +41,12 @@ if [ "$MODE" = offline ]; then
   [ "$RC" -ne 0 ] || die "the other port was reachable"; assert_has "port refused" "PORT_MISMATCH" "$OUT"
   note "plain http to the listed host: only https is ever sent"
   use_approved coder GITHUB_TOKEN ci-check "http://$API_HOSTPORT/user"
-  [ "$RC" -ne 0 ] || die "plain http was sent"; assert_has "plain http refused" "plain http:// is refused" "$OUT"
+  [ "$RC" -ne 0 ] || die "plain http was sent"; case $API_NAME in
+    # No *.demo.localhost here (WSL, some resolvers): the listed host is a loopback IP. The scheme guard exempts
+    # loopback, so the destination list, which matches https only, is what refuses it. Either way nothing is sent.
+    127.0.0.1) assert_has "plain http refused" "HOST_NOT_LISTED" "$OUT" ;;
+    *) assert_has "plain http refused" "plain http:// is refused" "$OUT" ;;
+  esac
 fi
 note "the cloud metadata address: a hard SSRF block that --allow-private-network cannot lift (the mock cannot observe it: the refusal is the proof)"
 use_approved coder GITHUB_TOKEN ci-check "https://169.254.169.254/latest/meta-data/"

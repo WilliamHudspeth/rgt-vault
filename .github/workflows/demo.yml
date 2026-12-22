@@ -43,9 +43,13 @@ jobs:
           cache-dependency-path: go/go.sum
       - name: Lint the scripts and vet the helpers
         run: |
-          shellcheck -x -P SCRIPTDIR examples/demo/*.sh
-          cd examples/demo && go vet ./...
+          shellcheck -x -P SCRIPTDIR examples/demo/*.sh examples/demo/console/*.sh
+          cd examples/demo && go vet ./... && go test ./...
       - name: Five-minute story (the one on stage)
         run: bash examples/demo/run-all.sh
       - name: Fifteen-minute story (five-minute story plus the technical extras)
         run: bash examples/demo/run-all.sh --full
+      - name: Browser demo, every step (approve everything, then deny everything)
+        run: bash examples/demo/console/run.sh --check
+      - name: Browser demo in a container (what macOS and Windows use)
+        run: bash examples/demo/console/run.sh --docker --check

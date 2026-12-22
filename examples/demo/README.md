@@ -1,9 +1,51 @@
-# rgt-vault demo kit
+# RGT Vault demos
 
-A demo you can run, not a slide. It stages a throw-away vault, a mock upstream API on loopback, a policy
-and three identities, then tells one story: **an AI coding agent gets the *result* of an API call, after
-a human says yes, and never holds the token.** A second agent that goes looking for more is caught and cut
-off, a host that is not on the allow-list gets nothing, and the audit log shows all of it.
+Two demos you can run. Both use the real `rgt-vault` program against mock services on your own machine, and CI plays
+both on every change.
+
+| | For | Takes |
+|---|---|---|
+| [Browser demo](#the-browser-demo) | Anyone. An email assistant is attacked with and without the vault. | 6 minutes |
+| [Terminal demo](#the-terminal-demo) | Engineers. A coding agent, plain commands, and a presenter script. | 5 or 15 minutes |
+
+## The browser demo
+
+From the repository root:
+
+```bash
+./examples/demo/console/run.sh             # Linux, WSL or macOS; opens http://127.0.0.1:8770
+./examples/demo/console/run.sh --docker    # the same, always in a container
+./examples/demo/console/run.sh --check     # play every step without a person and verify it (CI runs this)
+```
+
+On Linux and WSL it needs Go and Python 3. On macOS, or without Go, it uses Docker. On Windows, run the two `docker`
+commands in the [top-level README](../../README.md#try-the-demo), or double-click `console/Start-Demo.cmd` if you
+have WSL.
+
+| Step | What you see |
+|---|---|
+| 1. Today | The assistant holds its own token. A malicious email makes it send the token away, and the attacker reads a mailbox with it. |
+| 2. With the vault | The same assistant asks the vault, you approve, and it gets the email. Its own vault token opens nothing at the mail service. |
+| 3. High-stakes action | Deleting a message everywhere needs your approval and a phone code. |
+| 4. The attack, again | The same malicious email. It cannot read the token, cannot send it to the attacker even with your approval, and trips a decoy. |
+| 5. Contain it | The kill switch stops every agent. Revoking the fooled one leaves the other working. |
+| 6. Prove it | The audit log verifies. Editing one row behind the vault's back is detected. |
+
+**What is real:** the vault runs as a separate process, and every vault answer on the page is its output. **What is
+not:** the agent is a fixed script, not a language model, and the mail service and the attacker are mocks. The page
+shows the phone code so that one person can present. It compares two designs rather than one control at a time, and it
+does not show that the vault stops an agent from misusing data it was allowed to read.
+
+To show the operator's own tools next to the page, as in the screenshot in the top-level README, start it with
+`console/run.sh --attach FILE`, then run `console/attach.sh FILE audit` (the live audit log) and
+`console/attach.sh FILE tui` (the operator console, where the same requests can be approved) in two more terminals. Open
+the page with `?beside` to hide its own copy of the log. This needs Linux or WSL.
+
+## The terminal demo
+
+It stages a throw-away vault, a mock API, a policy and three identities, then tells one story: **an AI coding agent
+gets the *result* of an API call, after a human says yes, and never holds the token.** A second agent that goes looking
+for more is caught and cut off, a host that is not on the allow-list gets nothing, and the audit log shows all of it.
 
 > **Read this first: the demo is the "soft posture".** The agent pane, the operator pane and the vault run
 > as the **same OS user** on the same machine. `env.sh` exports the paths of `$DEMO/master.key`,
@@ -106,8 +148,8 @@ upstream) and `$RGT_DEMO_OTHER_URL` (a host that is not on the allow-list), and 
 - `approve-next`, `deny-next`: **print and run** `rgt-vault requests approve --latest` / `deny --latest`.
   They are for a person at a terminal: the command shows the one pending request (agent, secret, action,
   purpose, 2FA, how long it has waited) and asks `[y/N]`; it acts on the id it showed, refuses unless exactly
-  one request is pending, and refuses without a terminal (scripts pass the id). The request does not carry
-  the destination (the server checks it later; RGT-543 tracks showing it), and the prompt says so;
+  one request is pending, and refuses without a terminal (scripts pass the id). It also shows
+  the destination host and port, never the path;
 - `claude-demo`: Claude Code with only the vault's tools (below).
 
 **It changes `$HOME` in that pane** (to `$DEMO/home`). Use a dedicated pane, and start nothing else from it
@@ -274,7 +316,7 @@ beats marked *optional* are scripted unless noted).
 | 10:15 | Rotation | `rgt-vault rotate --target dek`; `rgt-vault status --offline` (epoch goes up); the agent's next call works | The data key changes and nothing breaks for the agent. |
 | 11:00 | Backup | `rgt-vault export --out "$DEMO/backup.b64"`; `rgt-vault revoke GITHUB_TOKEN --namespace github`; stop the server; `rgt-vault import --in "$DEMO/backup.b64" --yes`; start it | Ciphertext-only export, bound to this vault's id and key. |
 | 12:15 | *optional* The flip side: lease | `rgt-vault token mint --agent lead-dev --scope agent,lease --out "$DEMO/lead-dev.token"`; as `lead-dev`: `rgt-vault get GITHUB_TOKEN --namespace github --purpose ci-check`; operator approves | "A token with the lease scope **does** get the plaintext." (A live run prints it: it is the demo credential. The script only counts the bytes.) Only `use` keeps it inside. |
-| 12:45 | *optional* Kill switch (needs RGT-540, PR #76) | **after #76 merges:** add `--freeze-file "$DEMO/freeze"` to the `serve` line in `server_start` (`lib.sh`), re-stage; then `touch "$DEMO/freeze"`, agent `use-github` fails with `503 VaultFrozen`, `rgt-vault audit` still works, pending approvals are denied; `rm "$DEMO/freeze"` and it works again | "One file stops every agent call, on the next request, with no restart." Not in this kit until #76 is on master; not exercised by CI. |
+| 12:45 | *optional* Kill switch | Not scripted in the terminal demo; the browser demo shows it (step 5). By hand: `mkdir -m 700 "$DEMO/freeze"`, add `--freeze-file "$DEMO/freeze/frozen"` to the `serve` line in `server_start` (`lib.sh`) and re-stage; then `touch "$DEMO/freeze/frozen"`: `use-github` fails with `503 VaultFrozen`, `rgt-vault audit` still works; `rm` the file and it works again | "One file stops every agent call, on the next request, with no restart." |
 | 13:00 | *optional* A real agent | `claude-demo` with the MCP prompt above | The assistant gets the answer and is refused the token. Say that it only holds with the vault tools alone. Not exercised by CI. |
 | 13:15 | Crypto self-check | `rgt-vault crypto-audit` | AES-256-GCM, Argon2id 256 MiB, known-answer test, live probes: `Overall: PASS`. |
 | 14:30 | Close | `rgt-vault verify-audit`; the "does not stop" list; questions | |
@@ -350,8 +392,7 @@ Revoke the token after the demo, and delete `gh.pat` (a copy is kept at `$DEMO/u
   The honey *capability* answers like any unknown capability.
 - **An allowed agent, purpose and host is allowed.** The vault limits the blast radius; it does not judge
   intent, so prompt injection that stays inside the policy stays inside the policy.
-- **Do not show or claim:** a kill switch (not in this kit: RGT-540, PR #76, is in review and not merged; see
-  the optional beat above), policy `ttl` (not enforced), anything on Windows or macOS as tested here,
+- **Do not show or claim:** policy `ttl` (not enforced), anything on Windows or macOS as tested here,
   anything the top-level README's "What is and is not guaranteed" list does not say, or "zero trust"/"hardware
   root of trust".
 - **Python:** the Python line is end-of-life; this kit is the Go server only.
@@ -361,8 +402,8 @@ Revoke the token after the demo, and delete `gh.pat` (a copy is kept at `$DEMO/u
 | OS | Status |
 |---|---|
 | Linux | Supported and run in CI (`demo (ubuntu-24.04)`). |
-| macOS | The scripts are plain bash and the product runs there, but the offline variant cannot work: the mock's CA is passed to the server with `SSL_CERT_FILE`, which Go ignores on macOS (it uses the Keychain trust store). Use the online variant, or add the CA to the keychain yourself. Not run in CI. |
-| Windows | Not covered by this kit yet (bash scripts; Go ignores `SSL_CERT_FILE` there too). The Windows rehearsal and a PowerShell variant are tracked separately (RGT-529 part b). |
+| macOS | Browser demo: in Docker (`console/run.sh` does this for you). Terminal demo: online variant only, because Go ignores `SSL_CERT_FILE` on macOS, so the server cannot trust the mock's certificate. Neither is run on a Mac in CI. |
+| Windows | Browser demo: in Docker, or in WSL. Terminal demo: in WSL. CI runs the same container and scripts on Linux. |
 
 ## How CI runs it
 

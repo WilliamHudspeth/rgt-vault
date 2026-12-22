@@ -22,20 +22,13 @@ package main
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -45,6 +38,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"rgt-demo-kit/internal/mocktls"
 )
 
 func main() {
@@ -70,7 +65,7 @@ func run() error {
 		return errors.New("token file is empty")
 	}
 
-	caPEM, tlsCert, err := newChain()
+	caPEM, tlsCert, err := mocktls.NewChain()
 	if err != nil {
 		return err
 	}
@@ -172,54 +167,6 @@ func handler(name, want string, logf func(string, ...any)) http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"login": "octo-demo", "id": 1, "type": "User", "site_admin": false})
 	})
 	return mux
-}
-
-// newChain makes a CA and a server certificate for 127.0.0.1 / localhost. The
-// private keys exist only in memory.
-func newChain() (caPEM []byte, leaf tls.Certificate, err error) {
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, leaf, err
-	}
-	caTmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "rgt-vault demo mock CA"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		MaxPathLenZero:        true,
-		KeyUsage:              x509.KeyUsageCertSign,
-	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
-	if err != nil {
-		return nil, leaf, err
-	}
-	caCert, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		return nil, leaf, err
-	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, leaf, err
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: "demo upstream"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost", "*.demo.localhost"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
-	if err != nil {
-		return nil, leaf, err
-	}
-	leaf = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
-	caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
-	return caPEM, leaf, nil
 }
 
 func writeAtomic(path string, data []byte, mode os.FileMode) error {

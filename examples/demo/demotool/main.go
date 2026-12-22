@@ -12,10 +12,6 @@
 package main
 
 import (
-	"crypto/hmac"
-	"crypto/sha1" //nolint:gosec // RFC 6238 default; this is a test helper
-	"encoding/base32"
-	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -24,6 +20,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	totpcode "rgt-demo-kit/internal/totp"
 )
 
 func main() {
@@ -74,23 +72,15 @@ func totp(args []string) error {
 	if err != nil {
 		return err
 	}
-	clean := strings.ToUpper(strings.NewReplacer(" ", "", "\n", "", "\r", "", "=", "").Replace(string(raw)))
-	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(clean)
-	if err != nil {
-		return fmt.Errorf("secret is not base32: %w", err)
-	}
 	now := *at
 	if now == 0 {
 		now = time.Now().Unix()
 	}
-	var msg [8]byte
-	binary.BigEndian.PutUint64(msg[:], uint64(now/30))
-	mac := hmac.New(sha1.New, key)
-	mac.Write(msg[:])
-	sum := mac.Sum(nil)
-	off := sum[len(sum)-1] & 0x0f
-	code := (binary.BigEndian.Uint32(sum[off:off+4]) & 0x7fffffff) % 1_000_000
-	fmt.Printf("%06d\n", code)
+	code, err := totpcode.At(string(raw), now)
+	if err != nil {
+		return err
+	}
+	fmt.Println(code)
 	return nil
 }
 
