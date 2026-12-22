@@ -36,10 +36,12 @@ not:** the agent is a fixed script, not a language model, and the mail service a
 shows the phone code so that one person can present. It compares two designs rather than one control at a time, and it
 does not show that the vault stops an agent from misusing data it was allowed to read.
 
-To show the operator's own tools next to the page, as in the screenshot in the top-level README, start it with
+To show the operator's own tools next to the page, start it with
 `console/run.sh --attach FILE`, then run `console/attach.sh FILE audit` (the live audit log) and
 `console/attach.sh FILE tui` (the operator console, where the same requests can be approved) in two more terminals. Open
 the page with `?beside` to hide its own copy of the log. This needs Linux or WSL.
+
+![The demo page with the operator console and the live audit log in terminals next to it](../../docs/assets/demo-operator.png)
 
 ## The terminal demo
 

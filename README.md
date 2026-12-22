@@ -10,7 +10,7 @@ An AI agent that holds an API token can be tricked, by one malicious email or we
 away. RGT Vault keeps the token. The agent asks for an action, the vault checks the rules, a person approves if
 you require it, and the vault makes the call itself. The agent gets the result, not the credential.
 
-![The demo: the same malicious email steals a token without the vault and gets nothing with it, with the operator console and the live audit log alongside](docs/assets/demo.png)
+![The demo: the same malicious email steals a token without the vault and gets nothing with it, and the audit log records every attempt](docs/assets/demo.png)
 
 > **Status: security preview.** Ready to evaluate and prototype with. Not yet recommended for production secrets,
 > and not independently audited.
