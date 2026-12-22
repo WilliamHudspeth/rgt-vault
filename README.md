@@ -42,7 +42,7 @@ sequenceDiagram
 | **Approval and 2FA** | A person can confirm each use. Sensitive secrets can also need a code from their phone. |
 | **Decoys** | Touching a fake secret is refused and raises a critical alert. |
 | **Kill switch and revoke** | Stop every agent at once, or cut off one and leave the rest working. |
-| **Audit log** | Requests, approvals and refusals are recorded in a hash chain. Editing a row breaks it, unless the whole chain is rebuilt ([limits](#what-is-and-is-not-guaranteed)). |
+| **Audit log** | Requests, approvals and refusals are recorded in a hash chain. Editing a row breaks the chain. Someone who can rebuild all of it can hide a change, so keep a copy of its head elsewhere. |
 
 Everything is one Go binary: an encrypted SQLite store, a local HTTP server, a command line, a terminal console and
 an [MCP bridge](docs/guides/mcp.md) for AI assistants.
@@ -51,13 +51,14 @@ Today it can make HTTPS `GET` and `POST` calls with a bearer token, and OpenAI-c
 ## Try the demo
 
 Six steps, about six minutes. An email assistant is fooled by a malicious message, first holding its own token,
-then behind the vault. You play the person who approves. In the first run the attacker walks away with a token; behind
-the vault, the same message gets nothing, and the audit log shows each attempt.
+then behind the vault. You play the person who approves. In the first run the attacker gets the token. Behind the
+vault, the same scripted attack gets nothing, and the audit log shows each attempt.
 
 It runs entirely on your machine and needs no accounts or API keys. The first start downloads and builds everything,
 which can take a few minutes.
 
-**macOS or Linux**, with [Docker](https://docs.docker.com/get-started/get-docker/) running (on Linux, Go and Python 3 work too):
+**macOS or Linux**, with [Docker](https://docs.docker.com/get-started/get-docker/) running. On Linux the same script uses Go and Python 3
+instead if you have both:
 
 ```bash
 git clone https://github.com/WilliamHudspeth/rgt-vault.git
